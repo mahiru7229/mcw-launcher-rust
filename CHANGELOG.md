@@ -2,6 +2,21 @@
 
 All notable changes to **MCW Launcher: Rust Edition** are documented in this file.
 
+## [1.3.3] - 2026-12-04
+
+### Fixed
+- **Screenshots Gallery Responsive Layout & Preview Modal (`mcw-desktop`)**:
+  - Wrapped each screenshot card in vertical column containers (`ui.vertical` inside `ui.horizontal_top` rows) and moved grid column geometry calculation inside `ScrollArea::vertical()`, eliminating horizontal button-on-thumbnail overlap and right-edge column clipping at narrow or high-DPI widths.
+  - Standardized card thumbnails inside uniform `16:9` rounded letterboxed containers with cleanly stacked truncated filename, file size, and wrapped `Preview` / `Open` / `Del` action buttons below each image.
+  - Updated `Screenshot Preview` modal image height (`render_screenshot_preview_modal`) to scale proportionally with available modal height so the bottom rename and action bar remains visible on compact windows.
+
+### Security
+- **Minecraft2Shell Protection Scope (`1.20.5`–`1.21.11`) (`mcw-minecraft`, `mcw-desktop`, `docs/security`)**:
+  - Added version scope classification (`classify_minecraft2shell_version` / `is_minecraft2shell_affected_version`) restricting automatic `MCW Security Agent` injection, pre-launch `MojangLibrarySync`, and the Pre-Launch Server Resource Pack RCE Guard strictly to **Minecraft `1.20.5`–`1.21.11`** (including `24w03a`–`25w53z` snapshots and modloader profiles) following Mojang's official FreeType `2.15.0+` patches across `26.1+` (`3.4.1-mojang-2.15.0` and `3.4.3-mojang-2.15.0`).
+  - Versions `<= 1.20.4` and `> 1.21.11` (`26.1+`) now assess immediately as **`PROTECTED`** in the Workspace Security Bar and launch cleanly without runtime agent attachment, manifest sync delay, or Server RP RCE warnings.
+
+---
+
 ## [1.3.2] - 2026-11-26
 
 ### Added
