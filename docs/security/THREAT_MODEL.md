@@ -15,14 +15,14 @@
 2. **Untrusted Local Resource Packs / Modpacks**
    - Opening a manually downloaded untrusted resource pack or modpack containing a malicious `.ttf` font triggers the same native FreeType code path.
 
-## 3. Affected Versions (Verified Against `piston-meta.mojang.com` on 2026-11-25)
+## 3. Affected Versions & Active MCW Protection Scope
 
 | Minecraft Java Versions | Bundled `org.lwjgl:lwjgl-freetype` | Upstream Status | MCW Security Handling |
 |---|---|---|---|
-| `<= 1.20.4` | Not present (`lwjgl-stb` used) | Unaffected | `PROTECTED` (Agent not attached) |
-| `1.20.5` (`24w03a`) – `1.21.11` | `org.lwjgl:lwjgl-freetype:3.3.3` | Vulnerable (FreeType `< 2.15.0`) | `PARTIALLY_PROTECTED` via Security Agent + Server RP warning |
-| `26.1` – `26.2` | `org.lwjgl:lwjgl-freetype:3.4.1` | Vulnerable (FreeType `< 2.15.0`) | `PARTIALLY_PROTECTED` via Security Agent + Server RP warning |
-| `26.3`, `26.4-pre-1` (updated metadata) | `org.lwjgl:lwjgl-freetype:3.4.3-mojang-2.15.0` | **Patched** (`FreeType 2.15.0`) | `PROTECTED` once SHA-1 verified on disk (Agent auto-disabled) |
+| `<= 1.20.4` (`<= 24w02a`) | Not present (`lwjgl-stb` used) | Unaffected | `PROTECTED` immediately (Agent not attached) |
+| **`1.20.5` (`24w03a`) – `1.21.11`** | `org.lwjgl:lwjgl-freetype:3.3.3` | Vulnerable (FreeType `< 2.15.0`) | **Active Protection Scope**: `PARTIALLY_PROTECTED` via Security Agent + Server RP guard |
+| `26.1` – `26.2` | `org.lwjgl:lwjgl-freetype:3.4.1-mojang-2.15.0` | **Patched** by Mojang (`FreeType 2.15.0+`) | `PROTECTED` (Outside `1.20.5`–`1.21.11` scope; Agent omitted) |
+| `26.3+` (`26.3`, `26.4-pre-1`, `> 1.21.11`) | `org.lwjgl:lwjgl-freetype:3.4.3-mojang-2.15.0` | **Patched** by Mojang (`FreeType 2.15.0+`) | `PROTECTED` (Outside `1.20.5`–`1.21.11` scope; Agent omitted) |
 
 ## 4. Trust Boundaries & Security Principles
 

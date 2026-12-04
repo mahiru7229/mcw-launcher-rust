@@ -33,12 +33,13 @@ use mcw_auth::{
     MinecraftCape, OfflineAuth, StoredAccount,
 };
 use mcw_minecraft::{
-    is_quick_play_supported, ForgePreflightManager, FreetypeLibraryStatus,
-    InstanceSecurityAssessment, LanAgentTargetResolver, LibrarySyncOutcome,
-    LoaderDiagnosticsExporter, MojangLibrarySync, OptiFineManager, OptiFineState, RepairService,
-    ResolvedSecurityPolicy, SavedServer, ScreenshotInfo, ScreenshotManager, SecurityManager,
-    SecurityPolicyService, SecurityStatus, ServerManager, VanillaLaunchPipeline,
-    VersionManifestService, WorldDataPackInfo, WorldInfo, WorldManager, REMOTE_SECURITY_POLICY_URL,
+    classify_minecraft2shell_version, is_minecraft2shell_affected_version, is_quick_play_supported,
+    ForgePreflightManager, FreetypeLibraryStatus, InstanceSecurityAssessment,
+    LanAgentTargetResolver, LibrarySyncOutcome, LoaderDiagnosticsExporter, Minecraft2ShellScope,
+    MojangLibrarySync, OptiFineManager, OptiFineState, RepairService, ResolvedSecurityPolicy,
+    SavedServer, ScreenshotInfo, ScreenshotManager, SecurityManager, SecurityPolicyService,
+    SecurityStatus, ServerManager, VanillaLaunchPipeline, VersionManifestService,
+    WorldDataPackInfo, WorldInfo, WorldManager, REMOTE_SECURITY_POLICY_URL,
 };
 use mcw_models::account::AccountSource;
 use mcw_models::instance::{Instance, InstanceSettings, ModLoader};

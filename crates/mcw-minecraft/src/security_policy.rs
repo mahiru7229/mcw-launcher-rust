@@ -141,8 +141,8 @@ impl SecurityPolicyService {
         paths.cache_root.join("security").join("policy.json")
     }
 
-    /// Deterministic offline baseline compiled into MCW Launcher, containing Mojang's verified
-    /// `3.4.3-mojang-2.15.0` artifact SHA-1s (`26.3`, `26.4-pre-1`) as of 2026-11-25.
+    /// Deterministic offline baseline compiled into MCW Launcher, covering Mojang's verified
+    /// `FreeType 2.15.0+` releases (`26.1+` / `3.4.3-mojang-2.15.0`), scoping active runtime defense to `1.20.5–1.21.11`.
     pub fn embedded_baseline() -> ResolvedSecurityPolicy {
         ResolvedSecurityPolicy {
             policy: SecurityPolicy {
@@ -174,7 +174,7 @@ impl SecurityPolicyService {
             },
             validity: PolicyValidity::OfflineBaseline,
             detail:
-                "Using built-in offline security baseline (Mojang 3.4.3-mojang-2.15.0 verified)."
+                "Using built-in offline security baseline (Mojang 26.1+ FreeType 2.15.0+ verified; active agent scope 1.20.5–1.21.11)."
                     .to_string(),
         }
     }

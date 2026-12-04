@@ -39,7 +39,8 @@ pub use repair::{RepairReport, RepairService};
 pub use rules::LibraryRules;
 pub use screenshots::{ScreenshotInfo, ScreenshotManager};
 pub use security::{
-    FreetypeLibraryStatus, InstanceSecurityAssessment, LibrarySyncOutcome, MojangLibrarySync,
+    classify_minecraft2shell_version, is_minecraft2shell_affected_version, FreetypeLibraryStatus,
+    InstanceSecurityAssessment, LibrarySyncOutcome, Minecraft2ShellScope, MojangLibrarySync,
     SecurityManager, SecurityStatus,
 };
 pub use security_policy::{

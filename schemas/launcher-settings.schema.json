@@ -78,7 +78,7 @@
     "auto_open_logs_on_crash": { "type": "boolean" },
     "mitigate_minecraft2shell": {
       "type": "boolean",
-      "description": "Attach MCW Security Agent to force FT_LOAD_NO_HINTING on FreeType (1.20.5+), mitigating the bikini/minecraft2shell RCE vulnerability."
+      "description": "Attach MCW Security Agent to force FT_LOAD_NO_HINTING on affected FreeType clients (Minecraft 1.20.5–1.21.11), mitigating the bikini/minecraft2shell RCE vulnerability."
     },
     "warn_auto_accept_server_resource_packs": {
       "type": "boolean",

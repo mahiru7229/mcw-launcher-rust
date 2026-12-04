@@ -1117,69 +1117,77 @@ impl McwApp {
                     .inherits_from
                     .clone()
                     .unwrap_or_else(|| prepared.metadata.id.clone());
+                let m2s_in_scope = is_minecraft2shell_affected_version(&base_sync_id);
                 let active_policy = SecurityPolicyService::load_cached(&paths);
-                if let Ok(sync_outcome) = MojangLibrarySync::sync_freetype_for_version(
-                    &paths,
-                    &client,
-                    &base_sync_id,
-                    &active_policy,
-                )
-                .await
-                {
-                    let sync_msg = match &sync_outcome {
-                        LibrarySyncOutcome::AlreadyUpToDate { description, .. } => {
-                            format!("[Security][Sync] {description}")
-                        }
-                        LibrarySyncOutcome::UpdatedPatchedFreetype { description, .. } => {
-                            if let Ok(raw) = fs::read_to_string(paths.version_json(&base_sync_id)) {
-                                if let Ok(fresh_base) =
-                                    serde_json::from_str::<mcw_models::minecraft::VersionMetadata>(&raw)
+                if m2s_in_scope {
+                    if let Ok(sync_outcome) = MojangLibrarySync::sync_freetype_for_version(
+                        &paths,
+                        &client,
+                        &base_sync_id,
+                        &active_policy,
+                    )
+                    .await
+                    {
+                        let sync_msg = match &sync_outcome {
+                            LibrarySyncOutcome::AlreadyUpToDate { description, .. } => {
+                                format!("[Security][Sync] {description}")
+                            }
+                            LibrarySyncOutcome::UpdatedPatchedFreetype { description, .. } => {
+                                if let Ok(raw) =
+                                    fs::read_to_string(paths.version_json(&base_sync_id))
                                 {
-                                    let patched_ft: Vec<_> = fresh_base
-                                        .libraries
-                                        .into_iter()
-                                        .filter(|l| {
-                                            l.name
-                                                .to_ascii_lowercase()
-                                                .contains("org.lwjgl:lwjgl-freetype")
-                                        })
-                                        .collect();
-                                    if !patched_ft.is_empty()
-                                        && prepared.metadata.inherits_from.is_none()
+                                    if let Ok(fresh_base) = serde_json::from_str::<
+                                        mcw_models::minecraft::VersionMetadata,
+                                    >(&raw)
                                     {
-                                        prepared.metadata.libraries.retain(|l| {
-                                            !l.name
-                                                .to_ascii_lowercase()
-                                                .contains("org.lwjgl:lwjgl-freetype")
-                                        });
-                                        prepared.metadata.libraries.extend(patched_ft);
+                                        let patched_ft: Vec<_> = fresh_base
+                                            .libraries
+                                            .into_iter()
+                                            .filter(|l| {
+                                                l.name
+                                                    .to_ascii_lowercase()
+                                                    .contains("org.lwjgl:lwjgl-freetype")
+                                            })
+                                            .collect();
+                                        if !patched_ft.is_empty()
+                                            && prepared.metadata.inherits_from.is_none()
+                                        {
+                                            prepared.metadata.libraries.retain(|l| {
+                                                !l.name
+                                                    .to_ascii_lowercase()
+                                                    .contains("org.lwjgl:lwjgl-freetype")
+                                            });
+                                            prepared.metadata.libraries.extend(patched_ft);
+                                        }
                                     }
                                 }
+                                format!("[Security][Sync] {description}")
                             }
-                            format!("[Security][Sync] {description}")
-                        }
-                        LibrarySyncOutcome::NoPatchAvailable { description, .. } => {
-                            format!("[Security][Sync] {description}")
-                        }
-                        LibrarySyncOutcome::OfflineSkipped { description, .. } => {
-                            format!("[Security][Sync] {description}")
-                        }
-                        LibrarySyncOutcome::RolledBack { reason, .. } => {
-                            format!("[Security][Sync][WARN] {reason}")
-                        }
-                    };
-                    let _ = tx.send(AppEvent::LogReceived {
-                        instance_id: inst.instance_id.clone(),
-                        line: LogLine {
-                            stream: if matches!(sync_outcome, LibrarySyncOutcome::RolledBack { .. })
-                            {
-                                LogStream::Stderr
-                            } else {
-                                LogStream::Stdout
+                            LibrarySyncOutcome::NoPatchAvailable { description, .. } => {
+                                format!("[Security][Sync] {description}")
+                            }
+                            LibrarySyncOutcome::OfflineSkipped { description, .. } => {
+                                format!("[Security][Sync] {description}")
+                            }
+                            LibrarySyncOutcome::RolledBack { reason, .. } => {
+                                format!("[Security][Sync][WARN] {reason}")
+                            }
+                        };
+                        let _ = tx.send(AppEvent::LogReceived {
+                            instance_id: inst.instance_id.clone(),
+                            line: LogLine {
+                                stream: if matches!(
+                                    sync_outcome,
+                                    LibrarySyncOutcome::RolledBack { .. }
+                                ) {
+                                    LogStream::Stderr
+                                } else {
+                                    LogStream::Stdout
+                                },
+                                text: sync_msg,
                             },
-                            text: sync_msg,
-                        },
-                    });
+                        });
+                    }
                 }
 
                 let preflight_assessment = SecurityManager::assess_instance(
@@ -1206,9 +1214,13 @@ impl McwApp {
                     },
                 });
 
-                let uses_freetype =
-                    !matches!(preflight_assessment.freetype_status, FreetypeLibraryStatus::NotUsed);
-                if uses_freetype && warn_auto_accept_server_rp && !bypass_security_rp {
+                let vulnerable_freetype = m2s_in_scope
+                    && preflight_assessment.status != SecurityStatus::Protected
+                    && !matches!(
+                        preflight_assessment.freetype_status,
+                        FreetypeLibraryStatus::NotUsed | FreetypeLibraryStatus::PatchedVerified { .. }
+                    );
+                if vulnerable_freetype && warn_auto_accept_server_rp && !bypass_security_rp {
                     let mc_dir = paths.minecraft_dir(&inst.instance_id);
                     let trusted: HashSet<String> = settings
                         .trusted_resource_pack_servers
@@ -9222,6 +9234,44 @@ pub(crate) fn compute_local_instance_security(
     mitigate_minecraft2shell: bool,
     policy: &ResolvedSecurityPolicy,
 ) -> InstanceSecurityAssessment {
+    match classify_minecraft2shell_version(&inst.version_id) {
+        Minecraft2ShellScope::BeforeAffectedRange => {
+            return InstanceSecurityAssessment {
+                status: SecurityStatus::Protected,
+                status_label: SecurityStatus::Protected.as_str().to_string(),
+                headline: format!("Protected — Outside Affected Range ({})", inst.version_id),
+                description: format!(
+                    "Minecraft {} is below the Minecraft2Shell affected range (1.20.5–1.21.11) and does not use org.lwjgl:lwjgl-freetype. MCW Security Agent is automatically omitted.",
+                    inst.version_id
+                ),
+                freetype_status: FreetypeLibraryStatus::NotUsed,
+                should_attach_agent: false,
+                agent_runtime_state: SecurityAgentRuntimeState::NotLoaded,
+                policy_validity: policy.validity,
+                reasons: Vec::new(),
+                recommended_action: None,
+            };
+        }
+        Minecraft2ShellScope::AfterAffectedRangePatched => {
+            return InstanceSecurityAssessment {
+                status: SecurityStatus::Protected,
+                status_label: SecurityStatus::Protected.as_str().to_string(),
+                headline: format!("Protected — Patched Upstream ({})", inst.version_id),
+                description: format!(
+                    "Minecraft {} is outside MCW's Minecraft2Shell protection scope (1.20.5–1.21.11) because official Mojang releases after 1.21.11 include the FreeType 2.15.0+ fix. MCW Security Agent is automatically disabled.",
+                    inst.version_id
+                ),
+                freetype_status: FreetypeLibraryStatus::NotUsed,
+                should_attach_agent: false,
+                agent_runtime_state: SecurityAgentRuntimeState::NotLoaded,
+                policy_validity: policy.validity,
+                reasons: Vec::new(),
+                recommended_action: None,
+            };
+        }
+        Minecraft2ShellScope::Affected => {}
+    }
+
     let base_json = paths.version_json(&inst.version_id);
     let Ok(base_raw) = fs::read_to_string(&base_json) else {
         return InstanceSecurityAssessment {

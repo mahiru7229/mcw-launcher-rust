@@ -776,7 +776,7 @@ impl McwApp {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(
-                                    "Minecraft 1.20.5+ uses FreeType for TrueType fonts. Servers listed below have \"Server Resource Packs: Enabled\" (auto-accept in servers.dat). Joining an untrusted server lets it push a crafted .ttf font that exploits FreeType's Ins_SHZ hinting bytecode to execute arbitrary native code (RCE) on your PC.",
+                                    "Minecraft 1.20.5–1.21.11 uses unpatched FreeType for TrueType fonts. Servers listed below have \"Server Resource Packs: Enabled\" (auto-accept in servers.dat). Joining an untrusted server lets it push a crafted .ttf font that exploits FreeType's Ins_SHZ hinting bytecode to execute arbitrary native code (RCE) on your PC.",
                                 )
                                 .size(11.5)
                                 .color(p.text),

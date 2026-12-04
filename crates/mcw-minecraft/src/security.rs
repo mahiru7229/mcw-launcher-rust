@@ -96,14 +96,129 @@ pub enum LibrarySyncOutcome {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Minecraft2ShellScope {
+    /// Versions prior to `1.20.5` / `24w03a` (do not use `org.lwjgl:lwjgl-freetype`).
+    BeforeAffectedRange,
+    /// Active affected Minecraft range: `1.20.5` (`24w03a`) through `1.21.11` (inclusive).
+    Affected,
+    /// Releases after `1.21.11` (`1.21.12+`, `1.22+`, `26.1+`), patched upstream by Mojang.
+    AfterAffectedRangePatched,
+}
+
+/// Classifies whether a Minecraft version ID (vanilla, snapshot, or loader-prefixed/suffixed ID)
+/// falls inside the active Minecraft2Shell protection window (`1.20.5`–`1.21.11`).
+///
+/// Unrecognized custom version IDs default conservatively to `Affected` so real library checks apply.
+pub fn classify_minecraft2shell_version(version_id: &str) -> Minecraft2ShellScope {
+    let s = version_id.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return Minecraft2ShellScope::Affected;
+    }
+
+    if s.starts_with("a1.")
+        || s.starts_with("b1.")
+        || s.starts_with("c0.")
+        || s.starts_with("inf-")
+        || s.starts_with("rd-")
+    {
+        return Minecraft2ShellScope::BeforeAffectedRange;
+    }
+
+    let tokens: Vec<&str> = s
+        .split(['-', '_', '+', ' '])
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    for tok in &tokens {
+        if let Some((year, week)) = parse_snapshot_year_week(tok) {
+            return if year < 24 || (year == 24 && week < 3) {
+                Minecraft2ShellScope::BeforeAffectedRange
+            } else if year <= 25 {
+                Minecraft2ShellScope::Affected
+            } else {
+                Minecraft2ShellScope::AfterAffectedRangePatched
+            };
+        }
+    }
+
+    for tok in &tokens {
+        let trimmed = tok.trim_start_matches('v');
+        if let Some((major, minor, patch)) = parse_mc_dotted_version(trimmed) {
+            if major >= 26 {
+                return Minecraft2ShellScope::AfterAffectedRangePatched;
+            }
+            if major == 1 {
+                if minor < 20 || (minor == 20 && patch < 5) {
+                    return Minecraft2ShellScope::BeforeAffectedRange;
+                }
+                if (minor == 20 && patch >= 5) || (minor == 21 && patch <= 11) {
+                    return Minecraft2ShellScope::Affected;
+                }
+                return Minecraft2ShellScope::AfterAffectedRangePatched;
+            }
+        }
+    }
+
+    Minecraft2ShellScope::Affected
+}
+
+/// Returns `true` when `version_id` is within the `1.20.5`–`1.21.11` (or `24w03a`–`25w53z`)
+/// Minecraft2Shell protection window.
+pub fn is_minecraft2shell_affected_version(version_id: &str) -> bool {
+    classify_minecraft2shell_version(version_id) == Minecraft2ShellScope::Affected
+}
+
+fn parse_snapshot_year_week(tok: &str) -> Option<(u32, u32)> {
+    let bytes = tok.as_bytes();
+    if bytes.len() >= 6
+        && bytes[0].is_ascii_digit()
+        && bytes[1].is_ascii_digit()
+        && bytes[2] == b'w'
+        && bytes[3].is_ascii_digit()
+        && bytes[4].is_ascii_digit()
+        && bytes[5].is_ascii_alphabetic()
+    {
+        let year = std::str::from_utf8(&bytes[0..2])
+            .ok()?
+            .parse::<u32>()
+            .ok()?;
+        let week = std::str::from_utf8(&bytes[3..5])
+            .ok()?
+            .parse::<u32>()
+            .ok()?;
+        return Some((year, week));
+    }
+    None
+}
+
+fn parse_mc_dotted_version(tok: &str) -> Option<(u32, u32, u32)> {
+    let parts: Vec<&str> = tok.split('.').collect();
+    if !(2..=3).contains(&parts.len())
+        || !parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let major: u32 = parts[0].parse().ok()?;
+    let minor: u32 = parts[1].parse().ok()?;
+    let patch: u32 = parts.get(2).and_then(|p| p.parse().ok()).unwrap_or(0);
+    if major == 1 || (26..=99).contains(&major) {
+        Some((major, minor, patch))
+    } else {
+        None
+    }
+}
+
 pub struct SecurityManager;
 
 impl SecurityManager {
-    /// Evaluates an instance's real merged dependencies, on-disk library checksums,
-    /// Java runtime compatibility, agent runtime status, and signed policy.
+    /// Evaluates an instance's version scope (`1.20.5–1.21.11`), real merged dependencies,
+    /// on-disk library checksums, Java runtime compatibility, agent runtime status, and signed policy.
     ///
-    /// Never assumes safety from Minecraft's version string alone and always produces
-    /// a detailed human-readable description alongside the status badge.
+    /// Versions outside `1.20.5–1.21.11` (`<= 1.20.4` or Mojang-patched `> 1.21.11` / `26.1+`) are
+    /// reported `PROTECTED` without attaching the Security Agent.
     pub fn assess_instance(
         paths: &LauncherPaths,
         merged_metadata: &VersionMetadata,
@@ -121,6 +236,12 @@ impl SecurityManager {
             .unwrap_or(SecurityAgentRuntimeState::NotLoaded);
         let _ = client;
 
+        let base_version_id = merged_metadata
+            .inherits_from
+            .as_deref()
+            .unwrap_or(&merged_metadata.id);
+        let version_scope = classify_minecraft2shell_version(base_version_id);
+
         let freetype_libs: Vec<&LibraryEntry> = merged_metadata
             .libraries
             .iter()
@@ -136,13 +257,44 @@ impl SecurityManager {
             reasons.push(resolved_policy.detail.clone());
         }
 
+        if version_scope == Minecraft2ShellScope::AfterAffectedRangePatched {
+            let detected_opt = freetype_libs
+                .iter()
+                .filter_map(|lib| extract_maven_version(&lib.name))
+                .next();
+            let ft_detail = detected_opt
+                .as_deref()
+                .map(|ver| format!(" (detected org.lwjgl:lwjgl-freetype:{ver})"))
+                .unwrap_or_default();
+            let ft_status = detected_opt
+                .map(|ver| FreetypeLibraryStatus::PatchedVerified {
+                    version: ver,
+                    verified_artifacts: 0,
+                })
+                .unwrap_or(FreetypeLibraryStatus::NotUsed);
+            return InstanceSecurityAssessment {
+                status: SecurityStatus::Protected,
+                status_label: SecurityStatus::Protected.as_str().to_string(),
+                headline: format!("Protected — Outside Affected Range ({base_version_id})"),
+                description: format!(
+                    "Minecraft {base_version_id} is outside MCW's Minecraft2Shell protection scope (1.20.5–1.21.11) because official Mojang releases after 1.21.11 include the FreeType 2.15.0+ fix{ft_detail}. MCW Security Agent is automatically disabled."
+                ),
+                freetype_status: ft_status,
+                should_attach_agent: false,
+                agent_runtime_state: SecurityAgentRuntimeState::NotLoaded,
+                policy_validity: resolved_policy.validity,
+                reasons,
+                recommended_action: None,
+            };
+        }
+
         if freetype_libs.is_empty() {
             return InstanceSecurityAssessment {
                 status: SecurityStatus::Protected,
                 status_label: SecurityStatus::Protected.as_str().to_string(),
                 headline: "Protected — No FreeType Dependency".to_string(),
                 description: format!(
-                    "Resolved dependencies for '{}' do not use org.lwjgl:lwjgl-freetype (classic STB font path). MCW Security Agent is unnecessary and automatically omitted.",
+                    "Resolved dependencies for '{}' do not use org.lwjgl:lwjgl-freetype (outside the 1.20.5–1.21.11 Minecraft2Shell attack surface). MCW Security Agent is unnecessary and automatically omitted.",
                     merged_metadata.id
                 ),
                 freetype_status: FreetypeLibraryStatus::NotUsed,
@@ -350,7 +502,7 @@ impl SecurityManager {
                 policy_validity: resolved_policy.validity,
                 reasons,
                 recommended_action: Some(
-                    "Enable Minecraft2Shell mitigation in Launcher Settings -> Security or upgrade to a patched Minecraft release (26.3+)."
+                    "Enable Minecraft2Shell mitigation in Launcher Settings -> Security or upgrade to a patched Minecraft release (26.1+)."
                         .to_string(),
                 ),
             };
@@ -410,7 +562,7 @@ impl SecurityManager {
             policy_validity: resolved_policy.validity,
             reasons,
             recommended_action: Some(
-                "Avoid untrusted Server Resource Packs, or sync/upgrade to Minecraft 26.3+ with Mojang FreeType 2.15.0+."
+                "Avoid untrusted Server Resource Packs, or sync/upgrade to Minecraft 26.1+ with Mojang FreeType 2.15.0+."
                     .to_string(),
             ),
         }
@@ -865,11 +1017,32 @@ mod tests {
         let policy = SecurityPolicyService::embedded_baseline();
 
         let lib = make_freetype_lib(&paths, "3.4.3-mojang-2.15.0", b"patched-jar", true);
-        let meta = make_metadata("26.3", vec![lib]);
-        let res = SecurityManager::assess_instance(&paths, &meta, "mc26_3", true, 21, &policy);
-        assert_eq!(res.status, SecurityStatus::Protected);
-        assert!(!res.should_attach_agent);
-        assert!(res.description.contains("3.4.3-mojang-2.15.0"));
+        let meta_263 = make_metadata("26.3", vec![lib.clone()]);
+        let res_263 =
+            SecurityManager::assess_instance(&paths, &meta_263, "mc26_3", true, 21, &policy);
+        assert_eq!(res_263.status, SecurityStatus::Protected);
+        assert!(!res_263.should_attach_agent);
+        assert!(res_263.description.contains("3.4.3-mojang-2.15.0"));
+
+        // In-scope version with verified on-disk patched artifact exercises full SHA-1 verification
+        let meta_backport = make_metadata("1.21.11", vec![lib]);
+        let res_backport = SecurityManager::assess_instance(
+            &paths,
+            &meta_backport,
+            "mc1_21_11_patched",
+            true,
+            21,
+            &policy,
+        );
+        assert_eq!(res_backport.status, SecurityStatus::Protected);
+        assert!(!res_backport.should_attach_agent);
+        assert_eq!(
+            res_backport.freetype_status,
+            FreetypeLibraryStatus::PatchedVerified {
+                version: "3.4.3-mojang-2.15.0".to_string(),
+                verified_artifacts: 1,
+            }
+        );
     }
 
     #[test]
@@ -896,16 +1069,105 @@ mod tests {
     }
 
     #[test]
+    fn classifies_minecraft2shell_version_range_1_20_5_to_1_21_11() {
+        for before in [
+            "1.8.9",
+            "1.20.1",
+            "1.20.4",
+            "1.20.4-pre1",
+            "23w51b",
+            "24w02a",
+            "b1.7.3",
+            "a1.2.6",
+            "1.20.1-forge-47.4.0",
+            "quilt-loader-0.25.0-1.20.4",
+        ] {
+            assert_eq!(
+                classify_minecraft2shell_version(before),
+                Minecraft2ShellScope::BeforeAffectedRange,
+                "expected BeforeAffectedRange for {before}"
+            );
+            assert!(!is_minecraft2shell_affected_version(before));
+        }
+
+        for affected in [
+            "24w03a",
+            "1.20.5",
+            "1.20.5-rc1",
+            "1.20.6",
+            "1.21",
+            "1.21.0",
+            "1.21.1",
+            "1.21.1-neoforge-21.1.72",
+            "1.21.4-fabric-0.16.10",
+            "fabric-loader-0.16.10-1.21.4",
+            "1.21.11",
+            "1.21.11-rc1",
+            "25w45a",
+        ] {
+            assert_eq!(
+                classify_minecraft2shell_version(affected),
+                Minecraft2ShellScope::Affected,
+                "expected Affected for {affected}"
+            );
+            assert!(is_minecraft2shell_affected_version(affected));
+        }
+
+        for after in [
+            "1.21.12",
+            "1.22",
+            "26.1",
+            "26.1-snapshot-1",
+            "26.1.1",
+            "26.2",
+            "26.3",
+            "26.4-pre-1",
+            "26.1-fabric-0.17.0",
+            "26w01a",
+        ] {
+            assert_eq!(
+                classify_minecraft2shell_version(after),
+                Minecraft2ShellScope::AfterAffectedRangePatched,
+                "expected AfterAffectedRangePatched for {after}"
+            );
+            assert!(!is_minecraft2shell_affected_version(after));
+        }
+    }
+
+    #[test]
+    fn treats_post_1_21_11_versions_as_protected_without_agent() {
+        let tmp = tempdir().unwrap();
+        let paths = LauncherPaths::portable(tmp.path());
+        paths.initialize().unwrap();
+        let policy = SecurityPolicyService::embedded_baseline();
+
+        for ver in ["1.21.12", "26.1", "26.2", "26.3"] {
+            let lib = make_freetype_lib(&paths, "3.4.1", b"legacy-341", true);
+            let meta = make_metadata(ver, vec![lib]);
+            let res =
+                SecurityManager::assess_instance(&paths, &meta, "post_12111", true, 21, &policy);
+            assert_eq!(
+                res.status,
+                SecurityStatus::Protected,
+                "expected Protected for {ver}"
+            );
+            assert!(!res.should_attach_agent, "must not attach agent for {ver}");
+            assert!(res.description.contains("1.20.5–1.21.11"));
+        }
+    }
+
+    #[test]
     fn rejects_missing_or_corrupt_freetype_on_disk() {
         let tmp = tempdir().unwrap();
         let paths = LauncherPaths::portable(tmp.path());
         paths.initialize().unwrap();
         let policy = SecurityPolicyService::embedded_baseline();
 
-        // Claims patched 3.4.3-mojang-2.15.0 in metadata, but file is missing on disk!
+        // Claims patched 3.4.3-mojang-2.15.0 on an in-scope 1.21.11 version, but file is missing on disk!
         let missing = make_freetype_lib(&paths, "3.4.3-mojang-2.15.0", b"patched-jar", false);
-        let meta = make_metadata("26.3", vec![missing]);
-        let res = SecurityManager::assess_instance(&paths, &meta, "broken_263", true, 21, &policy);
+        let meta = make_metadata("1.21.11", vec![missing]);
+        let res =
+            SecurityManager::assess_instance(&paths, &meta, "broken_12111", true, 21, &policy);
         assert_ne!(res.status, SecurityStatus::Protected);
         assert_eq!(res.status, SecurityStatus::Unknown);
     }
@@ -938,10 +1200,10 @@ mod tests {
         paths.initialize().unwrap();
         let policy = SecurityPolicyService::embedded_baseline();
 
-        let lib = make_freetype_lib(&paths, "3.4.1", b"old-341", true);
-        let meta = make_metadata("26.2", vec![lib]);
+        let lib = make_freetype_lib(&paths, "3.3.3", b"old-333", true);
+        let meta = make_metadata("1.21.11", vec![lib]);
 
-        let inst_dir = paths.instance_dir("mc26_2");
+        let inst_dir = paths.instance_dir("mc1_21_11");
         let status_file = SecurityAgentManager::status_file_path(&inst_dir);
         fs::create_dir_all(status_file.parent().unwrap()).unwrap();
 
@@ -952,7 +1214,7 @@ mod tests {
         )
         .unwrap();
         let init_only =
-            SecurityManager::assess_instance(&paths, &meta, "mc26_2", true, 21, &policy);
+            SecurityManager::assess_instance(&paths, &meta, "mc1_21_11", true, 21, &policy);
         assert_eq!(
             init_only.agent_runtime_state,
             SecurityAgentRuntimeState::Initialized
@@ -967,7 +1229,8 @@ mod tests {
             r#"{"schema_version":1,"state":"FAILED","patched_methods":0,"detail":"bad classfile"}"#,
         )
         .unwrap();
-        let failed = SecurityManager::assess_instance(&paths, &meta, "mc26_2", true, 21, &policy);
+        let failed =
+            SecurityManager::assess_instance(&paths, &meta, "mc1_21_11", true, 21, &policy);
         assert_eq!(failed.status, SecurityStatus::Unprotected);
     }
 

@@ -1847,7 +1847,7 @@ impl McwApp {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(
-                                    "Warning: Disabling Minecraft2Shell protection leaves unpatched Minecraft 1.20.5+ clients UNPROTECTED against remote code execution via malicious server or resource-pack fonts.",
+                                    "Warning: Disabling Minecraft2Shell protection leaves unpatched Minecraft 1.20.5–1.21.11 clients UNPROTECTED against remote code execution via malicious server or resource-pack fonts.",
                                 )
                                 .size(11.5)
                                 .color(p.danger),
