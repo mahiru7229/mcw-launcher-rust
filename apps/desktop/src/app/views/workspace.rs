@@ -1465,7 +1465,7 @@ impl McwApp {
             .minecraft_dir(&inst.instance_id)
             .join("screenshots");
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(format!("Screenshots ({})", self.selected_screenshots.len()))
                     .strong()
@@ -1501,103 +1501,113 @@ impl McwApp {
             self.ensure_screenshot_thumbnail(&s.path, ctx);
         }
 
-        let avail_w = ui.available_width().max(220.0);
-        let spacing = 10.0_f32;
-        let cols = ((avail_w + spacing) / (216.0 + spacing)).floor().max(1.0) as usize;
-        let card_w =
-            ((avail_w - spacing * ((cols.saturating_sub(1)) as f32)) / (cols as f32)).max(180.0);
-
         ScrollArea::vertical()
             .id_salt("screenshots_list_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                // Compute columns inside ScrollArea so the vertical scrollbar width is respected.
+                let (cols, _card_w, inner_w) = compute_screenshot_grid_layout(ui.available_width());
+                let spacing = 10.0_f32;
+                let img_w = inner_w;
+                let img_h = (img_w * 0.5625).clamp(96.0, 165.0);
+
                 for row in shots_snapshot.chunks(cols) {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = spacing;
                         for s in row {
                             let thumb_tex =
                                 self.screenshot_thumbs.get(&s.path).and_then(|o| o.as_ref());
-                            Frame::new()
-                                .fill(p.surface)
-                                .stroke(Stroke::new(1.0_f32, p.border))
-                                .corner_radius(CornerRadius::same(10))
-                                .inner_margin(egui::Margin::same(8))
-                                .show(ui, |ui| {
-                                    ui.set_width(card_w - 18.0);
-                                    let img_w = (card_w - 20.0).max(150.0);
-                                    let img_h = (img_w * 0.5625).clamp(86.0, 145.0);
-                                    if let Some(tex) = thumb_tex {
-                                        let img_resp = ui.add(
-                                            egui::Image::new(tex)
-                                                .fit_to_exact_size(Vec2::new(img_w, img_h))
-                                                .corner_radius(CornerRadius::same(8))
-                                                .sense(egui::Sense::click()),
+                            // Wrap each card in `ui.vertical` so Frame inherits TopDown layout
+                            // instead of the row's left-to-right layout.
+                            ui.vertical(|ui| {
+                                Frame::new()
+                                    .fill(p.surface)
+                                    .stroke(Stroke::new(1.0_f32, p.border))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(egui::Margin::same(8))
+                                    .show(ui, |ui| {
+                                        ui.set_width(inner_w);
+                                        let box_size = Vec2::new(img_w, img_h);
+                                        let box_resp = ui.allocate_ui_with_layout(
+                                            box_size,
+                                            Layout::centered_and_justified(
+                                                egui::Direction::LeftToRight,
+                                            ),
+                                            |ui| {
+                                                let rect = ui.max_rect();
+                                                ui.painter().rect_filled(
+                                                    rect,
+                                                    CornerRadius::same(8),
+                                                    p.elevated,
+                                                );
+                                                if let Some(tex) = thumb_tex {
+                                                    ui.add(
+                                                        egui::Image::new(tex)
+                                                            .fit_to_exact_size(box_size)
+                                                            .corner_radius(CornerRadius::same(8)),
+                                                    );
+                                                } else {
+                                                    ui.painter().text(
+                                                        rect.center(),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        "Loading...",
+                                                        egui::FontId::proportional(11.5),
+                                                        p.text_muted,
+                                                    );
+                                                }
+                                                ui.interact(
+                                                    rect,
+                                                    ui.make_persistent_id((
+                                                        "shot_card_img",
+                                                        &s.path,
+                                                    )),
+                                                    egui::Sense::click(),
+                                                )
+                                            },
                                         );
-                                        if img_resp
+                                        if box_resp
+                                            .inner
                                             .on_hover_text("Click to preview & rename")
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
                                             .clicked()
                                         {
                                             open_preview = Some(s.path.clone());
                                         }
-                                    } else {
-                                        let (rect, resp) = ui.allocate_exact_size(
-                                            Vec2::new(img_w, img_h),
-                                            egui::Sense::click(),
-                                        );
-                                        ui.painter().rect_filled(
-                                            rect,
-                                            CornerRadius::same(8),
-                                            p.elevated,
-                                        );
-                                        ui.painter().text(
-                                            rect.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            "Loading...",
-                                            egui::FontId::proportional(11.5),
-                                            p.text_muted,
-                                        );
-                                        if resp.clicked() {
-                                            open_preview = Some(s.path.clone());
-                                        }
-                                    }
-                                    ui.add_space(6.0);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&s.file_name)
-                                                .monospace()
-                                                .strong()
-                                                .size(11.5),
+
+                                        ui.add_space(6.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&s.file_name)
+                                                    .monospace()
+                                                    .strong()
+                                                    .size(11.5),
+                                            )
+                                            .truncate(),
                                         )
-                                        .truncate(),
-                                    );
-                                    ui.horizontal(|ui| {
+                                        .on_hover_text(&s.file_name);
                                         ui.label(
                                             RichText::new(format_bytes(s.file_size_bytes))
                                                 .monospace()
                                                 .size(10.5)
                                                 .color(p.text_muted),
                                         );
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                if ui
-                                                    .small_button(
-                                                        RichText::new("Del").color(p.danger),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    delete_path = Some(s.path.clone());
-                                                }
-                                                if ui.small_button("Open").clicked() {
-                                                    open_external(&s.path.display().to_string());
-                                                }
-                                                if ui.small_button("Preview").clicked() {
-                                                    open_preview = Some(s.path.clone());
-                                                }
-                                            },
-                                        );
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            if ui.small_button("Preview").clicked() {
+                                                open_preview = Some(s.path.clone());
+                                            }
+                                            if ui.small_button("Open").clicked() {
+                                                open_external(&s.path.display().to_string());
+                                            }
+                                            if ui
+                                                .small_button(RichText::new("Del").color(p.danger))
+                                                .clicked()
+                                            {
+                                                delete_path = Some(s.path.clone());
+                                            }
+                                        });
                                     });
-                                });
+                            });
                         }
                     });
                     ui.add_space(8.0);
@@ -2644,4 +2654,43 @@ fn render_mod_toggle_switch(ui: &mut egui::Ui, p: ThemePalette, enabled: bool) -
         );
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Computes `(cols, card_w, inner_w)` for the Screenshots gallery grid from `avail_w` inside ScrollArea.
+pub(crate) fn compute_screenshot_grid_layout(avail_w: f32) -> (usize, f32, f32) {
+    const SPACING: f32 = 10.0;
+    const MIN_CARD_W: f32 = 236.0;
+    const CARD_CHROME_W: f32 = 18.0; // Margin::same(8) * 2 + Stroke 1.0 * 2
+    let safe_w = (avail_w - 4.0).max(200.0);
+    let cols = (((safe_w + SPACING) / (MIN_CARD_W + SPACING)).floor() as usize).clamp(1, 5);
+    let card_w = ((safe_w - SPACING * (cols.saturating_sub(1) as f32)) / (cols as f32)).max(190.0);
+    let inner_w = (card_w - CARD_CHROME_W).max(168.0);
+    (cols, card_w, inner_w)
+}
+
+#[cfg(test)]
+mod screenshot_layout_tests {
+    use super::compute_screenshot_grid_layout;
+
+    #[test]
+    fn screenshot_grid_layout_never_overflows_available_width() {
+        for avail_w in [
+            240.0_f32, 360.0, 480.0, 720.0, 1024.0, 1280.0, 1920.0, 2560.0,
+        ] {
+            let (cols, card_w, inner_w) = compute_screenshot_grid_layout(avail_w);
+            assert!(
+                (1..=5).contains(&cols),
+                "cols out of bounds for {avail_w}: {cols}"
+            );
+            assert!(
+                inner_w >= 168.0,
+                "inner_w too narrow for {avail_w}: {inner_w}"
+            );
+            let total_w = (cols as f32) * card_w + ((cols - 1) as f32) * 10.0;
+            assert!(
+                total_w <= avail_w + 0.01,
+                "grid overflows avail_w={avail_w}: total_w={total_w} (cols={cols}, card_w={card_w})"
+            );
+        }
+    }
 }

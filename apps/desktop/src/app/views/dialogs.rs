@@ -4979,15 +4979,20 @@ impl McwApp {
             p,
             notice.as_ref(),
             |ui| {
+                let preview_h = (ui.available_height() - 56.0).clamp(160.0, 420.0);
+                let max_size = Vec2::new(ui.available_width().max(260.0), preview_h);
                 if let Some((_, ref tex)) = self.screenshot_preview_texture {
-                    let max_size = Vec2::new(ui.available_width().max(300.0), 390.0);
-                    ui.centered_and_justified(|ui| {
-                        ui.add(
-                            egui::Image::new(tex)
-                                .fit_to_exact_size(max_size)
-                                .corner_radius(CornerRadius::same(8)),
-                        );
-                    });
+                    ui.allocate_ui_with_layout(
+                        max_size,
+                        Layout::centered_and_justified(egui::Direction::TopDown),
+                        |ui| {
+                            ui.add(
+                                egui::Image::new(tex)
+                                    .fit_to_exact_size(max_size)
+                                    .corner_radius(CornerRadius::same(8)),
+                            );
+                        },
+                    );
                 } else {
                     ui.label(RichText::new("Unable to decode image preview.").color(p.warning));
                 }
