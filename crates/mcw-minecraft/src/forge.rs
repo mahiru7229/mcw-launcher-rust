@@ -9,6 +9,7 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use tracing::info;
 use zip::ZipArchive;
 
@@ -190,26 +191,7 @@ impl<'a> ForgeLoaderService<'a> {
             return Ok(found.clone());
         }
         // Fallback direct URL construction if exact version wasn't in trimmed list.
-        let url = match family {
-            ForgeFamily::Forge => {
-                let coord = format!("{game_version}-{clean}");
-                format!("{FORGE_MAVEN_ROOT}/{coord}/forge-{coord}-installer.jar")
-            }
-            ForgeFamily::NeoForge => {
-                if game_version == "1.20.1" {
-                    let coord = format!("{game_version}-{clean}");
-                    format!("{NEOFORGE_LEGACY_ROOT}/{coord}/forge-{coord}-installer.jar")
-                } else {
-                    format!("{NEOFORGE_MODERN_ROOT}/{clean}/neoforge-{clean}-installer.jar")
-                }
-            }
-        };
-        Ok(ForgeLoaderVersion {
-            family,
-            game_version: game_version.to_string(),
-            loader_version: clean.to_string(),
-            installer_url: url,
-        })
+        Ok(build_direct_loader_version(family, game_version, clean))
     }
 
     pub async fn download_installer(&self, entry: &ForgeLoaderVersion) -> Result<PathBuf> {
@@ -269,9 +251,81 @@ impl<'a> ForgeLoaderService<'a> {
     where
         F: Fn(u64, u64) + Send + Sync + 'static,
     {
-        let entry = self
-            .resolve_version(family, &base.id, requested_version)
-            .await?;
+        let clean = requested_version
+            .trim()
+            .strip_prefix(&format!("{}-", base.id))
+            .unwrap_or(requested_version.trim());
+        let is_pinned =
+            !clean.is_empty() && clean != "-1" && !clean.eq_ignore_ascii_case("latest");
+
+        let mut entry = if is_pinned {
+            let direct = build_direct_loader_version(family, &base.id, clean);
+            let cache_id = format!(
+                "{}-{}-{}",
+                family.as_str(),
+                direct.game_version,
+                direct.loader_version
+            );
+            if let Some(cached) = load_cached_version_metadata(&self.paths.version_json(&cache_id))
+            {
+                return Ok(cached);
+            }
+            direct
+        } else {
+            let resolved = self
+                .resolve_version(family, &base.id, requested_version)
+                .await?;
+            let cache_id = format!(
+                "{}-{}-{}",
+                family.as_str(),
+                resolved.game_version,
+                resolved.loader_version
+            );
+            if let Some(cached) = load_cached_version_metadata(&self.paths.version_json(&cache_id))
+            {
+                return Ok(cached);
+            }
+            resolved
+        };
+
+        let on_bytes_cb: std::sync::Arc<dyn Fn(u64, u64) + Send + Sync> =
+            std::sync::Arc::new(on_bytes);
+
+        let installer_jar = {
+            let cb_first = std::sync::Arc::clone(&on_bytes_cb);
+            match self
+                .download_installer_with_progress(&entry, move |d, t| cb_first(d, t))
+                .await
+            {
+                Ok(jar) => jar,
+                Err(first_err) if is_pinned => {
+                    let resolved = self
+                        .resolve_version(family, &base.id, requested_version)
+                        .await?;
+                    if resolved.installer_url != entry.installer_url {
+                        entry = resolved;
+                        let resolved_cache_id = format!(
+                            "{}-{}-{}",
+                            family.as_str(),
+                            entry.game_version,
+                            entry.loader_version
+                        );
+                        if let Some(cached) = load_cached_version_metadata(
+                            &self.paths.version_json(&resolved_cache_id),
+                        ) {
+                            return Ok(cached);
+                        }
+                        let cb_retry = std::sync::Arc::clone(&on_bytes_cb);
+                        self.download_installer_with_progress(&entry, move |d, t| cb_retry(d, t))
+                            .await?
+                    } else {
+                        return Err(first_err);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        };
+
         let cache_id = format!(
             "{}-{}-{}",
             family.as_str(),
@@ -280,161 +334,199 @@ impl<'a> ForgeLoaderService<'a> {
         );
         let cache_path = self.paths.version_json(&cache_id);
 
-        if cache_path.is_file() {
-            if let Ok(raw) = fs::read_to_string(&cache_path) {
-                if let Ok(cached) = serde_json::from_str::<VersionMetadata>(&raw) {
-                    return Ok(cached);
-                }
-            }
-        }
-
         info!(
             family = family.as_str(),
             game = %entry.game_version,
             loader = %entry.loader_version,
-            "Downloading Forge/NeoForge installer"
+            "Installing Forge/NeoForge profile"
         );
-        let installer_jar = self
-            .download_installer_with_progress(&entry, on_bytes)
-            .await?;
 
-        // Check if this is a legacy (pre-1.13, e.g. 1.12.2) Forge installer with `versionInfo`
-        // embedded in `install_profile.json`.
-        let merged = if let Some(legacy) = try_read_legacy_profile(&installer_jar)? {
-            info!("Installing legacy Forge profile directly (no Swing UI)");
-            self.extract_legacy_universal_jar(&installer_jar, &legacy.install)?;
-            merge_forge_profile(base, &legacy.version_info, &self.paths.libraries_dir())
-        } else {
-            info!("Installing modern Forge/NeoForge profile via --installClient");
-            let profile = self.run_modern_installer(&installer_jar, base, installer_java)?;
-            merge_forge_profile(base, &profile, &self.paths.libraries_dir())
-        };
+        let paths_owned = self.paths.clone();
+        let base_owned = base.clone();
+        let java_owned = installer_java.map(Path::to_path_buf);
+        let merged = tokio::task::spawn_blocking(move || -> Result<VersionMetadata> {
+            // Check if this is a legacy (pre-1.13, e.g. 1.12.2) Forge installer with `versionInfo`
+            // embedded in `install_profile.json`.
+            let merged = if let Some(legacy) = try_read_legacy_profile(&installer_jar)? {
+                info!("Installing legacy Forge profile directly (no Swing UI)");
+                extract_legacy_universal_jar_at(&paths_owned, &installer_jar, &legacy.install)?;
+                merge_forge_profile(&base_owned, &legacy.version_info, &paths_owned.libraries_dir())
+            } else {
+                info!("Installing modern Forge/NeoForge profile via --installClient");
+                let profile = run_modern_installer_at(
+                    &paths_owned,
+                    &installer_jar,
+                    &base_owned,
+                    java_owned.as_deref(),
+                )?;
+                merge_forge_profile(&base_owned, &profile, &paths_owned.libraries_dir())
+            };
+            if let Ok(serialized) = serde_json::to_string_pretty(&merged) {
+                let _ = atomic_write_text(&cache_path, &serialized);
+            }
+            Ok(merged)
+        })
+        .await
+        .map_err(|e| MinecraftError::InvalidMetadata(format!("Forge installer task error: {e}")))??;
 
-        if let Ok(serialized) = serde_json::to_string_pretty(&merged) {
-            let _ = atomic_write_text(&cache_path, &serialized);
-        }
         Ok(merged)
     }
+}
 
-    fn extract_legacy_universal_jar(
-        &self,
-        installer_jar: &Path,
-        install: &LegacyInstallSection,
-    ) -> Result<()> {
-        let rel = crate::modloader::maven_coordinate_to_path(&install.path).ok_or_else(|| {
-            MinecraftError::InvalidMetadata(format!(
-                "Invalid legacy Forge Maven coordinate: {}",
-                install.path
-            ))
-        })?;
-        let dest = LauncherPaths::safe_join_relative(&self.paths.libraries_dir(), &rel)?;
-        if dest.is_file() {
-            return Ok(());
-        }
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
+fn load_cached_version_metadata(cache_path: &Path) -> Option<VersionMetadata> {
+    if !cache_path.is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(cache_path).ok()?;
+    serde_json::from_str::<VersionMetadata>(&raw).ok()
+}
 
-        let file = File::open(installer_jar)?;
-        let mut archive = ZipArchive::new(file)?;
-        let member_name = install.file_path.trim_start_matches('/');
-        let mut entry = archive.by_name(member_name).map_err(|_| {
-            MinecraftError::InvalidMetadata(format!(
-                "Legacy Forge installer is missing embedded universal JAR '{member_name}'"
-            ))
-        })?;
-        let mut out = File::create(&dest)?;
-        io::copy(&mut entry, &mut out)?;
-        Ok(())
+fn build_direct_loader_version(
+    family: ForgeFamily,
+    game_version: &str,
+    clean_loader_ver: &str,
+) -> ForgeLoaderVersion {
+    let url = match family {
+        ForgeFamily::Forge => {
+            let coord = format!("{game_version}-{clean_loader_ver}");
+            format!("{FORGE_MAVEN_ROOT}/{coord}/forge-{coord}-installer.jar")
+        }
+        ForgeFamily::NeoForge => {
+            if game_version == "1.20.1" {
+                let coord = format!("{game_version}-{clean_loader_ver}");
+                format!("{NEOFORGE_LEGACY_ROOT}/{coord}/forge-{coord}-installer.jar")
+            } else {
+                format!(
+                    "{NEOFORGE_MODERN_ROOT}/{clean_loader_ver}/neoforge-{clean_loader_ver}-installer.jar"
+                )
+            }
+        }
+    };
+    ForgeLoaderVersion {
+        family,
+        game_version: game_version.to_string(),
+        loader_version: clean_loader_ver.to_string(),
+        installer_url: url,
+    }
+}
+
+fn extract_legacy_universal_jar_at(
+    paths: &LauncherPaths,
+    installer_jar: &Path,
+    install: &LegacyInstallSection,
+) -> Result<()> {
+    let rel = crate::modloader::maven_coordinate_to_path(&install.path).ok_or_else(|| {
+        MinecraftError::InvalidMetadata(format!(
+            "Invalid legacy Forge Maven coordinate: {}",
+            install.path
+        ))
+    })?;
+    let dest = LauncherPaths::safe_join_relative(&paths.libraries_dir(), &rel)?;
+    if dest.is_file() {
+        return Ok(());
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
     }
 
-    fn run_modern_installer(
-        &self,
-        installer_jar: &Path,
-        base: &VersionMetadata,
-        installer_java: Option<&Path>,
-    ) -> Result<ForgeVersionJson> {
-        let staging = self
-            .paths
-            .cache_root
-            .join("forge-staging")
-            .join(format!("stage-{}", base.id));
-        if staging.exists() {
-            let _ = fs::remove_dir_all(&staging);
-        }
-        fs::create_dir_all(staging.join("versions").join(&base.id))?;
-        fs::create_dir_all(staging.join("libraries"))?;
-        fs::write(staging.join("launcher_profiles.json"), r#"{"profiles":{}}"#)?;
+    let file = File::open(installer_jar)?;
+    let mut archive = ZipArchive::new(io::BufReader::new(file))?;
+    let member_name = install.file_path.trim_start_matches('/');
+    let mut entry = archive.by_name(member_name).map_err(|_| {
+        MinecraftError::InvalidMetadata(format!(
+            "Legacy Forge installer is missing embedded universal JAR '{member_name}'"
+        ))
+    })?;
+    let mut out = io::BufWriter::new(File::create(&dest)?);
+    io::copy(&mut entry, &mut out)?;
+    Ok(())
+}
 
-        // Copy base client.jar & version.json into staging so Forge/NeoForge processors find them.
-        let base_jar = self.paths.client_jar(&base.id);
-        let base_json = self.paths.version_json(&base.id);
-        if base_jar.is_file() {
-            let _ = fs::copy(
-                &base_jar,
-                staging
-                    .join("versions")
-                    .join(&base.id)
-                    .join(format!("{}.jar", base.id)),
-            );
-        }
-        if base_json.is_file() {
-            let _ = fs::copy(
-                &base_json,
-                staging
-                    .join("versions")
-                    .join(&base.id)
-                    .join(format!("{}.json", base.id)),
-            );
-        }
-
-        if let Some(java_exe) = installer_java {
-            let resolved_java = mcw_runtime::prefer_javaw_on_windows(java_exe);
-            let mut cmd = Command::new(&resolved_java);
-            cmd.arg("-jar")
-                .arg(installer_jar)
-                .arg("--installClient")
-                .arg(&staging);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                cmd.creation_flags(CREATE_NO_WINDOW);
-            }
-            let output = cmd.output()?;
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                return Err(MinecraftError::InvalidMetadata(format!(
-                    "Forge/NeoForge installer failed: {stderr}\n{stdout}"
-                )));
-            }
-            // Copy generated libraries from staging into shared cache/libraries/
-            copy_dir_merge(&staging.join("libraries"), &self.paths.libraries_dir())?;
-        }
-
-        // Extract version.json from staging/versions or directly from installer JAR
-        let staged_profile = find_generated_version_json(&staging.join("versions"), &base.id);
-        let raw = if let Some(path) = staged_profile {
-            fs::read_to_string(path)?
-        } else {
-            let file = File::open(installer_jar)?;
-            let mut archive = ZipArchive::new(file)?;
-            let mut buf = String::new();
-            archive
-                .by_name("version.json")
-                .map_err(|_| {
-                    MinecraftError::InvalidMetadata(
-                        "Forge/NeoForge installer is missing version.json".to_string(),
-                    )
-                })?
-                .read_to_string(&mut buf)?;
-            buf
-        };
-
+fn run_modern_installer_at(
+    paths: &LauncherPaths,
+    installer_jar: &Path,
+    base: &VersionMetadata,
+    installer_java: Option<&Path>,
+) -> Result<ForgeVersionJson> {
+    let staging = paths
+        .cache_root
+        .join("forge-staging")
+        .join(format!("stage-{}", base.id));
+    if staging.exists() {
         let _ = fs::remove_dir_all(&staging);
-        Ok(serde_json::from_str(&raw)?)
     }
+    fs::create_dir_all(staging.join("versions").join(&base.id))?;
+    fs::create_dir_all(staging.join("libraries"))?;
+    fs::write(staging.join("launcher_profiles.json"), r#"{"profiles":{}}"#)?;
+
+    // Copy base client.jar & version.json into staging so Forge/NeoForge processors find them.
+    let base_jar = paths.client_jar(&base.id);
+    let base_json = paths.version_json(&base.id);
+    if base_jar.is_file() {
+        let _ = fs::copy(
+            &base_jar,
+            staging
+                .join("versions")
+                .join(&base.id)
+                .join(format!("{}.jar", base.id)),
+        );
+    }
+    if base_json.is_file() {
+        let _ = fs::copy(
+            &base_json,
+            staging
+                .join("versions")
+                .join(&base.id)
+                .join(format!("{}.json", base.id)),
+        );
+    }
+
+    if let Some(java_exe) = installer_java {
+        let resolved_java = mcw_runtime::prefer_javaw_on_windows(java_exe);
+        let mut cmd = Command::new(&resolved_java);
+        cmd.arg("-jar")
+            .arg(installer_jar)
+            .arg("--installClient")
+            .arg(&staging);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let output = cmd.output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            return Err(MinecraftError::InvalidMetadata(format!(
+                "Forge/NeoForge installer failed: {stderr}\n{stdout}"
+            )));
+        }
+        // Copy generated libraries from staging into shared cache/libraries/
+        copy_dir_merge(&staging.join("libraries"), &paths.libraries_dir())?;
+    }
+
+    // Extract version.json from staging/versions or directly from installer JAR
+    let staged_profile = find_generated_version_json(&staging.join("versions"), &base.id);
+    let raw = if let Some(path) = staged_profile {
+        fs::read_to_string(path)?
+    } else {
+        let file = File::open(installer_jar)?;
+        let mut archive = ZipArchive::new(io::BufReader::new(file))?;
+        let mut buf = String::new();
+        archive
+            .by_name("version.json")
+            .map_err(|_| {
+                MinecraftError::InvalidMetadata(
+                    "Forge/NeoForge installer is missing version.json".to_string(),
+                )
+            })?
+            .read_to_string(&mut buf)?;
+        buf
+    };
+
+    let _ = fs::remove_dir_all(&staging);
+    Ok(serde_json::from_str(&raw)?)
 }
 
 fn try_read_legacy_profile(installer_jar: &Path) -> Result<Option<LegacyInstallProfile>> {
@@ -553,7 +645,8 @@ fn merge_forge_profile(
 }
 
 pub fn extract_xml_versions(xml: &str) -> Vec<String> {
-    let re = Regex::new(r"<version>([^<]+)</version>").unwrap();
+    static XML_VER_RE: OnceLock<Regex> = OnceLock::new();
+    let re = XML_VER_RE.get_or_init(|| Regex::new(r"<version>([^<]+)</version>").unwrap());
     re.captures_iter(xml)
         .filter_map(|c| c.get(1).map(|m| m.as_str().trim().to_string()))
         .filter(|s| !s.is_empty())
@@ -585,5 +678,46 @@ mod tests {
         assert!(neoforge_matches_mc("1.21.4", "21.4.120"));
         assert!(!neoforge_matches_mc("1.21.4", "21.1.50"));
         assert!(neoforge_matches_mc("1.21", "21.0.14"));
+    }
+
+    #[tokio::test]
+    async fn forge_install_and_merge_uses_cached_profile_without_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = LauncherPaths::portable(dir.path());
+        paths.initialize().unwrap();
+
+        let base = VersionMetadata {
+            id: "1.20.1".to_string(),
+            version_type: "release".to_string(),
+            main_class: "net.minecraft.client.main.Main".to_string(),
+            inherits_from: None,
+            asset_index: None,
+            assets: Some("5".to_string()),
+            downloads: None,
+            libraries: vec![],
+            java_version: None,
+            arguments: None,
+            minecraft_arguments: None,
+        };
+        let mut cached_forge = base.clone();
+        cached_forge.id = "1.20.1-forge-47.3.0".to_string();
+        cached_forge.inherits_from = Some("1.20.1".to_string());
+        cached_forge.main_class = "cpw.mods.bootstraplauncher.BootstrapLauncher".to_string();
+
+        let cache_path = paths.version_json("forge-1.20.1-47.3.0");
+        fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+        fs::write(&cache_path, serde_json::to_string(&cached_forge).unwrap()).unwrap();
+
+        let client = DownloadClient::new().unwrap();
+        let svc = ForgeLoaderService::new(&paths, &client);
+        let loaded = svc
+            .install_and_merge(ForgeFamily::Forge, &base, "1.20.1-47.3.0", None)
+            .await
+            .expect("pinned cached Forge profile must load offline without network");
+        assert_eq!(loaded.id, "1.20.1-forge-47.3.0");
+        assert_eq!(
+            loaded.main_class,
+            "cpw.mods.bootstraplauncher.BootstrapLauncher"
+        );
     }
 }

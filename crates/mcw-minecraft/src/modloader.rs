@@ -7,7 +7,6 @@ use mcw_storage::{atomic_write_text, LauncherPaths};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs;
-use tracing::warn;
 
 const FABRIC_META_BASE: &str = "https://meta.fabricmc.net/v2";
 const QUILT_META_BASE: &str = "https://meta.quiltmc.org/v3";
@@ -154,6 +153,14 @@ impl<'a> ModLoaderService<'a> {
         let cache_id = format!("{}-{}-{}", kind.as_str(), resolved_loader, base.id);
         let cache_path = self.paths.version_json(&cache_id);
 
+        if cache_path.is_file() {
+            if let Ok(raw) = fs::read_to_string(&cache_path) {
+                if let Ok(profile) = serde_json::from_str::<LoaderProfileJson>(&raw) {
+                    return Ok(merge_loader_profile(base, &profile, kind.default_maven()));
+                }
+            }
+        }
+
         let url = format!(
             "{}/versions/loader/{}/{}/profile/json",
             kind.meta_base(),
@@ -161,20 +168,8 @@ impl<'a> ModLoaderService<'a> {
             resolved_loader
         );
 
-        let raw = match self.client.get_text(&url).await {
-            Ok(text) => {
-                let _ = atomic_write_text(&cache_path, &text);
-                text
-            }
-            Err(net_err) => {
-                if cache_path.is_file() {
-                    warn!(error = %net_err, "Using cached {} profile JSON", kind.as_str());
-                    fs::read_to_string(&cache_path)?
-                } else {
-                    return Err(net_err.into());
-                }
-            }
-        };
+        let raw = self.client.get_text(&url).await?;
+        let _ = atomic_write_text(&cache_path, &raw);
 
         let profile: LoaderProfileJson = serde_json::from_str(&raw)?;
         Ok(merge_loader_profile(base, &profile, kind.default_maven()))
@@ -325,5 +320,56 @@ mod tests {
             art.url,
             "https://maven.fabricmc.net/net/fabricmc/fabric-loader/0.16.10/fabric-loader-0.16.10.jar"
         );
+    }
+
+    #[tokio::test]
+    async fn fabric_install_and_merge_uses_cached_profile_without_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = LauncherPaths::portable(dir.path());
+        paths.initialize().unwrap();
+
+        let base = VersionMetadata {
+            id: "1.21.4".to_string(),
+            version_type: "release".to_string(),
+            main_class: "net.minecraft.client.main.Main".to_string(),
+            inherits_from: None,
+            asset_index: None,
+            assets: Some("19".to_string()),
+            downloads: None,
+            libraries: vec![],
+            java_version: None,
+            arguments: None,
+            minecraft_arguments: None,
+        };
+
+        let cache_path = paths.version_json("fabric-0.16.10-1.21.4");
+        fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+        fs::write(
+            &cache_path,
+            r#"{
+                "id": "fabric-loader-0.16.10-1.21.4",
+                "mainClass": "net.fabricmc.loader.impl.launch.knot.KnotClient",
+                "libraries": [
+                    {
+                        "name": "net.fabricmc:fabric-loader:0.16.10",
+                        "url": "https://maven.fabricmc.net/"
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let client = DownloadClient::new().unwrap();
+        let svc = ModLoaderService::new(&paths, &client);
+        let merged = svc
+            .install_and_merge(LoaderKind::Fabric, &base, "0.16.10")
+            .await
+            .expect("pinned cached Fabric profile must load offline without network");
+        assert_eq!(merged.id, "fabric-loader-0.16.10-1.21.4");
+        assert_eq!(
+            merged.main_class,
+            "net.fabricmc.loader.impl.launch.knot.KnotClient"
+        );
+        assert_eq!(merged.libraries.len(), 1);
     }
 }
