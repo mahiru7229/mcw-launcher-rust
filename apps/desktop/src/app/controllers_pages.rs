@@ -246,16 +246,12 @@ impl McwApp {
         let api_key = self.resolved_cf_api_key();
         let page_size = BROWSER_PAGE_SIZE;
         let offset = self.browser_page.saturating_mul(page_size);
-        let cache_path = self
-            .paths
-            .cache_root
-            .join("providers")
-            .join("api_cache.sqlite");
+        let cache = self.provider_cache.clone();
+        let http = self.download_client.http().clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
 
         self.runtime.spawn(async move {
-            let cache = ApiCache::open(&cache_path).ok().map(Arc::new);
             let mut mr_res = Ok(Vec::new());
             let mut cf_res = Ok(Vec::new());
             let mut ftb_res = Ok(Vec::new());
@@ -266,7 +262,7 @@ impl McwApp {
             match provider {
                 BrowserProvider::Modrinth => {
                     match async {
-                        let mr = ModrinthClient::new(cache).map_err(|e| e.to_string())?;
+                        let mr = ModrinthClient::with_client(http, cache);
                         let search = mr
                             .search(&ModrinthSearchParams {
                                 query,
@@ -292,8 +288,8 @@ impl McwApp {
                 }
                 BrowserProvider::CurseForge => {
                     match async {
-                        let cf =
-                            CurseForgeClient::new(api_key, cache).map_err(|e| e.to_string())?;
+                        let cf = CurseForgeClient::with_client(http, api_key, cache)
+                            .map_err(|e| e.to_string())?;
                         let search = cf
                             .search(&CurseForgeSearchParams {
                                 query,
@@ -324,7 +320,7 @@ impl McwApp {
                 }
                 BrowserProvider::Ftb => {
                     match async {
-                        let ftb = FtbClient::new(cache).map_err(|e| e.to_string())?;
+                        let ftb = FtbClient::with_client(http, cache);
                         let all = ftb
                             .search_packs(&query, 50)
                             .await
@@ -348,7 +344,7 @@ impl McwApp {
                 }
                 BrowserProvider::AtLauncher => {
                     match async {
-                        let atl = AtLauncherClient::new(cache).map_err(|e| e.to_string())?;
+                        let atl = AtLauncherClient::with_client(http, cache);
                         atl.search_paged(&query, offset as usize, page_size as usize)
                             .await
                             .map_err(|e| e.to_string())
@@ -364,7 +360,7 @@ impl McwApp {
                 }
                 BrowserProvider::Technic => {
                     match async {
-                        let technic = TechnicClient::new(cache).map_err(|e| e.to_string())?;
+                        let technic = TechnicClient::with_client(http, cache);
                         let all = technic.search(&query).await.map_err(|e| e.to_string())?;
                         let tot = all.len() as u32;
                         let page: Vec<_> = all

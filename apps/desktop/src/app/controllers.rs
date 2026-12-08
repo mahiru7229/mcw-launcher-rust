@@ -474,11 +474,7 @@ impl McwApp {
             mc_dir.join(kind.folder_name())
         };
         let api_key = self.resolved_cf_api_key();
-        let cache_path = self
-            .paths
-            .cache_root
-            .join("providers")
-            .join("api_cache.sqlite");
+        let cache = self.provider_cache.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         let slug = item_key.clone();
@@ -486,10 +482,10 @@ impl McwApp {
 
         self.runtime.spawn(async move {
             let res = async {
-                let cache = ApiCache::open(&cache_path).ok().map(Arc::new);
+                let http = downloader.http().clone();
                 let path = if provider_is_cf {
-                    let client =
-                        CurseForgeClient::new(api_key, cache).map_err(|e| e.to_string())?;
+                    let client = CurseForgeClient::with_client(http, api_key, cache)
+                        .map_err(|e| e.to_string())?;
                     client
                         .install_content_pack(
                             cf_mod_id.unwrap_or(0),
@@ -501,7 +497,7 @@ impl McwApp {
                         .await
                         .map_err(|e| e.to_string())?
                 } else {
-                    let mr = ModrinthClient::new(cache).map_err(|e| e.to_string())?;
+                    let mr = ModrinthClient::with_client(http, cache);
                     mr.install_content_pack(&slug, &inst.version_id, &target_dir, &downloader)
                         .await
                         .map_err(|e| e.to_string())?
@@ -1559,41 +1555,35 @@ impl McwApp {
             return;
         }
         let url_owned = u.to_string();
+        let http = self.download_client.http().clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
 
         self.runtime.spawn(async move {
-            let ok_bytes = reqwest::Client::builder()
-                .user_agent(mcw_models::user_agent())
-                .timeout(Duration::from_secs(10))
-                .build()
-                .ok();
-            if let Some(http) = ok_bytes {
-                if let Ok(resp) = http.get(&url_owned).send().await {
-                    if resp.status().is_success() {
-                        if let Ok(bytes) = resp.bytes().await {
-                            let decoded = tokio::task::spawn_blocking(move || {
-                                let img = image::load_from_memory(&bytes).ok()?;
-                                let thumb = img.resize_to_fill(
-                                    48,
-                                    48,
-                                    image::imageops::FilterType::Triangle,
-                                );
-                                let rgba = thumb.to_rgba8();
-                                let (w, h) = rgba.dimensions();
-                                Some(([w as usize, h as usize], rgba.into_raw()))
-                            })
-                            .await
-                            .ok()
-                            .flatten();
-                            if let Some((size, rgba)) = decoded {
-                                let _ = tx.send(AppEvent::ThumbnailLoaded {
-                                    url: url_owned,
-                                    size,
-                                    rgba,
-                                });
-                                ctx.request_repaint();
-                            }
+            if let Ok(resp) = http.get(&url_owned).send().await {
+                if resp.status().is_success() {
+                    if let Ok(bytes) = resp.bytes().await {
+                        let decoded = tokio::task::spawn_blocking(move || {
+                            let img = image::load_from_memory(&bytes).ok()?;
+                            let thumb = img.resize_to_fill(
+                                48,
+                                48,
+                                image::imageops::FilterType::Triangle,
+                            );
+                            let rgba = thumb.to_rgba8();
+                            let (w, h) = rgba.dimensions();
+                            Some(([w as usize, h as usize], rgba.into_raw()))
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        if let Some((size, rgba)) = decoded {
+                            let _ = tx.send(AppEvent::ThumbnailLoaded {
+                                url: url_owned,
+                                size,
+                                rgba,
+                            });
+                            ctx.request_repaint();
                         }
                     }
                 }
@@ -1825,18 +1815,14 @@ impl McwApp {
             };
         }
 
-        let cache_path = self
-            .paths
-            .cache_root
-            .join("providers")
-            .join("api_cache.sqlite");
+        let cache = self.provider_cache.clone();
+        let http = self.download_client.http().clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
 
         self.runtime.spawn(async move {
             let res = async {
-                let cache = ApiCache::open(&cache_path).ok().map(Arc::new);
-                let mr = ModrinthClient::new(cache).map_err(|e| e.to_string())?;
+                let mr = ModrinthClient::with_client(http, cache);
                 // Fetch all project versions so the user can filter by Release/Beta/Alpha, MC version, and Loader in the dialog
                 let versions = mr
                     .list_versions(&slug, None, None)
@@ -1959,18 +1945,15 @@ impl McwApp {
         };
 
         let api_key = self.resolved_cf_api_key();
-        let cache_path = self
-            .paths
-            .cache_root
-            .join("providers")
-            .join("api_cache.sqlite");
+        let cache = self.provider_cache.clone();
+        let http = self.download_client.http().clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
 
         self.runtime.spawn(async move {
             let res = async {
-                let cache = ApiCache::open(&cache_path).ok().map(Arc::new);
-                let cf = CurseForgeClient::new(api_key, cache).map_err(|e| e.to_string())?;
+                let cf = CurseForgeClient::with_client(http, api_key, cache)
+                    .map_err(|e| e.to_string())?;
                 let mut files = Vec::new();
                 let mut seen_ids = HashSet::new();
                 if let Some(ref gv) = gv_opt {
@@ -2532,7 +2515,7 @@ impl McwApp {
         let mods_dir = self.paths.minecraft_dir(&inst.instance_id).join("mods");
         let dest = mods_dir.join(&dest_file_name);
         let cf_api_key = self.resolved_cf_api_key();
-        let cache_path = self.paths.cache_root.join("providers.sqlite");
+        let cache = self.provider_cache.clone();
         let picker_title = project_name.unwrap_or_else(|| choice.title.clone());
         let downloader = self.download_client.with_task_control(task_ctrl);
         let tx = self.tx.clone();
@@ -2593,8 +2576,11 @@ impl McwApp {
                             if let (Ok(mod_id), Ok(file_id)) =
                                 (mid_str.parse::<u64>(), choice.id.parse::<u64>())
                             {
-                                let cache = ApiCache::open(&cache_path).ok().map(Arc::new);
-                                if let Ok(cf) = CurseForgeClient::new(cf_api_key, cache) {
+                                if let Ok(cf) = CurseForgeClient::with_client(
+                                    downloader.http().clone(),
+                                    cf_api_key,
+                                    cache,
+                                ) {
                                     let _ = cf
                                         .install_required_dependencies_for_file(
                                             mod_id,
@@ -2738,27 +2724,24 @@ impl McwApp {
         self.checking_mod_updates = true;
         let inst_dir = self.paths.instance_dir(&inst.instance_id);
         let mc_dir = self.paths.minecraft_dir(&inst.instance_id);
-        let cache_path = self.paths.cache_root.join("providers.sqlite");
+        let cache = self.provider_cache.clone();
+        let http = self.download_client.http().clone();
         let cf_key = self.resolved_cf_api_key();
         let tx = self.tx.clone();
         let ctx_c = ctx.clone();
 
         self.runtime.spawn(async move {
-            let cache = ApiCache::open(&cache_path).ok().map(Arc::new);
-            let candidates = if let Ok(mr) = ModrinthClient::new(cache.clone()) {
-                let cf = CurseForgeClient::new(cf_key, cache).ok();
-                ModUpdateManager::check_updates(
-                    &inst_dir,
-                    &mc_dir,
-                    &inst.version_id,
-                    &inst.mod_loader.name,
-                    &mr,
-                    cf.as_ref(),
-                )
-                .await
-            } else {
-                Vec::new()
-            };
+            let mr = ModrinthClient::with_client(http.clone(), cache.clone());
+            let cf = CurseForgeClient::with_client(http, cf_key, cache).ok();
+            let candidates = ModUpdateManager::check_updates(
+                &inst_dir,
+                &mc_dir,
+                &inst.version_id,
+                &inst.mod_loader.name,
+                &mr,
+                cf.as_ref(),
+            )
+            .await;
             let _ = tx.send(AppEvent::ModUpdatesChecked {
                 instance_id: inst.instance_id,
                 candidates,
@@ -2987,6 +2970,7 @@ impl McwApp {
             },
         };
         let enable_lan_agent = self.archive_enable_lan_agent;
+        let cache = self.provider_cache.clone();
         let downloader = self.download_client.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
@@ -3005,9 +2989,9 @@ impl McwApp {
             });
 
             let res = async {
-                let cache_path = paths.cache_root.join("providers").join("api_cache.sqlite");
-                let cache = ApiCache::open(&cache_path).ok().map(Arc::new);
-                let cf = CurseForgeClient::from_root(&paths.project_root, cache).ok();
+                let cf = load_curseforge_api_key(Some(&paths.project_root)).and_then(|key| {
+                    CurseForgeClient::with_client(downloader.http().clone(), key, cache).ok()
+                });
                 let opt_name = if name_override.is_empty() {
                     None
                 } else {
@@ -3059,11 +3043,7 @@ impl McwApp {
             "Fetching Modrinth .mrpack...",
         );
         let paths = self.paths.clone();
-        let cache_path = self
-            .paths
-            .cache_root
-            .join("providers")
-            .join("api_cache.sqlite");
+        let cache = self.provider_cache.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         let downloader = self.download_client.clone();
@@ -3082,8 +3062,7 @@ impl McwApp {
             });
 
             let res = async {
-                let cache = ApiCache::open(&cache_path).ok().map(Arc::new);
-                let mr = ModrinthClient::new(cache).map_err(|e| e.to_string())?;
+                let mr = ModrinthClient::with_client(downloader.http().clone(), cache);
                 let ver = if let Some(vid) = version_id {
                     mr.get_version(&vid).await.map_err(|e| e.to_string())?
                 } else {
@@ -5243,19 +5222,17 @@ impl McwApp {
             return;
         }
 
-        let paths = self.paths.clone();
+        let cache = self.provider_cache.clone();
+        let http = self.download_client.http().clone();
         let cf_key = self.resolved_cf_api_key();
         let tx = self.tx.clone();
         let ctx_c = ctx.clone();
 
         self.runtime.spawn(async move {
             let res: Result<Vec<ModpackVersionOption>, String> = async {
-                let cache = ApiCache::open(&paths.cache_root.join("providers.sqlite"))
-                    .ok()
-                    .map(Arc::new);
                 match provider {
                     ModpackInstallProvider::Modrinth { slug } => {
-                        let client = ModrinthClient::new(cache).map_err(|e| e.to_string())?;
+                        let client = ModrinthClient::with_client(http, cache);
                         let versions = client
                             .list_versions(&slug, None, None)
                             .await
@@ -5286,8 +5263,8 @@ impl McwApp {
                             .collect())
                     }
                     ModpackInstallProvider::CurseForge { mod_id, .. } => {
-                        let client =
-                            CurseForgeClient::new(cf_key, cache).map_err(|e| e.to_string())?;
+                        let client = CurseForgeClient::with_client(http, cf_key, cache)
+                            .map_err(|e| e.to_string())?;
                         let files = client
                             .get_mod_files(mod_id, None, None)
                             .await
@@ -5337,7 +5314,7 @@ impl McwApp {
                             .collect())
                     }
                     ModpackInstallProvider::Ftb { pack_id } => {
-                        let client = FtbClient::new(cache).map_err(|e| e.to_string())?;
+                        let client = FtbClient::with_client(http, cache);
                         let versions = client
                             .get_pack_versions(pack_id)
                             .await
@@ -5370,7 +5347,7 @@ impl McwApp {
                     }
                     ModpackInstallProvider::AtLauncher { .. } => Ok(Vec::new()),
                     ModpackInstallProvider::Technic { slug } => {
-                        let client = TechnicClient::new(cache).map_err(|e| e.to_string())?;
+                        let client = TechnicClient::with_client(http, cache);
                         let detail = client.get_modpack(&slug).await.map_err(|e| e.to_string())?;
                         let mc_ver = detail.minecraft.clone();
                         if !detail.solder_url.trim().is_empty() {
@@ -5574,6 +5551,7 @@ impl McwApp {
         self.modpack_dialog.open = false;
 
         let paths = self.paths.clone();
+        let cache = self.provider_cache.clone();
         let cf_key = self.resolved_cf_api_key();
         let downloader = self
             .download_client
@@ -5627,9 +5605,7 @@ impl McwApp {
             };
 
             let res: Result<mcw_providers::ModpackInstallReport, String> = async {
-                let cache = ApiCache::open(&paths.cache_root.join("providers.sqlite"))
-                    .ok()
-                    .map(Arc::new);
+                let http = downloader.http().clone();
 
                 let report = match provider {
                     ModpackInstallProvider::Modrinth { slug } => {
@@ -5679,7 +5655,8 @@ impl McwApp {
                         rep
                     }
                     ModpackInstallProvider::CurseForge { mod_id, slug } => {
-                        let cf = CurseForgeClient::new(cf_key, cache).map_err(|e| e.to_string())?;
+                        let cf = CurseForgeClient::with_client(http, cf_key, cache)
+                            .map_err(|e| e.to_string())?;
                         let dl_url = ver.download_url.ok_or_else(|| {
                             format!(
                                 "CurseForge pack '{}' has third-party distribution disabled. Download the ZIP at https://www.curseforge.com/minecraft/modpacks/{slug} and use Import Archive.",
@@ -5727,7 +5704,7 @@ impl McwApp {
                         rep
                     }
                     ModpackInstallProvider::Ftb { pack_id } => {
-                        let client = FtbClient::new(cache).map_err(|e| e.to_string())?;
+                        let client = FtbClient::with_client(http, cache);
                         let vid = ver.id.parse::<u64>().ok();
                         client
                             .install_pack_version_with_progress(
@@ -5742,7 +5719,7 @@ impl McwApp {
                             .map_err(|e| e.to_string())?
                     }
                     ModpackInstallProvider::AtLauncher { pack } => {
-                        let client = AtLauncherClient::new(cache).map_err(|e| e.to_string())?;
+                        let client = AtLauncherClient::with_client(http, cache);
                         client
                             .install_pack_version_with_options(
                                 &pack,
@@ -5757,7 +5734,7 @@ impl McwApp {
                             .map_err(|e| e.to_string())?
                     }
                     ModpackInstallProvider::Technic { slug } => {
-                        let client = TechnicClient::new(cache).map_err(|e| e.to_string())?;
+                        let client = TechnicClient::with_client(http, cache);
                         client
                             .install_pack_version_with_progress(
                                 &slug,
@@ -6659,16 +6636,14 @@ impl McwApp {
         self.modpack_dialog.optional_files.clear();
         self.modpack_dialog.selected_optional_ids.clear();
 
-        let paths = self.paths.clone();
+        let cache = self.provider_cache.clone();
+        let http = self.download_client.http().clone();
         let tx = self.tx.clone();
         let ctx_c = ctx.clone();
 
         self.runtime.spawn(async move {
             let res: Result<Vec<ModpackOptionalFile>, String> = async {
-                let cache = ApiCache::open(&paths.cache_root.join("providers.sqlite"))
-                    .ok()
-                    .map(Arc::new);
-                let client = AtLauncherClient::new(cache).map_err(|e| e.to_string())?;
+                let client = AtLauncherClient::with_client(http, cache);
                 client
                     .inspect_optional_mods(&pack_clone, Some(&ver_id))
                     .await
@@ -7022,11 +6997,8 @@ impl McwApp {
         self.modpack_update_error = None;
         self.modpack_update_confirm_candidate = None;
         let paths = self.paths.clone();
-        let cache_path = self
-            .paths
-            .cache_root
-            .join("providers")
-            .join("api_cache.sqlite");
+        let cache = self.provider_cache.clone();
+        let http = self.download_client.http().clone();
         let cf_key = self.resolved_cf_api_key();
         let include_beta = self.modpack_update_include_beta;
         let include_alpha = self.modpack_update_include_alpha;
@@ -7035,19 +7007,18 @@ impl McwApp {
 
         self.runtime.spawn(async move {
             let res = async {
-                let cache = ApiCache::open(&cache_path).ok().map(Arc::new);
-                let mr = ModrinthClient::new(cache.clone()).map_err(|e| e.to_string())?;
-                let cf = CurseForgeClient::new(cf_key, cache.clone()).ok();
-                let ftb = FtbClient::new(cache.clone()).ok();
-                let atl = AtLauncherClient::new(cache).ok();
+                let mr = ModrinthClient::with_client(http.clone(), cache.clone());
+                let cf = CurseForgeClient::with_client(http.clone(), cf_key, cache.clone()).ok();
+                let ftb = FtbClient::with_client(http.clone(), cache.clone());
+                let atl = AtLauncherClient::with_client(http, cache);
                 let inst_dir = paths.instance_dir(&instance_id);
                 ModpackUpdateService::check_updates(
                     &instance_id,
                     &inst_dir,
                     &mr,
                     cf.as_ref(),
-                    ftb.as_ref(),
-                    atl.as_ref(),
+                    Some(&ftb),
+                    Some(&atl),
                     include_beta,
                     include_alpha,
                 )
@@ -7075,11 +7046,7 @@ impl McwApp {
             format!("Updating to {}...", candidate.version_number),
         );
         let paths = self.paths.clone();
-        let cache_path = self
-            .paths
-            .cache_root
-            .join("providers")
-            .join("api_cache.sqlite");
+        let cache = self.provider_cache.clone();
         let cf_key = self.resolved_cf_api_key();
         let downloader = self.download_client.clone();
         let tx = self.tx.clone();
@@ -7098,18 +7065,18 @@ impl McwApp {
                 ctx_p.request_repaint();
             });
             let res = async {
-                let cache = ApiCache::open(&cache_path).ok().map(Arc::new);
-                let cf = CurseForgeClient::new(cf_key, cache.clone()).ok();
-                let ftb = FtbClient::new(cache.clone()).ok();
-                let atl = AtLauncherClient::new(cache).ok();
+                let http = downloader.http().clone();
+                let cf = CurseForgeClient::with_client(http.clone(), cf_key, cache.clone()).ok();
+                let ftb = FtbClient::with_client(http.clone(), cache.clone());
+                let atl = AtLauncherClient::with_client(http, cache);
                 ModpackUpdateService::apply_update(
                     &paths,
                     &instance_id,
                     &candidate,
                     &downloader,
                     cf.as_ref(),
-                    ftb.as_ref(),
-                    atl.as_ref(),
+                    Some(&ftb),
+                    Some(&atl),
                     Some(cb),
                 )
                 .await
@@ -7799,7 +7766,8 @@ impl McwApp {
         self.pack_update_candidates.clear();
 
         let mc_dir = self.paths.minecraft_dir(&inst.instance_id);
-        let cache_path = self.paths.cache_root.join("providers.sqlite");
+        let cache = self.provider_cache.clone();
+        let http = self.download_client.http().clone();
         let folder = kind.folder_name().to_string();
         let loaders: Vec<&'static str> = match kind {
             ContentKind::ShaderPack => vec!["iris", "optifine", "canvas", "vanilla", "minecraft"],
@@ -7809,19 +7777,15 @@ impl McwApp {
         let ctx_c = ctx.clone();
 
         self.runtime.spawn(async move {
-            let cache = ApiCache::open(&cache_path).ok().map(Arc::new);
-            let candidates = if let Ok(mr) = ModrinthClient::new(cache) {
-                ModUpdateManager::check_content_pack_updates(
-                    &mc_dir,
-                    &folder,
-                    &loaders,
-                    &inst.version_id,
-                    &mr,
-                )
-                .await
-            } else {
-                Vec::new()
-            };
+            let mr = ModrinthClient::with_client(http, cache);
+            let candidates = ModUpdateManager::check_content_pack_updates(
+                &mc_dir,
+                &folder,
+                &loaders,
+                &inst.version_id,
+                &mr,
+            )
+            .await;
             let _ = tx.send(AppEvent::ContentPackUpdatesChecked {
                 instance_id: inst.instance_id,
                 kind,
@@ -7925,7 +7889,8 @@ impl McwApp {
         self.mod_cart_preview.clear();
 
         let cart = self.mod_cart.clone();
-        let cache_path = self.paths.cache_root.join("providers.sqlite");
+        let cache = self.provider_cache.clone();
+        let http = self.download_client.http().clone();
         let cf_api_key = self.resolved_cf_api_key();
         let tx = self.tx.clone();
         let ctx_c = ctx.clone();
@@ -7933,9 +7898,8 @@ impl McwApp {
         self.runtime.spawn(async move {
             use std::collections::{HashMap, HashSet, VecDeque};
 
-            let cache = ApiCache::open(&cache_path).ok().map(Arc::new);
-            let mr_opt = ModrinthClient::new(cache.clone()).ok();
-            let cf_opt = CurseForgeClient::new(cf_api_key, cache).ok();
+            let mr_opt = Some(ModrinthClient::with_client(http.clone(), cache.clone()));
+            let cf_opt = CurseForgeClient::with_client(http, cf_api_key, cache).ok();
 
             let mut cart_mr_projects: HashSet<String> = HashSet::new();
             let mut cart_cf_ids: HashSet<u64> = HashSet::new();
@@ -8316,7 +8280,7 @@ impl McwApp {
         );
         let inst_dir = self.paths.instance_dir(&inst.instance_id);
         let mods_dir = self.paths.minecraft_dir(&inst.instance_id).join("mods");
-        let cache_path = self.paths.cache_root.join("providers.sqlite");
+        let cache = self.provider_cache.clone();
         let cf_api_key = self.resolved_cf_api_key();
         let downloader = self.download_client.with_task_control(task_ctrl.clone());
         let tx = self.tx.clone();
@@ -8324,9 +8288,10 @@ impl McwApp {
 
         self.runtime.spawn(async move {
             let _ = std::fs::create_dir_all(&mods_dir);
-            let cache = ApiCache::open(&cache_path).ok().map(Arc::new);
-            let mr_res = ModrinthClient::new(cache.clone());
-            let cf_res = CurseForgeClient::new(cf_api_key, cache);
+            let http = downloader.http().clone();
+            let mr_res: mcw_providers::Result<ModrinthClient> =
+                Ok(ModrinthClient::with_client(http.clone(), cache.clone()));
+            let cf_res = CurseForgeClient::with_client(http, cf_api_key, cache);
 
             let mut installed_count = 0usize;
             let mut dep_count = 0usize;
@@ -8588,18 +8553,14 @@ impl McwApp {
                 .unwrap_or_default();
             self.browser_detail = None;
             self.browser_detail_loading_key = Some(key_owned.clone());
-            let cache_path = self
-                .paths
-                .cache_root
-                .join("providers")
-                .join("api_cache.sqlite");
+            let cache = self.provider_cache.clone();
+            let http = self.download_client.http().clone();
             let tx = self.tx.clone();
             let ctx_c = ctx.clone();
 
             self.runtime.spawn(async move {
                 let res = async {
-                    let cache = ApiCache::open(&cache_path).ok().map(Arc::new);
-                    let mr = ModrinthClient::new(cache).map_err(|e| e.to_string())?;
+                    let mr = ModrinthClient::with_client(http, cache);
                     let proj = mr
                         .get_project(&slug_owned)
                         .await
@@ -8669,18 +8630,15 @@ impl McwApp {
             self.browser_detail = None;
             self.browser_detail_loading_key = Some(key_owned.clone());
             let api_key = self.resolved_cf_api_key();
-            let cache_path = self
-                .paths
-                .cache_root
-                .join("providers")
-                .join("api_cache.sqlite");
+            let cache = self.provider_cache.clone();
+            let http = self.download_client.http().clone();
             let tx = self.tx.clone();
             let ctx_c = ctx.clone();
 
             self.runtime.spawn(async move {
                 let res = async {
-                    let cache = ApiCache::open(&cache_path).ok().map(Arc::new);
-                    let cf = CurseForgeClient::new(api_key, cache).map_err(|e| e.to_string())?;
+                    let cf = CurseForgeClient::with_client(http, api_key, cache)
+                        .map_err(|e| e.to_string())?;
                     let body = cf
                         .get_mod_description(mod_id)
                         .await
@@ -8780,16 +8738,12 @@ impl McwApp {
         }
         self.gallery_preview_texture = None;
         self.gallery_preview_loading = true;
+        let http = self.download_client.http().clone();
         let tx = self.tx.clone();
         let ctx_c = ctx.clone();
 
         self.runtime.spawn(async move {
             let res = async {
-                let http = reqwest::Client::builder()
-                    .user_agent(mcw_models::user_agent())
-                    .timeout(Duration::from_secs(15))
-                    .build()
-                    .map_err(|e| e.to_string())?;
                 let resp = http.get(&trimmed).send().await.map_err(|e| e.to_string())?;
                 if !resp.status().is_success() {
                     return Err(format!("HTTP {}", resp.status()));

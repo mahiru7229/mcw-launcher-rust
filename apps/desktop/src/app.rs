@@ -693,8 +693,9 @@ pub struct McwApp {
     last_task_log_msg: HashMap<u64, String>,
     last_launch_log_msg: HashMap<String, String>,
 
-    // v1.2.0: Shared download client, auto junk cleanup reminder, real-time folder watcher
+    // v1.2.0: Shared download client, shared provider cache, auto junk cleanup reminder, real-time folder watcher
     pub(crate) download_client: DownloadClient,
+    pub(crate) provider_cache: Option<Arc<ApiCache>>,
     show_junk_cleanup_modal: bool,
     junk_scan_report: Option<JunkScanReport>,
     junk_clean_temp: bool,
@@ -759,6 +760,8 @@ impl McwApp {
         );
         let download_client = DownloadClient::new()
             .unwrap_or_else(|e| panic!("Failed to initialize HTTP download client: {e}"));
+        let provider_cache =
+            ApiCache::shared(&paths.cache_root.join("providers").join("api_cache.sqlite")).ok();
         let cf_api_key_input =
             load_custom_curseforge_api_key(&paths.config_root).unwrap_or_default();
         let relocated_storage_prompt =
@@ -1209,6 +1212,7 @@ impl McwApp {
             last_task_log_msg: HashMap::new(),
             last_launch_log_msg: HashMap::new(),
             download_client,
+            provider_cache,
             show_junk_cleanup_modal: false,
             junk_scan_report: None,
             junk_clean_temp: true,
