@@ -540,20 +540,44 @@ impl McwApp {
                                                 m.file_name.trim_end_matches(".disabled");
                                             if let Some(cand) =
                                                 self.mod_update_candidates.iter().find(|c| {
-                                                    c.current_file_name.trim_end_matches(".disabled")
-                                                        == clean_fname
+                                                    c.current_file_name
+                                                        .trim_end_matches(".disabled")
+                                                        .eq_ignore_ascii_case(clean_fname)
                                                 })
                                             {
                                                 if cand.update_available {
+                                                    let is_locked = cand.locked
+                                                        || provenance.mods.values().any(|e| {
+                                                            e.locked
+                                                                && e.file_name
+                                                                    .trim_end_matches(".disabled")
+                                                                    .eq_ignore_ascii_case(
+                                                                        clean_fname,
+                                                                    )
+                                                        });
+                                                    let (badge_text, badge_color) = if is_locked {
+                                                        (
+                                                            format!(
+                                                                "LOCKED (update: {})",
+                                                                cand.latest_version_number
+                                                            ),
+                                                            p.warning,
+                                                        )
+                                                    } else {
+                                                        (
+                                                            format!(
+                                                                "UPDATE -> {}",
+                                                                cand.latest_version_number
+                                                            ),
+                                                            p.accent,
+                                                        )
+                                                    };
                                                     ui.label(
-                                                        RichText::new(format!(
-                                                            "UPDATE -> {}",
-                                                            cand.latest_version_number
-                                                        ))
-                                                        .strong()
-                                                        .monospace()
-                                                        .size(10.5)
-                                                        .color(p.accent),
+                                                        RichText::new(badge_text)
+                                                            .strong()
+                                                            .monospace()
+                                                            .size(10.5)
+                                                            .color(badge_color),
                                                     );
                                                 }
                                             }
@@ -574,7 +598,9 @@ impl McwApp {
                                     if !modpack_protected {
                                         let clean_fname = m.file_name.trim_end_matches(".disabled");
                                         if let Some(tracked) = provenance.mods.values().find(|e| {
-                                            e.file_name.trim_end_matches(".disabled") == clean_fname
+                                            e.file_name
+                                                .trim_end_matches(".disabled")
+                                                .eq_ignore_ascii_case(clean_fname)
                                         }) {
                                             let lock_lbl =
                                                 if tracked.locked { "Locked" } else { "Lock" };
@@ -590,7 +616,7 @@ impl McwApp {
                                                         .color(lock_col),
                                                 )
                                                 .on_hover_text(
-                                                    "Lock or unlock this mod from automatic updates",
+                                                    "Lock or unlock this mod to skip it during 'Update Unlocked' in MCW Launcher (does not block external or in-game sync mods)",
                                                 )
                                                 .clicked()
                                             {
@@ -656,7 +682,10 @@ impl McwApp {
                             changed += 1;
                             let clean = m.file_name.trim_end_matches(".disabled");
                             for c in &mut self.mod_update_candidates {
-                                if c.current_file_name.trim_end_matches(".disabled") == clean {
+                                if c.current_file_name
+                                    .trim_end_matches(".disabled")
+                                    .eq_ignore_ascii_case(clean)
+                                {
                                     c.locked = new_locked;
                                 }
                             }
@@ -694,7 +723,10 @@ impl McwApp {
                 ModProvenanceRegistry::set_locked_by_filename(&inst_dir, &file_name, new_locked);
             let clean = file_name.trim_end_matches(".disabled");
             for c in &mut self.mod_update_candidates {
-                if c.current_file_name.trim_end_matches(".disabled") == clean {
+                if c.current_file_name
+                    .trim_end_matches(".disabled")
+                    .eq_ignore_ascii_case(clean)
+                {
                     c.locked = new_locked;
                 }
             }

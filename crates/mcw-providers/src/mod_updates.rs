@@ -73,7 +73,11 @@ impl ModProvenanceRegistry {
         let mut data = Self::load(instance_dir);
         let mut found = false;
         for entry in data.mods.values_mut() {
-            if entry.file_name.trim_end_matches(".disabled") == clean {
+            if entry
+                .file_name
+                .trim_end_matches(".disabled")
+                .eq_ignore_ascii_case(clean)
+            {
                 entry.locked = locked;
                 found = true;
             }
@@ -87,9 +91,12 @@ impl ModProvenanceRegistry {
     pub fn is_locked_by_filename(instance_dir: &Path, file_name: &str) -> bool {
         let clean = file_name.trim_end_matches(".disabled");
         let data = Self::load(instance_dir);
-        data.mods
-            .values()
-            .any(|e| e.file_name.trim_end_matches(".disabled") == clean && e.locked)
+        data.mods.values().any(|e| {
+            e.file_name
+                .trim_end_matches(".disabled")
+                .eq_ignore_ascii_case(clean)
+                && e.locked
+        })
     }
 }
 
@@ -224,10 +231,23 @@ impl ModUpdateManager {
     ) -> Result<usize> {
         let mods_dir = mc_dir.join("mods");
         fs::create_dir_all(&mods_dir)?;
+        let provenance = ModProvenanceRegistry::load(instance_dir);
         let mut updated_count = 0usize;
 
         for cand in candidates {
-            if !cand.update_available || cand.locked {
+            let clean_cur = cand.current_file_name.trim_end_matches(".disabled");
+            let locked_on_disk = provenance
+                .mods
+                .get(&cand.key)
+                .map(|e| e.locked)
+                .unwrap_or(false)
+                || provenance.mods.values().any(|e| {
+                    e.locked
+                        && e.file_name
+                            .trim_end_matches(".disabled")
+                            .eq_ignore_ascii_case(clean_cur)
+                });
+            if !cand.update_available || cand.locked || locked_on_disk {
                 continue;
             }
             let was_disabled = mods_dir
@@ -554,6 +574,99 @@ mod tests {
             dir.path(),
             "sodium-fabric-0.6.0.jar.disabled"
         ));
+    }
+
+    #[test]
+    fn provenance_lock_matching_is_case_insensitive() {
+        let dir = tempdir().unwrap();
+        ModProvenanceRegistry::record_install(
+            dir.path(),
+            TrackedModEntry {
+                project_id: "AANobbMI".to_string(),
+                provider: "modrinth".to_string(),
+                title: "Sodium".to_string(),
+                file_name: "Sodium-Fabric-0.6.0.jar".to_string(),
+                version_id: "v1".to_string(),
+                version_number: "0.6.0".to_string(),
+                locked: false,
+                managed_by: None,
+            },
+        )
+        .unwrap();
+
+        assert!(ModProvenanceRegistry::set_locked_by_filename(
+            dir.path(),
+            "sodium-fabric-0.6.0.jar",
+            true
+        )
+        .unwrap());
+        assert!(ModProvenanceRegistry::is_locked_by_filename(
+            dir.path(),
+            "SODIUM-FABRIC-0.6.0.JAR.disabled"
+        ));
+
+        assert!(ModProvenanceRegistry::set_locked_by_filename(
+            dir.path(),
+            "SODIUM-FABRIC-0.6.0.jar",
+            false
+        )
+        .unwrap());
+        assert!(!ModProvenanceRegistry::is_locked_by_filename(
+            dir.path(),
+            "Sodium-Fabric-0.6.0.jar"
+        ));
+    }
+
+    #[tokio::test]
+    async fn apply_updates_skips_mods_locked_on_disk_even_if_candidate_stale() {
+        let dir = tempdir().unwrap();
+        let inst_dir = dir.path().join("instance");
+        let mc_dir = inst_dir.join(".minecraft");
+        let mods_dir = mc_dir.join("mods");
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::write(mods_dir.join("handson_delight-1.6.2.jar"), b"old-jar").unwrap();
+
+        ModProvenanceRegistry::record_install(
+            &inst_dir,
+            TrackedModEntry {
+                project_id: "handson_delight".to_string(),
+                provider: "modrinth".to_string(),
+                title: "Hands-On Delight".to_string(),
+                file_name: "handson_delight-1.6.2.jar".to_string(),
+                version_id: "v1.6.2".to_string(),
+                version_number: "1.6.2".to_string(),
+                locked: true,
+                managed_by: None,
+            },
+        )
+        .unwrap();
+
+        let cand = ModUpdateCandidate {
+            key: "modrinth:handson_delight".to_string(),
+            project_id: "handson_delight".to_string(),
+            provider: "modrinth".to_string(),
+            title: "Hands-On Delight".to_string(),
+            current_file_name: "handson_delight-1.6.2.jar".to_string(),
+            current_version_id: "v1.6.2".to_string(),
+            current_version_number: "1.6.2".to_string(),
+            latest_version_id: "v1.8.0".to_string(),
+            latest_version_number: "1.8.0".to_string(),
+            latest_file_name: "handson_delight-1.8.0.jar".to_string(),
+            download_url: "http://127.0.0.1:1/must-not-be-fetched.jar".to_string(),
+            file_size: 1024,
+            sha1: None,
+            locked: false,
+            update_available: true,
+        };
+
+        let downloader = DownloadClient::new().unwrap();
+        let updated = ModUpdateManager::apply_updates(&inst_dir, &mc_dir, &[cand], &downloader)
+            .await
+            .unwrap();
+
+        assert_eq!(updated, 0);
+        assert!(mods_dir.join("handson_delight-1.6.2.jar").is_file());
+        assert!(!mods_dir.join("handson_delight-1.8.0.jar").exists());
     }
 
     #[test]
