@@ -1166,7 +1166,7 @@ impl McwApp {
                     let live: Vec<String> = self
                         .instance_logs
                         .get(&inst.instance_id)
-                        .map(|v| v.iter().map(|l| l.text.clone()).collect())
+                        .map(|v| v.iter().map(|l| l.line.text.clone()).collect())
                         .unwrap_or_default();
                     let mc_dir = self.paths.minecraft_dir(&inst.instance_id);
                     match DiagnosticsExporter::export_bundle(

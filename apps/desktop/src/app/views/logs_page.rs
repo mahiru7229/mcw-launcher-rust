@@ -164,7 +164,7 @@ impl McwApp {
                                 .get(&inst.instance_id)
                                 .map(|v| {
                                     v.iter()
-                                        .map(|l| l.text.as_str())
+                                        .map(|l| l.line.text.as_str())
                                         .collect::<Vec<_>>()
                                         .join("\n")
                                 })
@@ -175,7 +175,7 @@ impl McwApp {
                         }
                         if ui.button(&clear_lbl).clicked() {
                             self.instance_logs
-                                .insert(inst.instance_id.clone(), Vec::new());
+                                .insert(inst.instance_id.clone(), VecDeque::new());
                         }
                         let mc_dir = self.paths.minecraft_dir(&inst.instance_id);
                         let log_file = self
@@ -215,7 +215,7 @@ impl McwApp {
                                 .get(&inst.instance_id)
                                 .map(|v| {
                                     v.iter()
-                                        .map(|l| l.text.as_str())
+                                        .map(|l| l.line.text.as_str())
                                         .collect::<Vec<_>>()
                                         .join("\n")
                                 })
@@ -247,7 +247,7 @@ impl McwApp {
                                 let live_lines: Vec<String> = self
                                     .instance_logs
                                     .get(&inst.instance_id)
-                                    .map(|v| v.iter().map(|l| l.text.clone()).collect())
+                                    .map(|v| v.iter().map(|l| l.line.text.clone()).collect())
                                     .unwrap_or_default();
                                 match DiagnosticsExporter::export_bundle(
                                     &mc_dir,
@@ -289,76 +289,107 @@ impl McwApp {
                 ui.add_space(6.0);
 
                 let needle = self.logs_page_filter.trim().to_ascii_lowercase();
-                ScrollArea::vertical()
-                    .id_salt("logs_page_scroll")
-                    .auto_shrink([false, false])
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        let mut shown = 0usize;
-                        if self.logs_page_source == "__global__" {
-                            for line in &self.global_logs {
-                                if !matches_log_level(line, false, &self.logs_level_filter) {
-                                    continue;
-                                }
-                                if !needle.is_empty()
-                                    && !line.to_ascii_lowercase().contains(&needle)
-                                {
-                                    continue;
-                                }
-                                shown += 1;
-                                let up = line.to_ascii_uppercase();
-                                let col = if up.contains("[ERROR]") || up.contains("[FATAL]") {
-                                    p.danger
-                                } else if up.contains("[WARN]") {
-                                    p.warning
-                                } else {
-                                    p.text
-                                };
-                                ui.label(RichText::new(line).monospace().size(11.5).color(col));
+                if self.logs_page_source == "__global__" {
+                    let filtered: Vec<usize> = self
+                        .global_logs
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, line)| {
+                            if !matches_log_level(line, false, &self.logs_level_filter) {
+                                return None;
                             }
-                        } else if let Some(lines) = self.instance_logs.get(&self.logs_page_source) {
-                            for line in lines {
-                                let is_stderr = matches!(line.stream, LogStream::Stderr);
-                                let up = line.text.to_ascii_uppercase();
-                                let is_err = is_stderr
-                                    || up.contains("ERROR")
-                                    || up.contains("FATAL")
-                                    || up.contains("EXCEPTION");
-                                if self.logs_errors_only && !is_err {
-                                    continue;
-                                }
-                                if !matches_log_level(
-                                    &line.text,
-                                    is_stderr,
-                                    &self.logs_level_filter,
-                                ) {
-                                    continue;
-                                }
-                                if !needle.is_empty()
-                                    && !line.text.to_ascii_lowercase().contains(&needle)
-                                {
-                                    continue;
-                                }
-                                shown += 1;
-                                let col = if is_err {
-                                    p.danger
-                                } else if up.contains("[WARN]") || up.contains("/WARN]") {
-                                    p.warning
-                                } else {
-                                    p.text
-                                };
-                                ui.label(
-                                    RichText::new(&line.text).monospace().size(11.5).color(col),
-                                );
+                            if !needle.is_empty() && !line.to_ascii_lowercase().contains(&needle) {
+                                return None;
                             }
-                        }
-                        if shown == 0 {
-                            ui.label(
-                                RichText::new("No matching log lines yet.").color(p.text_muted),
-                            );
-                        }
-                    });
+                            Some(idx)
+                        })
+                        .collect();
+                    if filtered.is_empty() {
+                        ui.label(
+                            RichText::new("No matching log lines yet.").color(p.text_muted),
+                        );
+                    } else {
+                        ScrollArea::both()
+                            .id_salt("logs_page_scroll")
+                            .auto_shrink([false, false])
+                            .stick_to_bottom(true)
+                            .show_rows(ui, 18.0, filtered.len(), |ui, row_range| {
+                                for row_idx in row_range {
+                                    let line = &self.global_logs[filtered[row_idx]];
+                                    let up = line.to_ascii_uppercase();
+                                    let col = if up.contains("[ERROR]") || up.contains("[FATAL]") {
+                                        p.danger
+                                    } else if up.contains("[WARN]") {
+                                        p.warning
+                                    } else {
+                                        p.text
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(line).monospace().size(11.5).color(col),
+                                        )
+                                        .extend(),
+                                    );
+                                }
+                            });
+                    }
+                } else if let Some(lines) = self.instance_logs.get(&self.logs_page_source) {
+                    let filtered: Vec<usize> = lines
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, entry)| {
+                            if self.logs_errors_only && !entry.errors_only_match {
+                                return None;
+                            }
+                            if !crate::app::controllers::matches_log_level_flags(
+                                entry.is_error,
+                                entry.is_warn,
+                                &self.logs_level_filter,
+                            ) {
+                                return None;
+                            }
+                            if !needle.is_empty()
+                                && !entry.line.text.to_ascii_lowercase().contains(&needle)
+                            {
+                                return None;
+                            }
+                            Some(idx)
+                        })
+                        .collect();
+                    if filtered.is_empty() {
+                        ui.label(
+                            RichText::new("No matching log lines yet.").color(p.text_muted),
+                        );
+                    } else {
+                        ScrollArea::both()
+                            .id_salt("logs_page_scroll")
+                            .auto_shrink([false, false])
+                            .stick_to_bottom(true)
+                            .show_rows(ui, 18.0, filtered.len(), |ui, row_range| {
+                                for row_idx in row_range {
+                                    let entry = &lines[filtered[row_idx]];
+                                    let col = if entry.errors_only_match {
+                                        p.danger
+                                    } else if entry.is_warn {
+                                        p.warning
+                                    } else {
+                                        p.text
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&entry.line.text)
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(col),
+                                        )
+                                        .extend(),
+                                    );
+                                }
+                            });
+                    }
+                } else {
+                    ui.label(RichText::new("No matching log lines yet.").color(p.text_muted));
+                }
             });
     }
 

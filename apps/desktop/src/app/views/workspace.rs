@@ -481,6 +481,20 @@ impl McwApp {
         let mut toggle_action: Option<(String, bool)> = None;
         let mut delete_action: Option<String> = None;
         let mut lock_toggle_action: Option<(String, bool)> = None;
+        let mod_updates_by_file: std::collections::HashMap<String, usize> = self
+            .mod_update_candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.update_available)
+            .map(|(idx, c)| {
+                (
+                    c.current_file_name
+                        .trim_end_matches(".disabled")
+                        .to_ascii_lowercase(),
+                    idx,
+                )
+            })
+            .collect();
         let provenance = self.instance_provenance_cache.get(&inst.instance_id);
 
         ScrollArea::vertical()
@@ -539,13 +553,12 @@ impl McwApp {
                                         if !modpack_protected {
                                             let clean_fname =
                                                 m.file_name.trim_end_matches(".disabled");
-                                            if let Some(cand) =
-                                                self.mod_update_candidates.iter().find(|c| {
-                                                    c.current_file_name
-                                                        .trim_end_matches(".disabled")
-                                                        .eq_ignore_ascii_case(clean_fname)
-                                                })
-                                            {
+                                            let cand_opt = mod_updates_by_file
+                                                .get(&clean_fname.to_ascii_lowercase())
+                                                .and_then(|&idx| {
+                                                    self.mod_update_candidates.get(idx)
+                                                });
+                                            if let Some(cand) = cand_opt {
                                                 if cand.update_available {
                                                     let is_locked = cand.locked
                                                         || provenance.is_some_and(|prov| {
@@ -884,22 +897,27 @@ impl McwApp {
 
         let mut toggle_action: Option<(String, bool)> = None;
         let mut delete_action: Option<String> = None;
-        let packs_snapshot = self.selected_content_packs.clone();
+        self.ensure_pack_icons_loaded(ctx);
+        let pack_updates_by_file: std::collections::HashMap<&str, &str> =
+            if self.pack_updates_kind == Some(kind) {
+                self.pack_update_candidates
+                    .iter()
+                    .filter(|c| c.update_available)
+                    .map(|c| (c.file_name.as_str(), c.latest_version_number.as_str()))
+                    .collect()
+            } else {
+                std::collections::HashMap::new()
+            };
 
         ScrollArea::vertical()
             .id_salt("local_content_packs_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for pack in &packs_snapshot {
-                    let icon_tex = self.load_pack_icon_texture(pack, ctx);
-                    let pack_upd = if self.pack_updates_kind == Some(kind) {
-                        self.pack_update_candidates
-                            .iter()
-                            .find(|c| c.update_available && c.file_name == pack.file_name)
-                            .map(|c| c.latest_version_number.clone())
-                    } else {
-                        None
-                    };
+                for pack in &self.selected_content_packs {
+                    let icon_tex = self.pack_icon_textures.get(&pack.path).and_then(|o| o.as_ref());
+                    let pack_upd = pack_updates_by_file
+                        .get(pack.file_name.as_str())
+                        .copied();
                     Frame::new()
                         .fill(p.surface)
                         .stroke(Stroke::new(1.0_f32, p.border))
@@ -933,7 +951,7 @@ impl McwApp {
                                 ui.vertical(|ui| {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(RichText::new(&pack.display_name).strong());
-                                        if let Some(ref new_ver) = pack_upd {
+                                        if let Some(new_ver) = pack_upd {
                                             ui.label(
                                                 RichText::new(format!("UPDATE -> {new_ver}"))
                                                     .strong()
@@ -1750,7 +1768,7 @@ impl McwApp {
                 if let Some(lines) = self.instance_logs.get(&inst.instance_id) {
                     let text: String = lines
                         .iter()
-                        .map(|l| l.text.as_str())
+                        .map(|l| l.line.text.as_str())
                         .collect::<Vec<_>>()
                         .join("\n");
                     ui.ctx().copy_text(text);
@@ -1758,7 +1776,7 @@ impl McwApp {
             }
             if ui.button("Clear").clicked() {
                 self.instance_logs
-                    .insert(inst.instance_id.clone(), Vec::new());
+                    .insert(inst.instance_id.clone(), VecDeque::new());
             }
             if log_file_exists && ui.button("Open Log File").clicked() {
                 open_external(&log_file.display().to_string());
@@ -1787,7 +1805,7 @@ impl McwApp {
                     let live_lines: Vec<String> = self
                         .instance_logs
                         .get(&inst.instance_id)
-                        .map(|v| v.iter().map(|l| l.text.clone()).collect())
+                        .map(|v| v.iter().map(|l| l.line.text.clone()).collect())
                         .unwrap_or_default();
                     match DiagnosticsExporter::export_bundle(
                         &mc_dir,
@@ -1835,7 +1853,7 @@ impl McwApp {
                     .map(|lines| {
                         lines
                             .iter()
-                            .map(|l| l.text.as_str())
+                            .map(|l| l.line.text.as_str())
                             .collect::<Vec<_>>()
                             .join("\n")
                     })
@@ -1917,8 +1935,15 @@ impl McwApp {
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
-                let lines = self.instance_logs.get(&inst.instance_id);
-                if lines.map(|l| l.is_empty()).unwrap_or(true) {
+                let Some(lines) = self.instance_logs.get(&inst.instance_id) else {
+                    ui.label(
+                        RichText::new("No live logs captured for this session yet.")
+                            .monospace()
+                            .color(p.text_muted),
+                    );
+                    return;
+                };
+                if lines.is_empty() {
                     ui.label(
                         RichText::new("No live logs captured for this session yet.")
                             .monospace()
@@ -1926,50 +1951,58 @@ impl McwApp {
                     );
                     return;
                 }
-                ScrollArea::vertical()
+                let filtered: Vec<usize> = lines
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, entry)| {
+                        if self.logs_errors_only && !entry.errors_only_match {
+                            return None;
+                        }
+                        if !crate::app::controllers::matches_log_level_flags(
+                            entry.is_error,
+                            entry.is_warn,
+                            &self.logs_level_filter,
+                        ) {
+                            return None;
+                        }
+                        if !needle.is_empty()
+                            && !entry.line.text.to_ascii_lowercase().contains(&needle)
+                        {
+                            return None;
+                        }
+                        Some(idx)
+                    })
+                    .collect();
+                if filtered.is_empty() {
+                    ui.label(
+                        RichText::new("No log lines match the current filter.")
+                            .monospace()
+                            .color(p.text_muted),
+                    );
+                    return;
+                }
+                ScrollArea::both()
                     .id_salt("live_logs_scroll")
                     .auto_shrink([false, false])
                     .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        let mut shown = 0usize;
-                        for line in lines.unwrap() {
-                            let is_stderr = line.stream == LogStream::Stderr;
-                            let up = line.text.to_ascii_uppercase();
-                            let is_err = is_stderr
-                                || up.contains("ERROR")
-                                || up.contains("FATAL")
-                                || up.contains("EXCEPTION");
-                            if self.logs_errors_only && !is_err {
-                                continue;
-                            }
-                            if !matches_log_level(&line.text, is_stderr, &self.logs_level_filter) {
-                                continue;
-                            }
-                            if !needle.is_empty()
-                                && !line.text.to_ascii_lowercase().contains(&needle)
-                            {
-                                continue;
-                            }
-                            shown += 1;
-                            let color = if is_err {
+                    .show_rows(ui, 18.0, filtered.len(), |ui, row_range| {
+                        for row_idx in row_range {
+                            let entry = &lines[filtered[row_idx]];
+                            let color = if entry.errors_only_match {
                                 p.danger
-                            } else if up.contains("[WARN]") || up.contains("/WARN]") {
+                            } else if entry.is_warn {
                                 p.warning
                             } else {
                                 p.text
                             };
-                            ui.label(
-                                RichText::new(&line.text)
-                                    .monospace()
-                                    .size(11.5)
-                                    .color(color),
-                            );
-                        }
-                        if shown == 0 {
-                            ui.label(
-                                RichText::new("No log lines match the current filter.")
-                                    .monospace()
-                                    .color(p.text_muted),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&entry.line.text)
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(color),
+                                )
+                                .extend(),
                             );
                         }
                     });

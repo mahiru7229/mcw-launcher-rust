@@ -5,6 +5,7 @@ mod views;
 
 pub(crate) use controllers::{
     format_modlist_export, matches_log_level, matches_mod_filter, sort_instances_for_grid,
+    CachedLogLine,
 };
 
 use self::platform::default_user_downloads_dir;
@@ -282,7 +283,7 @@ pub struct McwApp {
 
     // Active runtime state per instance
     launch_states: HashMap<String, LaunchState>,
-    instance_logs: HashMap<String, Vec<LogLine>>,
+    instance_logs: HashMap<String, VecDeque<CachedLogLine>>,
     logs_errors_only: bool,
 
     // Concurrent background install tasks (shown live on global bottom progress bar)

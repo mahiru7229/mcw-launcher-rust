@@ -1052,7 +1052,8 @@ impl McwApp {
 
         // Lesson #8: Clear previous launch errors & logs for the new run.
         self.notice_banner = None;
-        self.instance_logs.insert(instance_id.clone(), Vec::new());
+        self.instance_logs
+            .insert(instance_id.clone(), VecDeque::new());
         self.last_launch_log_msg.remove(&instance_id);
         self.push_global_log(format!(
             "[LAUNCH] Starting launch pipeline for '{}' (MC {}, loader: {}).",
@@ -3811,9 +3812,9 @@ impl McwApp {
                     }
                     let entry = self.instance_logs.entry(instance_id).or_default();
                     if entry.len() >= MAX_LOG_LINES_PER_INSTANCE {
-                        entry.remove(0);
+                        entry.pop_front();
                     }
-                    entry.push(line);
+                    entry.push_back(CachedLogLine::from_log_line(line));
                 }
                 AppEvent::LaunchFinished {
                     instance_id,
@@ -3875,7 +3876,7 @@ impl McwApp {
                                 let mut analysis_lines: Vec<String> = self
                                     .instance_logs
                                     .get(&instance_id)
-                                    .map(|v| v.iter().map(|l| l.text.clone()).collect())
+                                    .map(|v| v.iter().map(|l| l.line.text.clone()).collect())
                                     .unwrap_or_default();
                                 let mc_dir = self.paths.minecraft_dir(&instance_id);
                                 if let Some(crash_file) = find_latest_crash_report(&mc_dir) {
@@ -5960,12 +5961,17 @@ impl McwApp {
     }
 
     pub(crate) fn ensure_account_avatars_loaded(&mut self, ctx: &egui::Context) {
-        for acc in self.accounts.clone() {
-            if self.account_avatars.contains_key(&acc.uuid)
-                || !self.account_avatars_loading.insert(acc.uuid.clone())
-            {
-                continue;
-            }
+        let missing: Vec<StoredAccount> = self
+            .accounts
+            .iter()
+            .filter(|acc| {
+                !self.account_avatars.contains_key(&acc.uuid)
+                    && !self.account_avatars_loading.contains(&acc.uuid)
+            })
+            .cloned()
+            .collect();
+        for acc in missing {
+            self.account_avatars_loading.insert(acc.uuid.clone());
             let accounts_root = self.paths.accounts_root.clone();
             let tx = self.tx.clone();
             let ctx_c = ctx.clone();
@@ -7223,7 +7229,7 @@ impl McwApp {
                         .collect::<Vec<_>>()
                         .into_iter()
                         .rev()
-                        .map(|l| l.text.as_str())
+                        .map(|l| l.line.text.as_str())
                         .collect::<Vec<_>>()
                         .join("\n")
                 })
@@ -7857,22 +7863,18 @@ impl McwApp {
         tex
     }
 
-    pub(crate) fn load_pack_icon_texture(
-        &mut self,
-        pack: &ContentPackInfo,
-        ctx: &egui::Context,
-    ) -> Option<egui::TextureHandle> {
-        if let Some(cached) = self.pack_icon_textures.get(&pack.path) {
-            return cached.clone();
+    pub(crate) fn ensure_pack_icons_loaded(&mut self, ctx: &egui::Context) {
+        for pack in &self.selected_content_packs {
+            if self.pack_icon_textures.contains_key(&pack.path) {
+                continue;
+            }
+            let key = format!("pack_icon_{}", pack.path.display());
+            let tex = pack
+                .icon_png
+                .as_deref()
+                .and_then(|bytes| Self::decode_image_bytes_to_texture(&key, bytes, 64, ctx));
+            self.pack_icon_textures.insert(pack.path.clone(), tex);
         }
-        let key = format!("pack_icon_{}", pack.path.display());
-        let tex = pack
-            .icon_png
-            .as_deref()
-            .and_then(|bytes| Self::decode_image_bytes_to_texture(&key, bytes, 64, ctx));
-        self.pack_icon_textures
-            .insert(pack.path.clone(), tex.clone());
-        tex
     }
 
     pub(crate) fn start_check_content_pack_updates(
@@ -9296,8 +9298,29 @@ pub(crate) fn toggle_mod_cart_item_in_list(cart: &mut Vec<ModCartItem>, item: Mo
     }
 }
 
-/// Evaluates whether a log line matches `"all"`, `"info"`, `"warn"`, or `"error"` level filters.
-pub(crate) fn matches_log_level(line: &str, is_stderr: bool, level_filter: &str) -> bool {
+#[derive(Debug, Clone)]
+pub(crate) struct CachedLogLine {
+    pub(crate) line: LogLine,
+    pub(crate) is_error: bool,
+    pub(crate) is_warn: bool,
+    pub(crate) errors_only_match: bool,
+}
+
+impl CachedLogLine {
+    pub(crate) fn from_log_line(line: LogLine) -> Self {
+        let is_stderr = matches!(line.stream, LogStream::Stderr);
+        let (is_error, is_warn, errors_only_match) =
+            classify_log_severity(&line.text, is_stderr);
+        Self {
+            line,
+            is_error,
+            is_warn,
+            errors_only_match,
+        }
+    }
+}
+
+fn classify_log_severity(line: &str, is_stderr: bool) -> (bool, bool, bool) {
     let up = line.to_ascii_uppercase();
     let is_err = is_stderr
         || up.contains("[ERROR]")
@@ -9306,12 +9329,23 @@ pub(crate) fn matches_log_level(line: &str, is_stderr: bool, level_filter: &str)
         || up.contains("/FATAL]")
         || up.contains("EXCEPTION");
     let is_warn = !is_err && (up.contains("[WARN]") || up.contains("/WARN]"));
+    let errors_only_match = is_err || up.contains("ERROR") || up.contains("FATAL");
+    (is_err, is_warn, errors_only_match)
+}
+
+pub(crate) fn matches_log_level_flags(is_err: bool, is_warn: bool, level_filter: &str) -> bool {
     match level_filter {
         "error" => is_err,
         "warn" => is_warn,
         "info" => !is_err && !is_warn,
         _ => true,
     }
+}
+
+/// Evaluates whether a log line matches `"all"`, `"info"`, `"warn"`, or `"error"` level filters.
+pub(crate) fn matches_log_level(line: &str, is_stderr: bool, level_filter: &str) -> bool {
+    let (is_err, is_warn, _) = classify_log_severity(line, is_stderr);
+    matches_log_level_flags(is_err, is_warn, level_filter)
 }
 
 pub(crate) fn compute_local_instance_security(
