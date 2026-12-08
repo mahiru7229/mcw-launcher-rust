@@ -3,10 +3,24 @@ use mcw_models::account::AccountSource;
 use mcw_storage::atomic_write_bytes;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 const MAX_SKIN_BYTES: usize = 4 * 1024 * 1024;
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+fn skin_http_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent(mcw_models::user_agent())
+                .timeout(Duration::from_secs(15))
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalSkinEntry {
@@ -68,31 +82,8 @@ impl AccountSkinManager {
         if let Some(existing) = Self::cached_texture(accounts_root, account) {
             return Some(existing);
         }
-        let skin_url = account
-            .skin_url
-            .as_deref()
-            .and_then(Self::validate_skin_url)?;
-        let http = reqwest::Client::builder()
-            .user_agent(mcw_models::user_agent())
-            .timeout(Duration::from_secs(15))
-            .build()
-            .ok()?;
-        let resp = http
-            .get(&skin_url)
-            .send()
-            .await
-            .ok()?
-            .error_for_status()
-            .ok()?;
-        if let Some(len) = resp.content_length() {
-            if len as usize > MAX_SKIN_BYTES {
-                return None;
-            }
-        }
-        let bytes = resp.bytes().await.ok()?;
-        if bytes.len() <= 8 || bytes.len() > MAX_SKIN_BYTES || !bytes.starts_with(PNG_MAGIC) {
-            return None;
-        }
+        let skin_url = account.skin_url.as_deref()?;
+        let bytes = Self::download_texture_bytes(skin_url).await?;
         let target = Self::texture_path(accounts_root, &account.uuid);
         atomic_write_bytes(&target, &bytes).ok()?;
         Some(target)
@@ -159,6 +150,12 @@ impl AccountSkinManager {
 
     /// Import a local `.png` skin file into `<project_root>/skins/`, validating PNG header and size.
     pub fn import_library_skin(project_root: &Path, src: &Path) -> crate::Result<LocalSkinEntry> {
+        let meta = fs::metadata(src)?;
+        if meta.len() > MAX_SKIN_BYTES as u64 {
+            return Err(crate::AuthError::Profile(
+                "Selected skin file is not a valid PNG (max 4 MB).".to_string(),
+            ));
+        }
         let bytes = fs::read(src)?;
         if bytes.len() <= 8 || bytes.len() > MAX_SKIN_BYTES || !bytes.starts_with(PNG_MAGIC) {
             return Err(crate::AuthError::Profile(
@@ -219,12 +216,8 @@ impl AccountSkinManager {
     /// Download PNG texture bytes (skin or cape) from `textures.minecraft.net`.
     pub async fn download_texture_bytes(url: &str) -> Option<Vec<u8>> {
         let valid_url = Self::validate_skin_url(url)?;
-        let http = reqwest::Client::builder()
-            .user_agent(mcw_models::user_agent())
-            .timeout(Duration::from_secs(15))
-            .build()
-            .ok()?;
-        let resp = http
+        let http = skin_http_client()?;
+        let mut resp = http
             .get(&valid_url)
             .send()
             .await
@@ -232,15 +225,25 @@ impl AccountSkinManager {
             .error_for_status()
             .ok()?;
         if let Some(len) = resp.content_length() {
-            if len as usize > MAX_SKIN_BYTES {
+            if len > MAX_SKIN_BYTES as u64 {
                 return None;
             }
         }
-        let bytes = resp.bytes().await.ok()?;
-        if bytes.len() <= 8 || bytes.len() > MAX_SKIN_BYTES || !bytes.starts_with(PNG_MAGIC) {
+        let initial_cap = resp
+            .content_length()
+            .map(|n| (n as usize).min(MAX_SKIN_BYTES))
+            .unwrap_or(0);
+        let mut buf = Vec::with_capacity(initial_cap);
+        while let Some(chunk) = resp.chunk().await.ok()? {
+            if buf.len().saturating_add(chunk.len()) > MAX_SKIN_BYTES {
+                return None;
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        if buf.len() <= 8 || !buf.starts_with(PNG_MAGIC) {
             return None;
         }
-        Some(bytes.to_vec())
+        Some(buf)
     }
 }
 

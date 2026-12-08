@@ -1,8 +1,6 @@
 use crate::{AccountIntegrity, AuthError, Result};
 use mcw_models::account::AccountSource;
-#[cfg(windows)]
-use mcw_storage::atomic_write_bytes;
-use mcw_storage::{atomic_write_json, atomic_write_text, LauncherPaths};
+use mcw_storage::{atomic_write_bytes, atomic_write_text, LauncherPaths};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -139,11 +137,10 @@ impl<'a> AccountStore<'a> {
             accounts: accounts.to_vec(),
         };
         let path = self.accounts_file_path();
-        atomic_write_json(&path, &file)?;
-        if let (Ok(raw_bytes), Ok(key)) = (
-            fs::read(&path),
-            AccountIntegrity::load_or_create_key(&self.paths.accounts_root),
-        ) {
+        let raw_bytes = serde_json::to_vec_pretty(&file)
+            .map_err(|e| AuthError::Io(std::io::Error::other(e)))?;
+        atomic_write_bytes(&path, &raw_bytes)?;
+        if let Ok(key) = AccountIntegrity::load_or_create_key(&self.paths.accounts_root) {
             let sig = AccountIntegrity::sign_bytes(&key, &raw_bytes);
             let _ = atomic_write_text(&self.accounts_sig_path(), &sig);
         }
@@ -162,7 +159,7 @@ impl<'a> AccountStore<'a> {
         };
         let sig_path = self.accounts_sig_path();
         let Ok(key) = AccountIntegrity::load_or_create_key(&self.paths.accounts_root) else {
-            return true;
+            return !sig_path.is_file();
         };
         if !sig_path.is_file() {
             let sig = AccountIntegrity::sign_bytes(&key, &raw_bytes);
