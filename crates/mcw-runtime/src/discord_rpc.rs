@@ -274,7 +274,9 @@ impl DiscordRpcService {
                             is_enabled = enabled;
                             current_client_id = client_id;
                             if !is_enabled {
-                                let _ = transport.send_activity(&current_client_id, None);
+                                if transport.stream.is_some() {
+                                    let _ = transport.send_activity(&current_client_id, None);
+                                }
                                 transport.disconnect();
                             } else {
                                 if client_changed {
@@ -304,7 +306,9 @@ impl DiscordRpcService {
                             }
                         }
                         RpcCommand::Shutdown => {
-                            let _ = transport.send_activity(&current_client_id, None);
+                            if transport.stream.is_some() {
+                                let _ = transport.send_activity(&current_client_id, None);
+                            }
                             transport.disconnect();
                             break;
                         }

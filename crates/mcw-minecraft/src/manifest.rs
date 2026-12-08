@@ -2,7 +2,7 @@ use crate::{MinecraftError, Result};
 use mcw_models::minecraft::{VersionManifest, VersionManifestEntry, VersionMetadata};
 use mcw_models::MOJANG_MANIFEST_URL;
 use mcw_net::{DownloadClient, DownloadRequest};
-use mcw_storage::{atomic_write_text, LauncherPaths};
+use mcw_storage::LauncherPaths;
 use std::fs;
 use tracing::warn;
 
@@ -40,7 +40,6 @@ impl<'a> VersionManifestService<'a> {
                         "Mojang returned an empty version manifest".to_string(),
                     ));
                 }
-                let _ = atomic_write_text(&cache_path, &raw);
                 Ok(parsed)
             }
             Err(net_err) => {

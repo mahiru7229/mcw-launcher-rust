@@ -8,7 +8,7 @@ use crate::{MinecraftError, Result};
 use mcw_models::instance::Instance;
 use mcw_models::progress::{ProgressEvent, ProgressSink, ProgressStage};
 use mcw_net::{verify_file, DownloadClient, DownloadRequest};
-use mcw_runtime::{detect_mods_required_java, JavaMajorPolicy, JavaProvisioner, JavaResolver};
+use mcw_runtime::{JavaMajorPolicy, JavaProvisioner, JavaResolver};
 use mcw_storage::{atomic_write_text, InstanceRunLock, InstanceStore, LauncherPaths};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -99,9 +99,6 @@ impl<'a> RepairService<'a> {
         }
         let backup_jar = backup_root.join("client.jar.bak");
         let had_jar = client_jar.is_file();
-        if had_jar {
-            fs::copy(&client_jar, &backup_jar)?;
-        }
         let backup_natives = backup_root.join("natives_base");
         let had_base_natives = vanilla_natives.is_dir();
         if had_base_natives {
@@ -149,6 +146,9 @@ impl<'a> RepairService<'a> {
                 )
                 .is_ok();
             if !client_was_valid {
+                if had_jar {
+                    fs::copy(&client_jar, &backup_jar)?;
+                }
                 progress.on_progress(ProgressEvent {
                     stage: ProgressStage::DownloadingClient,
                     message: format!("Repairing client JAR ({base_id})..."),
@@ -203,10 +203,6 @@ impl<'a> RepairService<'a> {
                 });
                 let meta_java_major = base_meta.java_version.as_ref().map(|j| j.major_version);
                 let req_java = JavaMajorPolicy::required_for_minecraft(&base_id, meta_java_major)?;
-                let mods_dir = paths.minecraft_dir(&instance.instance_id).join("mods");
-                let _ = mods_dir
-                    .is_dir()
-                    .then(|| detect_mods_required_java(&mods_dir));
                 let java = match JavaResolver::resolve(
                     req_java,
                     None,

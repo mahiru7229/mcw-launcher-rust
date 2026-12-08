@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::process::Command;
+use std::sync::OnceLock;
 
 pub const WINDOWS_GPU_PREF_REG_PATH: &str = r"Software\Microsoft\DirectX\UserGpuPreferences";
 pub const HIGH_PERFORMANCE_VALUE: &str = "GpuPreference=2;";
@@ -48,21 +49,26 @@ impl GpuPreferenceManager {
     }
 
     pub fn detect() -> GraphicsDetectionResult {
-        #[cfg(target_os = "windows")]
-        {
-            Self::detect_windows()
-        }
-        #[cfg(target_os = "linux")]
-        {
-            Self::detect_linux()
-        }
-        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-        {
-            GraphicsDetectionResult {
-                supported: false,
-                ..Default::default()
-            }
-        }
+        static DETECTED_GPU: OnceLock<GraphicsDetectionResult> = OnceLock::new();
+        DETECTED_GPU
+            .get_or_init(|| {
+                #[cfg(target_os = "windows")]
+                {
+                    Self::detect_windows()
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    Self::detect_linux()
+                }
+                #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+                {
+                    GraphicsDetectionResult {
+                        supported: false,
+                        ..Default::default()
+                    }
+                }
+            })
+            .clone()
     }
 
     #[cfg(target_os = "windows")]
@@ -249,24 +255,51 @@ impl GpuPreferenceManager {
             if !prefer_dedicated {
                 return;
             }
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let key = format!(r"HKCU\{WINDOWS_GPU_PREF_REG_PATH}");
-            let exe = java_exe.display().to_string();
-            let _ = Command::new("reg.exe")
-                .args([
-                    "add",
-                    &key,
-                    "/v",
-                    &exe,
-                    "/t",
-                    "REG_SZ",
-                    "/d",
-                    HIGH_PERFORMANCE_VALUE,
-                    "/f",
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
+            use std::os::windows::ffi::OsStrExt;
+            use std::ptr;
+            use windows_sys::Win32::System::Registry::{
+                RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+                KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+            };
+            let subkey: Vec<u16> = std::ffi::OsStr::new(WINDOWS_GPU_PREF_REG_PATH)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let value_name: Vec<u16> = java_exe
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let data_utf16: Vec<u16> = std::ffi::OsStr::new(HIGH_PERFORMANCE_VALUE)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe {
+                let mut hkey: HKEY = ptr::null_mut();
+                let rc = RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    subkey.as_ptr(),
+                    0,
+                    ptr::null(),
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_SET_VALUE,
+                    ptr::null(),
+                    &mut hkey,
+                    ptr::null_mut(),
+                );
+                if rc == 0 && !hkey.is_null() {
+                    let byte_len = (data_utf16.len() * std::mem::size_of::<u16>()) as u32;
+                    let _ = RegSetValueExW(
+                        hkey,
+                        value_name.as_ptr(),
+                        0,
+                        REG_SZ,
+                        data_utf16.as_ptr() as *const u8,
+                        byte_len,
+                    );
+                    let _ = RegCloseKey(hkey);
+                }
+            }
         }
         #[cfg(not(target_os = "windows"))]
         {

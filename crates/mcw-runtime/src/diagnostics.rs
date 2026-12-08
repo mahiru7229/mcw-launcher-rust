@@ -3,7 +3,7 @@
 use crate::java::JavaInstallation;
 use crate::mclogs::sanitize_log_text;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use zip::write::SimpleFileOptions;
@@ -187,8 +187,9 @@ impl DiagnosticsExporter {
             fs::create_dir_all(parent)?;
         }
         let file = File::create(output_zip)?;
-        let mut zip = ZipWriter::new(file);
+        let mut zip = ZipWriter::new(BufWriter::with_capacity(64 * 1024, file));
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let latest_crash = find_latest_crash_report(mc_dir);
 
         let report_txt = format!(
             "MCW Launcher Diagnostic Report\n\
@@ -257,7 +258,7 @@ impl DiagnosticsExporter {
             ),
             (
                 "instance-health.json",
-                serde_json::json!({ "schema_version": "2.1", "instance": instance_name, "version_id": version_id, "loader": loader_name, "mc_dir_exists": mc_dir.is_dir(), "mods_dir_exists": mc_dir.join("mods").is_dir(), "has_crash_report": find_latest_crash_report(mc_dir).is_some() }),
+                serde_json::json!({ "schema_version": "2.1", "instance": instance_name, "version_id": version_id, "loader": loader_name, "mc_dir_exists": mc_dir.is_dir(), "mods_dir_exists": mc_dir.join("mods").is_dir(), "has_crash_report": latest_crash.is_some() }),
             ),
             (
                 "process-sessions.json",
@@ -281,7 +282,7 @@ impl DiagnosticsExporter {
             ),
             (
                 "diagnostic-summary.json",
-                serde_json::json!({ "schema_version": "2.1", "healthy": find_latest_crash_report(mc_dir).is_none(), "java_count": java_list.len() }),
+                serde_json::json!({ "schema_version": "2.1", "healthy": latest_crash.is_none(), "java_count": java_list.len() }),
             ),
             (
                 "collector-errors.json",
@@ -304,17 +305,18 @@ impl DiagnosticsExporter {
             zip.write_all(joined.as_bytes())?;
         }
 
+        const MAX_EXPORT_LOG_BYTES: usize = 4 * 1024 * 1024;
         let latest_log = mc_dir.join("logs").join("latest.log");
         if latest_log.is_file() {
-            if let Ok(raw) = fs::read_to_string(&latest_log) {
+            if let Ok(raw) = read_tail_utf8(&latest_log, MAX_EXPORT_LOG_BYTES) {
                 zip.start_file("logs/latest.log", opts)
                     .map_err(std::io::Error::other)?;
                 zip.write_all(sanitize_log_text(&raw).as_bytes())?;
             }
         }
 
-        if let Some(crash_path) = find_latest_crash_report(mc_dir) {
-            if let Ok(raw) = fs::read_to_string(&crash_path) {
+        if let Some(ref crash_path) = latest_crash {
+            if let Ok(raw) = read_tail_utf8(crash_path, MAX_EXPORT_LOG_BYTES) {
                 zip.start_file("crash-reports/latest-crash.txt", opts)
                     .map_err(std::io::Error::other)?;
                 zip.write_all(sanitize_log_text(&raw).as_bytes())?;
@@ -324,6 +326,19 @@ impl DiagnosticsExporter {
         zip.finish().map_err(std::io::Error::other)?;
         Ok(output_zip.to_path_buf())
     }
+}
+
+fn read_tail_utf8(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    let mut f = File::open(path)?;
+    let len = f.metadata()?.len();
+    let max_u64 = max_bytes as u64;
+    if len > max_u64 {
+        f.seek(SeekFrom::Start(len - max_u64))?;
+    }
+    let cap = len.min(max_u64) as usize;
+    let mut buf = Vec::with_capacity(cap);
+    f.read_to_end(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// Sanitized GitHub / bug report builder mirroring Python `IssueReportDialog` & `IssueReportBuilder`.

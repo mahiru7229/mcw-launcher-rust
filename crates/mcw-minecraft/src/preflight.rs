@@ -7,7 +7,7 @@ use mcw_mods::{ModCompatibilityAnalyzer, ModIssueSeverity, ModManager};
 use mcw_runtime::sanitize_log_text;
 use mcw_storage::LauncherPaths;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
@@ -228,7 +228,7 @@ impl LoaderDiagnosticsExporter {
 
         let write_result = (|| -> Result<()> {
             let file = File::create(&temp)?;
-            let mut zw = ZipWriter::new(file);
+            let mut zw = ZipWriter::new(BufWriter::with_capacity(64 * 1024, file));
             let opts = SimpleFileOptions::default();
 
             Self::write_sanitized_text(&mut zw, "summary.txt", &summary, opts)?;
@@ -351,8 +351,8 @@ impl LoaderDiagnosticsExporter {
         lines.join("\n") + "\n"
     }
 
-    fn write_sanitized_text(
-        zw: &mut ZipWriter<File>,
+    fn write_sanitized_text<W: Write + Seek>(
+        zw: &mut ZipWriter<W>,
         name: &str,
         raw: &str,
         opts: SimpleFileOptions,
@@ -363,16 +363,24 @@ impl LoaderDiagnosticsExporter {
         Ok(())
     }
 
-    fn add_log_tail(
-        zw: &mut ZipWriter<File>,
+    fn add_log_tail<W: Write + Seek>(
+        zw: &mut ZipWriter<W>,
         path: &Path,
         zip_name: &str,
         opts: SimpleFileOptions,
     ) -> Result<()> {
-        if let Ok(bytes) = fs::read(path) {
-            let start = bytes.len().saturating_sub(Self::MAX_LOG_BYTES);
-            let txt = String::from_utf8_lossy(&bytes[start..]);
-            Self::write_sanitized_text(zw, zip_name, &txt, opts)?;
+        if let Ok(mut file) = File::open(path) {
+            let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+            let max_u64 = Self::MAX_LOG_BYTES as u64;
+            if len > max_u64 {
+                let _ = file.seek(SeekFrom::Start(len - max_u64));
+            }
+            let cap = len.min(max_u64) as usize;
+            let mut buf = Vec::with_capacity(cap);
+            if file.read_to_end(&mut buf).is_ok() {
+                let txt = String::from_utf8_lossy(&buf);
+                Self::write_sanitized_text(zw, zip_name, &txt, opts)?;
+            }
         }
         Ok(())
     }

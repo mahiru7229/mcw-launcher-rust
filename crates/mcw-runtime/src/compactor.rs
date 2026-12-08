@@ -106,6 +106,9 @@ impl JavaCommandCompactor {
             zip.write_all(&manifest)?;
             zip.finish().map_err(std::io::Error::other)?;
         }
+        if target.exists() {
+            let _ = fs::remove_file(&target);
+        }
         fs::rename(&temporary, &target)?;
         Ok(target)
     }
@@ -136,20 +139,29 @@ impl JavaCommandCompactor {
     }
 
     fn wrap_manifest_line(value: &str) -> Vec<String> {
-        let bytes = value.as_bytes();
-        if bytes.len() <= 70 {
+        if value.len() <= 70 {
             return vec![value.to_string()];
         }
         let mut lines = Vec::new();
-        let mut remaining = bytes;
+        let mut remaining = value;
         let mut first = true;
         while !remaining.is_empty() {
             let limit = if first { 70 } else { 69 };
-            let take = remaining.len().min(limit);
-            let chunk = String::from_utf8_lossy(&remaining[..take]);
-            remaining = &remaining[take..];
+            let mut take = remaining.len().min(limit);
+            while take > 0 && !remaining.is_char_boundary(take) {
+                take -= 1;
+            }
+            if take == 0 {
+                take = remaining
+                    .chars()
+                    .next()
+                    .map(char::len_utf8)
+                    .unwrap_or(remaining.len());
+            }
+            let (chunk, rest) = remaining.split_at(take);
+            remaining = rest;
             if first {
-                lines.push(chunk.into_owned());
+                lines.push(chunk.to_string());
                 first = false;
             } else {
                 lines.push(format!(" {chunk}"));
@@ -190,5 +202,23 @@ mod tests {
         assert!(Path::new(&compacted[2]).is_file());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wrap_manifest_line_preserves_multibyte_utf8() {
+        let input = format!("Class-Path: file:///C:/Users/{}/mods/mod.jar", "NgôViệt".repeat(12));
+        let wrapped = JavaCommandCompactor::wrap_manifest_line(&input);
+        assert!(wrapped.len() > 1);
+        assert!(wrapped.iter().all(|l| l.len() <= 70));
+        let mut rejoined = String::new();
+        for (idx, line) in wrapped.iter().enumerate() {
+            if idx == 0 {
+                rejoined.push_str(line);
+            } else {
+                rejoined.push_str(line.strip_prefix(' ').unwrap_or(line));
+            }
+        }
+        assert_eq!(rejoined, input);
+        assert!(!rejoined.contains('\u{FFFD}'));
     }
 }

@@ -1,6 +1,7 @@
 use crate::{Result, RuntimeError};
 use regex::Regex;
 use serde::Deserialize;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 const MCLOGS_API_URL: &str = "https://api.mclo.gs/1/log";
@@ -29,36 +30,68 @@ struct McLogsApiResponse {
 
 /// Redacts sensitive tokens, JWTs, emails, and OS user home directories before uploading logs.
 pub fn sanitize_log_text(raw: &str) -> String {
+    static PATTERNS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+    let compiled = PATTERNS.get_or_init(|| {
+        [
+            // Minecraft --accessToken argument
+            (r"(--accessToken\s+)\S+", "${1}<REDACTED>"),
+            // Authorization / Bearer tokens
+            (r"(?i)(Bearer\s+)[A-Za-z0-9\-._~+/]+=*", "${1}<REDACTED>"),
+            // JWT tokens
+            (
+                r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
+                "<REDACTED_JWT>",
+            ),
+            // Windows user profile path
+            (r"(?i)([A-Z]:\\Users\\)[^\\/\s]+", "${1}<USER>"),
+            // Linux & macOS home paths
+            (r"(/home/|/Users/)[^/\s]+", "${1}<USER>"),
+            // Email addresses
+            (
+                r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
+                "<REDACTED_EMAIL>",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(pat, rep)| Regex::new(pat).ok().map(|re| (re, rep)))
+        .collect()
+    });
+
     let mut out = raw.to_string();
-
-    let patterns: &[(&str, &str)] = &[
-        // Minecraft --accessToken argument
-        (r"(--accessToken\s+)\S+", "${1}<REDACTED>"),
-        // Authorization / Bearer tokens
-        (r"(?i)(Bearer\s+)[A-Za-z0-9\-._~+/]+=*", "${1}<REDACTED>"),
-        // JWT tokens
-        (
-            r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
-            "<REDACTED_JWT>",
-        ),
-        // Windows user profile path
-        (r"(?i)([A-Z]:\\Users\\)[^\\/\s]+", "${1}<USER>"),
-        // Linux & macOS home paths
-        (r"(/home/|/Users/)[^/\s]+", "${1}<USER>"),
-        // Email addresses
-        (
-            r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
-            "<REDACTED_EMAIL>",
-        ),
-    ];
-
-    for (pat, rep) in patterns {
-        if let Ok(re) = Regex::new(pat) {
-            out = re.replace_all(&out, *rep).into_owned();
-        }
+    for (re, rep) in compiled {
+        out = re.replace_all(&out, *rep).into_owned();
     }
-
     out
+}
+
+fn truncate_log_tail(text: &str, max_bytes: usize) -> String {
+    let budget = max_bytes.saturating_sub(1024);
+    let mut kept = Vec::new();
+    let mut total = 0usize;
+    for line in text.lines().rev() {
+        let sz = line.len() + 1;
+        if total + sz > budget {
+            break;
+        }
+        kept.push(line);
+        total += sz;
+    }
+    kept.reverse();
+    format!("[... truncated earlier log lines ...]\n{}", kept.join("\n"))
+}
+
+fn mclogs_http_client() -> Result<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(20))
+                .user_agent("MCW-Launcher-Rust/0.5")
+                .build()
+                .ok()
+        })
+        .as_ref()
+        .ok_or_else(|| RuntimeError::Process("Failed to build mclo.gs HTTP client".to_string()))
 }
 
 pub struct McLogsClient;
@@ -72,27 +105,29 @@ impl McLogsClient {
             ));
         }
 
-        let mut sanitized = sanitize_log_text(trimmed);
-        if sanitized.len() > MAX_LOG_SIZE_BYTES {
-            let mut kept = Vec::new();
-            let mut total = 0usize;
-            for line in sanitized.lines().rev() {
-                let sz = line.len() + 1;
-                if total + sz > MAX_LOG_SIZE_BYTES - 1024 {
-                    break;
-                }
-                kept.push(line);
-                total += sz;
+        let bounded_input = if trimmed.len() > MAX_LOG_SIZE_BYTES {
+            let mut start = trimmed.len().saturating_sub(MAX_LOG_SIZE_BYTES - 1024);
+            while start < trimmed.len() && !trimmed.is_char_boundary(start) {
+                start += 1;
             }
-            kept.reverse();
-            sanitized = format!("[... truncated earlier log lines ...]\n{}", kept.join("\n"));
+            if let Some(nl) = trimmed[start..].find('\n') {
+                start = (start + nl + 1).min(trimmed.len());
+            }
+            &trimmed[start..]
+        } else {
+            trimmed
+        };
+
+        let mut sanitized = sanitize_log_text(bounded_input);
+        if sanitized.len() > MAX_LOG_SIZE_BYTES || trimmed.len() > MAX_LOG_SIZE_BYTES {
+            if sanitized.len() > MAX_LOG_SIZE_BYTES {
+                sanitized = truncate_log_tail(&sanitized, MAX_LOG_SIZE_BYTES);
+            } else if trimmed.len() > MAX_LOG_SIZE_BYTES {
+                sanitized = format!("[... truncated earlier log lines ...]\n{sanitized}");
+            }
         }
 
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .user_agent("MCW-Launcher-Rust/0.5")
-            .build()
-            .map_err(|e| RuntimeError::Process(format!("HTTP client error: {e}")))?;
+        let client = mclogs_http_client()?;
 
         let resp = client
             .post(MCLOGS_API_URL)

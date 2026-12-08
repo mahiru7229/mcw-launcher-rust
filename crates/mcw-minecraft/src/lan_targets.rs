@@ -4,10 +4,12 @@ use mcw_models::minecraft::{ArgumentEntry, VersionMetadata};
 use mcw_net::{DownloadClient, DownloadRequest};
 use mcw_storage::LauncherPaths;
 use regex::Regex;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 use zip::ZipArchive;
 
 const MIN_SUPPORTED_VERSION: (u32, u32, u32) = (1, 14, 0);
@@ -94,10 +96,7 @@ impl LanAgentTargetResolver {
         let mut official_target: Option<LanAgentTarget> = None;
         match Self::ensure_client_mappings(paths, client, version, &game_version).await {
             Ok(Some(mapping_path)) => {
-                match fs::read_to_string(&mapping_path)
-                    .ok()
-                    .and_then(|txt| Self::parse_mojang_client_mappings(&txt))
-                {
+                match Self::load_cached_mojang_client_mappings(&mapping_path) {
                     Some(t) => {
                         targets.push(t.clone());
                         official_target = Some(t);
@@ -184,21 +183,73 @@ impl LanAgentTargetResolver {
         Ok(Some(dest))
     }
 
+    fn load_cached_mojang_client_mappings(mapping_path: &Path) -> Option<LanAgentTarget> {
+        static CACHE: OnceLock<Mutex<HashMap<(PathBuf, u64, u128), Option<LanAgentTarget>>>> =
+            OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+
+        let stamp = fs::metadata(mapping_path).ok().map(|m| {
+            let size = m.len();
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (mapping_path.to_path_buf(), size, mtime)
+        });
+
+        if let Some(ref key) = stamp {
+            if let Ok(guard) = cache.lock() {
+                if let Some(hit) = guard.get(key) {
+                    return hit.clone();
+                }
+            }
+        }
+
+        let file = File::open(mapping_path).ok()?;
+        let parsed = Self::parse_mojang_client_mappings_reader(BufReader::with_capacity(64 * 1024, file));
+
+        if let Some(key) = stamp {
+            if let Ok(mut guard) = cache.lock() {
+                if guard.len() >= 16 {
+                    guard.clear();
+                }
+                guard.insert(key, parsed.clone());
+            }
+        }
+        parsed
+    }
+
     /// Parses ProGuard-format Mojang `client.txt` mappings for `MinecraftServer#setUsesAuthentication(boolean)`.
     pub fn parse_mojang_client_mappings(text: &str) -> Option<LanAgentTarget> {
+        Self::parse_mojang_client_mappings_reader(io::Cursor::new(text.as_bytes()))
+    }
+
+    fn parse_mojang_client_mappings_reader<R: BufRead>(mut reader: R) -> Option<LanAgentTarget> {
+        static METHOD_RE: OnceLock<Regex> = OnceLock::new();
+        let method_re = METHOD_RE.get_or_init(|| {
+            Regex::new(r"^(?:\d+:\d+:)*(\S+)\s+([^\s(]+)\(([^)]*)\)(?::\d+:\d+)?$").unwrap()
+        });
         let named_dot = NAMED_CLASS.replace('/', ".");
-        let method_re =
-            Regex::new(r"^(?:\d+:\d+:)*(\S+)\s+([^\s(]+)\(([^)]*)\)(?::\d+:\d+)?$").ok()?;
 
         let mut current_class_matches = false;
         let mut official_class = String::new();
+        let mut raw_line = String::new();
 
-        for raw_line in text.lines() {
-            let trimmed = raw_line.trim();
+        loop {
+            raw_line.clear();
+            match reader.read_line(&mut raw_line) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(_) => return None,
+            }
+            let line_no_eol = raw_line.trim_end_matches(['\r', '\n']);
+            let trimmed = line_no_eol.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-            if !raw_line.starts_with(char::is_whitespace) {
+            if !line_no_eol.starts_with(char::is_whitespace) {
                 current_class_matches = false;
                 if let Some(without_colon) = trimmed.strip_suffix(':') {
                     if let Some((named_c, mapped_c)) = without_colon.split_once(" -> ") {

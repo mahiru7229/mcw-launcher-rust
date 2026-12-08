@@ -9,7 +9,7 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, BufReader};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -441,12 +441,11 @@ impl OptiFineManager {
         }
 
         let file = File::open(jar_path)?;
-        let mut archive = ZipArchive::new(file)?;
+        let archive = ZipArchive::new(BufReader::with_capacity(64 * 1024, file))?;
         let mut has_manifest = false;
         let mut has_optifine_class = false;
-        for i in 0..archive.len() {
-            let entry = archive.by_index(i)?;
-            let name = entry.name().replace('\\', "/");
+        for raw_name in archive.file_names() {
+            let name = raw_name.replace('\\', "/");
             if name == "META-INF/MANIFEST.MF" {
                 has_manifest = true;
             }

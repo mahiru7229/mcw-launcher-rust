@@ -3,8 +3,9 @@ use flate2::read::GzDecoder;
 use regex::Regex;
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
 use walkdir::WalkDir;
 
@@ -34,23 +35,25 @@ pub struct WorldDataPackInfo {
 
 /// Returns `true` if the Minecraft version supports Java Edition Quick Play (`>= 1.20` or snapshot `>= 23w14a`).
 pub fn is_quick_play_supported(version_str: &str) -> bool {
+    static RELEASE_RE: OnceLock<Regex> = OnceLock::new();
+    static SNAPSHOT_RE: OnceLock<Regex> = OnceLock::new();
+
     let v = version_str.trim();
     if v.is_empty() {
         return false;
     }
-    if let Ok(re) = Regex::new(r"^(\d+)\.(\d+)(?:\.(\d+))?") {
-        if let Some(caps) = re.captures(v) {
-            let major: u32 = caps[1].parse().unwrap_or(0);
-            let minor: u32 = caps[2].parse().unwrap_or(0);
-            return major > 1 || (major == 1 && minor >= 20);
-        }
+    let release_re =
+        RELEASE_RE.get_or_init(|| Regex::new(r"^(\d+)\.(\d+)(?:\.(\d+))?").unwrap());
+    if let Some(caps) = release_re.captures(v) {
+        let major: u32 = caps[1].parse().unwrap_or(0);
+        let minor: u32 = caps[2].parse().unwrap_or(0);
+        return major > 1 || (major == 1 && minor >= 20);
     }
-    if let Ok(re) = Regex::new(r"^(\d{2})w(\d{2})[a-z]$") {
-        if let Some(caps) = re.captures(v) {
-            let year: u32 = caps[1].parse().unwrap_or(0);
-            let week: u32 = caps[2].parse().unwrap_or(0);
-            return year > 23 || (year == 23 && week >= 14);
-        }
+    let snapshot_re = SNAPSHOT_RE.get_or_init(|| Regex::new(r"^(\d{2})w(\d{2})[a-z]$").unwrap());
+    if let Some(caps) = snapshot_re.captures(v) {
+        let year: u32 = caps[1].parse().unwrap_or(0);
+        let week: u32 = caps[2].parse().unwrap_or(0);
+        return year > 23 || (year == 23 && week >= 14);
     }
     false
 }
@@ -487,19 +490,18 @@ impl WorldManager {
 
         if source_path.is_file() {
             let file = fs::File::open(source_path)?;
-            let mut archive = zip::ZipArchive::new(file)?;
+            let reader = BufReader::with_capacity(64 * 1024, file);
+            let mut archive = zip::ZipArchive::new(reader)?;
             let mut level_prefix: Option<String> = None;
-            for i in 0..archive.len() {
-                if let Ok(entry) = archive.by_index(i) {
-                    let name = entry.name().replace('\\', "/");
-                    if name.starts_with("__MACOSX") {
-                        continue;
-                    }
-                    if name == "level.dat" || name.ends_with("/level.dat") {
-                        let parent = name.strip_suffix("level.dat").unwrap_or("");
-                        level_prefix = Some(parent.trim_end_matches('/').to_string());
-                        break;
-                    }
+            for raw_name in archive.file_names() {
+                let name = raw_name.replace('\\', "/");
+                if name.starts_with("__MACOSX") {
+                    continue;
+                }
+                if name == "level.dat" || name.ends_with("/level.dat") {
+                    let parent = name.strip_suffix("level.dat").unwrap_or("");
+                    level_prefix = Some(parent.trim_end_matches('/').to_string());
+                    break;
                 }
             }
 
@@ -553,8 +555,9 @@ impl WorldManager {
                 if let Some(p) = dest.parent() {
                     fs::create_dir_all(p)?;
                 }
-                let mut out_f = fs::File::create(&dest)?;
-                std::io::copy(&mut entry, &mut out_f)?;
+                let mut out_f = BufWriter::with_capacity(64 * 1024, fs::File::create(&dest)?);
+                io::copy(&mut entry, &mut out_f)?;
+                out_f.flush()?;
             }
             return Ok(target_name);
         }
@@ -594,7 +597,8 @@ pub fn inspect_zip_content_kind(path: &Path) -> ZipContentKind {
     let Ok(file) = fs::File::open(path) else {
         return ZipContentKind::Unknown;
     };
-    let Ok(mut zip) = zip::ZipArchive::new(file) else {
+    let reader = BufReader::with_capacity(64 * 1024, file);
+    let Ok(zip) = zip::ZipArchive::new(reader) else {
         return ZipContentKind::Unknown;
     };
     let mut has_modpack_manifest = false;
@@ -604,11 +608,8 @@ pub fn inspect_zip_content_kind(path: &Path) -> ZipContentKind {
     let mut has_data_dir = false;
     let mut has_assets_dir = false;
 
-    for i in 0..zip.len() {
-        let Ok(entry) = zip.by_index(i) else {
-            continue;
-        };
-        let norm = entry.name().replace('\\', "/").to_ascii_lowercase();
+    for raw_name in zip.file_names() {
+        let norm = raw_name.replace('\\', "/").to_ascii_lowercase();
         let trimmed = norm.trim_start_matches("./");
         let file_name = trimmed.rsplit('/').next().unwrap_or("");
         let depth = trimmed.matches('/').count();
@@ -731,29 +732,48 @@ fn parse_level_dat(path: &Path) -> Option<NbtLevelSummary> {
 }
 
 fn write_world_zip(saves_dir: &Path, source: &Path, archive_path: &Path) -> crate::Result<usize> {
-    let file = fs::File::create(archive_path)?;
-    let mut zip = zip::ZipWriter::new(file);
-    let opts = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
-    let mut count = 0usize;
+    let tmp = archive_path.with_extension("zip.part");
+    let _ = fs::remove_file(&tmp);
 
-    for entry in WalkDir::new(source).into_iter().flatten() {
-        if !entry.file_type().is_file() {
-            continue;
+    let write_res = (|| -> crate::Result<usize> {
+        let file = fs::File::create(&tmp)?;
+        let mut zip = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, file));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        let mut count = 0usize;
+
+        for entry in WalkDir::new(source).into_iter().flatten() {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let Ok(rel) = entry.path().strip_prefix(saves_dir) else {
+                continue;
+            };
+            if rel.file_name().and_then(|n| n.to_str()) == Some("session.lock") {
+                continue;
+            }
+            let arc_name = rel.to_string_lossy().replace('\\', "/");
+            zip.start_file(arc_name, opts)?;
+            let mut src_f = BufReader::with_capacity(64 * 1024, fs::File::open(entry.path())?);
+            io::copy(&mut src_f, &mut zip)?;
+            count += 1;
         }
-        let Ok(rel) = entry.path().strip_prefix(saves_dir) else {
-            continue;
-        };
-        if rel.file_name().and_then(|n| n.to_str()) == Some("session.lock") {
-            continue;
+        zip.finish()?;
+        Ok(count)
+    })();
+
+    let count = match write_res {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
         }
-        let arc_name = rel.to_string_lossy().replace('\\', "/");
-        zip.start_file(arc_name, opts)?;
-        let mut src_f = fs::File::open(entry.path())?;
-        std::io::copy(&mut src_f, &mut zip)?;
-        count += 1;
+    };
+
+    if archive_path.exists() {
+        let _ = fs::remove_file(archive_path);
     }
-    zip.finish()?;
+    fs::rename(&tmp, archive_path)?;
     Ok(count)
 }
 
