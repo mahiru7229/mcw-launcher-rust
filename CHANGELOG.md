@@ -2,6 +2,37 @@
 
 All notable changes to **MCW Launcher: Rust Edition** are documented in this file.
 
+## [1.3.4] - 2026-12-08
+
+### Performance
+- **Launch & Download Pipeline (`mcw-net`, `mcw-runtime`, `mcw-minecraft`)**:
+  - Redesigned `VerificationCache` with zero-allocation lookups (`HashMap<PathBuf, (u64, u128, String)>`), inline SHA-1 hashing during streaming downloads and segment merges, skipped redundant startup disk checks and `HEAD` probes when `expected_size == 0`, and flushed persistent verification state asynchronously via `spawn_blocking`.
+  - Fast-pathed Java runtime inspection via JDK `release` metadata + `(canonical_path, size, mtime_ns)` probe caching, parallelized `JavaDiagnosticsManager::scan` with `std::thread::scope`, and switched JAR bytecode class scanning to buffered Central Directory `file_names()` iteration.
+  - Added offline-first profile resolution for pinned Fabric, Quilt, Forge, and NeoForge versions, executed `ensure_libraries` and `ensure_assets` concurrently via `tokio::try_join!`, routed library/client/OptiFine verification through `VerificationCache`, and gated `LegacyLibLoaderManager` strictly to pre-1.13 Forge.
+- **Storage, Mods & Providers (`mcw-storage`, `mcw-mods`, `mcw-providers`)**:
+  - Replaced Windows `tasklist.exe` subprocess spawning in `InstanceRunLock` with direct Win32 `OpenProcess` / `GetExitCodeProcess` FFI calls, eliminated redundant hashing in `ContentStore`, added an `AtomicBool` fast path for unlimited download bandwidth, switched junk/unused-version cleanup to single-pass scans, and added 256 KiB buffered atomic backup ZIP I/O.
+  - Updated mod/JiJ JAR scanning to single-open buffered Central Directory traversal, parallelized `ContentPackManager::list_impl` via Rayon, introduced shared SQLite WAL `ApiCache::shared` connections (`busy_timeout` + `prepare_cached`), enabled `reqwest::Client` reuse (`with_client`) across all 5 online providers, and bounded concurrent mod/modpack update checks and batch downloads.
+- **Desktop UI 60 FPS Hotpaths (`apps/desktop`)**:
+  - Shared one `provider_cache: Option<Arc<ApiCache>>` and pooled `DownloadClient::http()` client across controllers and thumbnail/gallery fetches.
+  - Cached per-instance disk metadata (`detect_installed_pack`, `is_verified_or_imported_modpack`, `ModProvenanceRegistry`, `OptiFineManager`, `detect_export_origin`, log/crash/agent status) and active-folder watcher checks off the 60 FPS render loop with event-driven invalidation.
+  - Switched `instance_logs` to `VecDeque<CachedLogLine>` with precomputed severity flags and virtualized `ScrollArea::both().show_rows(...)`, indexed mod/content-pack update lookups with O(1) maps, removed per-frame `selected_content_packs` PNG byte cloning, and offloaded diagnostics export, icon/preview decoding, manual downloads scans, and export tree scans to `spawn_blocking`.
+
+### Fixed
+- **Mod Lock Hardening & Clarity (`mcw-providers`, `mcw-desktop`)**:
+  - Enforced case-insensitive lock filename matching and defense-in-depth disk lock re-verification inside `ModUpdateManager::apply_updates`.
+  - Added explicit `LOCKED (update: <version>)` badges alongside clarified Mod Lock hover tooltips indicating scope (`Update Unlocked` in MCW Launcher vs external/in-game sync mods).
+- **Screenshots Thumbnail Thrashing (`mcw-desktop`)**:
+  - Virtualized the Screenshots grid using `ScrollArea::vertical().show_rows(...)` with 1-row lookahead and dynamic LRU sizing (`max(96, visible * 2)`), eliminating reload thrashing loops when galleries contain more than 48 screenshots.
+- **Runtime, Auth, Storage & Updater Reliability (`mcw-runtime`, `mcw-auth`, `mcw-storage`, `mcw-updater`)**:
+  - Fixed multi-byte UTF-8 boundary splitting in `JavaCommandCompactor::wrap_manifest_line` and pre-existing target replacement on Windows; replaced blocking per-line log flushes with an async buffered supervisor log writer and `Notify` cross-platform stop signaling.
+  - Fixed Microsoft OAuth loopback callback handling to skip stray browser requests (e.g. `/favicon.ico`) until `code` or `error` arrives with per-socket read timeouts, and added transient `5xx` / `429` retry backoff to device-code polling.
+  - Added transactional staging swap + `.tar.gz` extraction support in `JavaProvisioner`, hardened Windows self-update scripts with strict wait-PID checks and retryable `.zip` file copies, and fixed Rust `"mods"` provenance parsing in `InstalledContentLibrary`.
+
+### Security
+- Enforced expected SHA-256 verification before hardlinking from `ContentStore`, validated backup IDs and updater `asset_name` segments against path traversal, required fail-closed verification in `AccountStore::verify_integrity` when `accounts.sig` is present, enforced streaming size bounds on downloaded skin PNGs, and registered Windows dedicated GPU preferences directly via Win32 Registry APIs instead of spawning `reg.exe`.
+
+---
+
 ## [1.3.3] - 2026-12-04
 
 ### Fixed
