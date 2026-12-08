@@ -4,7 +4,7 @@ use crate::{Result, RuntimeError};
 use mcw_net::{DownloadClient, DownloadRequest};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use tracing::info;
 use zip::ZipArchive;
@@ -248,21 +248,58 @@ impl JavaProvisioner {
         let req = DownloadRequest::new(&release.url, &archive_path).with_size(release.size);
         client.download_file_with_progress(&req, on_bytes).await?;
 
-        let actual_sha256 = compute_sha256(&archive_path)?;
-        if actual_sha256 != release.sha256 {
-            let _ = fs::remove_file(&archive_path);
-            return Err(RuntimeError::ProvisionFailed(format!(
-                "SHA-256 mismatch for {}: expected {}, got {}",
-                release.filename, release.sha256, actual_sha256
-            )));
-        }
+        let archive_for_work = archive_path.clone();
+        let expected_sha256 = release.sha256.clone();
+        let release_filename = release.filename.clone();
+        let runtimes_root_owned = runtimes_root.to_path_buf();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let actual_sha256 = compute_sha256(&archive_for_work)?;
+            if actual_sha256 != expected_sha256 {
+                let _ = fs::remove_file(&archive_for_work);
+                return Err(RuntimeError::ProvisionFailed(format!(
+                    "SHA-256 mismatch for {}: expected {}, got {}",
+                    release_filename, expected_sha256, actual_sha256
+                )));
+            }
+
+            let staging_dir = runtimes_root_owned.join(format!(".staging-temurin-{exact_major}"));
+            if staging_dir.exists() {
+                let _ = fs::remove_dir_all(&staging_dir);
+            }
+            if let Err(err) = extract_jdk_archive(&archive_for_work, &staging_dir) {
+                let _ = fs::remove_dir_all(&staging_dir);
+                let _ = fs::remove_file(&archive_for_work);
+                return Err(err);
+            }
+            let _ = fs::remove_file(&archive_for_work);
+
+            let target_dir = JavaProvisioner::managed_dir(&runtimes_root_owned, exact_major);
+            let backup_dir = runtimes_root_owned.join(format!(".backup-temurin-{exact_major}"));
+            if backup_dir.exists() {
+                let _ = fs::remove_dir_all(&backup_dir);
+            }
+            let moved_old = if target_dir.exists() {
+                fs::rename(&target_dir, &backup_dir)?;
+                true
+            } else {
+                false
+            };
+            if let Err(err) = fs::rename(&staging_dir, &target_dir) {
+                if moved_old && !target_dir.exists() {
+                    let _ = fs::rename(&backup_dir, &target_dir);
+                }
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Err(err.into());
+            }
+            if moved_old {
+                let _ = fs::remove_dir_all(&backup_dir);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| RuntimeError::ProvisionFailed(format!("JDK extraction task failed: {e}")))??;
 
         let target_dir = Self::managed_dir(runtimes_root, exact_major);
-        if target_dir.exists() {
-            fs::remove_dir_all(&target_dir)?;
-        }
-        extract_jdk_zip(&archive_path, &target_dir)?;
-        let _ = fs::remove_file(&archive_path);
 
         let exe = Self::managed_executable(runtimes_root, exact_major);
         let installed = JavaDiscovery::probe(&exe).ok_or_else(|| {
@@ -305,10 +342,37 @@ fn compute_sha256(path: &Path) -> Result<String> {
     Ok(out)
 }
 
+fn extract_jdk_archive(archive_path: &Path, staging_dir: &Path) -> Result<()> {
+    let lower_name = archive_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if lower_name.ends_with(".tar.gz") || lower_name.ends_with(".tgz") {
+        fs::create_dir_all(staging_dir)?;
+        let status = std::process::Command::new("tar")
+            .arg("-xzf")
+            .arg(archive_path)
+            .arg("-C")
+            .arg(staging_dir)
+            .arg("--strip-components=1")
+            .status()
+            .map_err(|e| RuntimeError::ProvisionFailed(format!("Failed to execute tar: {e}")))?;
+        if !status.success() {
+            return Err(RuntimeError::ProvisionFailed(format!(
+                "tar extraction failed with exit status {status}"
+            )));
+        }
+        return Ok(());
+    }
+    extract_jdk_zip(archive_path, staging_dir)
+}
+
 fn extract_jdk_zip(archive_path: &Path, target_dir: &Path) -> Result<()> {
     fs::create_dir_all(target_dir)?;
     let file = File::open(archive_path)?;
-    let mut archive = ZipArchive::new(file)?;
+    let reader = BufReader::with_capacity(64 * 1024, file);
+    let mut archive = ZipArchive::new(reader)?;
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
@@ -335,8 +399,19 @@ fn extract_jdk_zip(archive_path: &Path, target_dir: &Path) -> Result<()> {
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut out = File::create(&dest)?;
-        io::copy(&mut entry, &mut out)?;
+        {
+            let mut out = BufWriter::with_capacity(64 * 1024, File::create(&dest)?);
+            io::copy(&mut entry, &mut out)?;
+            out.flush()?;
+        }
+        #[cfg(unix)]
+        if let Some(mode) = entry.unix_mode() {
+            use std::os::unix::fs::PermissionsExt;
+            let perm = mode & 0o777;
+            if perm != 0 {
+                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(perm));
+            }
+        }
     }
 
     Ok(())

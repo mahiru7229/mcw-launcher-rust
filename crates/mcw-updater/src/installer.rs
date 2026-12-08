@@ -2,11 +2,11 @@ use crate::{ReleaseInfo, Result, UpdateError};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncWriteExt, BufWriter as AsyncBufWriter};
 
 /// Ordered list of download URLs for an update package: primary Edge CDN URL first,
 /// followed by deduplicated fallback mirrors (e.g., direct GitHub Releases URL).
@@ -67,13 +67,13 @@ impl UpdateInstaller {
 
         let asset_name = release
             .asset_name
-            .clone()
-            .filter(|s| !s.trim().is_empty())
+            .as_deref()
+            .and_then(sanitize_asset_filename)
             .or_else(|| {
                 primary_url
                     .split(['/', '?'])
                     .rfind(|seg| !seg.is_empty() && seg.contains('.'))
-                    .map(String::from)
+                    .and_then(sanitize_asset_filename)
             })
             .unwrap_or_else(|| format!("mcw-launcher-{}.zip", sanitize_segment(&release.version)));
 
@@ -84,7 +84,8 @@ impl UpdateInstaller {
 
         let http = reqwest::Client::builder()
             .user_agent(mcw_models::user_agent())
-            .timeout(Duration::from_secs(300))
+            .connect_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(60))
             .build()?;
 
         let expected_sha = release
@@ -96,23 +97,24 @@ impl UpdateInstaller {
         let mut last_error: Option<UpdateError> = None;
 
         for url in &urls {
-            let _ = fs::remove_file(&tmp_path);
+            let _ = tokio::fs::remove_file(&tmp_path).await;
             let attempt: Result<u64> = async {
                 let mut resp = http.get(url).send().await?.error_for_status()?;
                 let total = resp.content_length().or(release.asset_size).unwrap_or(0);
 
-                let mut file = fs::File::create(&tmp_path)?;
+                let raw_file = tokio::fs::File::create(&tmp_path).await?;
+                let mut file = AsyncBufWriter::with_capacity(64 * 1024, raw_file);
                 let mut hasher = Sha256::new();
                 let mut downloaded: u64 = 0;
                 while let Some(bytes) = resp.chunk().await? {
-                    file.write_all(&bytes)?;
+                    file.write_all(&bytes).await?;
                     hasher.update(&bytes);
                     downloaded += bytes.len() as u64;
                     if let Some(ref cb) = progress {
                         cb(downloaded, total.max(downloaded));
                     }
                 }
-                file.flush()?;
+                file.flush().await?;
                 drop(file);
 
                 if let Some(ref expected) = expected_sha {
@@ -196,6 +198,9 @@ while ((Get-Date) -lt $deadline) {{
     if ($null -eq $proc) {{ break }}
     Start-Sleep -Milliseconds 250
 }}
+if ($null -ne (Get-Process -Id $waitPid -ErrorAction SilentlyContinue)) {{
+    throw "Launcher process $waitPid did not exit in time."
+}}
 
 Start-Sleep -Milliseconds 300
 
@@ -222,7 +227,17 @@ try {{
                     return
                 }}
                 $dest = Join-Path $installDir $_.Name
-                Copy-Item -Path $_.FullName -Destination $dest -Recurse -Force
+                $copied = $false
+                for ($attempt = 0; $attempt -lt 20; $attempt++) {{
+                    try {{
+                        Copy-Item -Path $_.FullName -Destination $dest -Recurse -Force
+                        $copied = $true
+                        break
+                    }} catch {{
+                        Start-Sleep -Milliseconds 250
+                    }}
+                }}
+                if (-not $copied) {{ throw "Timed out copying update entry $($_.Name)." }}
             }}
         }} finally {{
             if (Test-Path $extractDir) {{
@@ -451,6 +466,32 @@ nohup "$TARGET_EXE" >/dev/null 2>&1 &
     }
 }
 
+fn sanitize_asset_filename(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains(['/', '\\', ':', '\0'])
+    {
+        return None;
+    }
+    let clean: String = trimmed
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.is_empty() || clean == "." || clean == ".." {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
 fn sanitize_segment(raw: &str) -> String {
     let clean: String = raw
         .chars()
@@ -563,5 +604,12 @@ mod tests {
             ]
         );
         assert_eq!(release.sha256.as_deref(), Some("aabb"));
+        assert_eq!(
+            sanitize_asset_filename("mcw-launcher-1.3.3.zip").as_deref(),
+            Some("mcw-launcher-1.3.3.zip")
+        );
+        assert!(sanitize_asset_filename("../evil.exe").is_none());
+        assert!(sanitize_asset_filename("C:\\evil.exe").is_none());
+        assert!(sanitize_asset_filename("..").is_none());
     }
 }
