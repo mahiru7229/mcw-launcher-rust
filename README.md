@@ -1,6 +1,6 @@
 # MCW Launcher: Rust Edition
 
-[![Status](https://img.shields.io/badge/status-v1.3.3-7C3AED?style=flat-square)](#)
+[![Status](https://img.shields.io/badge/status-v1.3.4-7C3AED?style=flat-square)](#)
 [![Rust](https://img.shields.io/badge/Rust-2021%20Edition-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-blue?style=flat-square)](#)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
@@ -11,7 +11,7 @@
 
 ## Performance & Footprint (vs. MCW Launcher Python)
 
-| Metric | MCW Launcher (Python / PySide6) | MCW Launcher: Rust Edition (`v1.3.3`) |
+| Metric | MCW Launcher (Python / PySide6) | MCW Launcher: Rust Edition (`v1.3.4`) |
 | --- | --- | --- |
 | **Idle / Active RAM** | ~150 MB+ | **~45-70 MB idle / ~85-110 MB active thumbnail browsing** (64-entry thumbnail LRU + automatic idle texture release) |
 | **Runtime Performance** | Baseline | **~2x faster** UI responsiveness, mod scanning, and concurrent downloads |
