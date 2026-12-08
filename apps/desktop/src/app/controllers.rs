@@ -4949,8 +4949,9 @@ impl McwApp {
                     self.screenshot_thumb_lru.retain(|k| k != &path);
                     self.screenshot_thumb_lru.push(path.clone());
                     self.screenshot_thumbs.insert(path, handle);
-                    const MAX_SCREENSHOT_THUMBS: usize = 48;
-                    while self.screenshot_thumbs.len() > MAX_SCREENSHOT_THUMBS {
+                    let max_thumbs = 96usize
+                        .max(self.last_visible_screenshot_count.saturating_mul(2));
+                    while self.screenshot_thumbs.len() > max_thumbs {
                         if let Some(oldest) = self.screenshot_thumb_lru.first().cloned() {
                             self.screenshot_thumb_lru.remove(0);
                             self.screenshot_thumbs.remove(&oldest);

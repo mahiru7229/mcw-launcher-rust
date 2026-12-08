@@ -1542,22 +1542,28 @@ impl McwApp {
 
         let mut delete_path: Option<PathBuf> = None;
         let mut open_preview: Option<PathBuf> = None;
-        let shots_snapshot = self.selected_screenshots.clone();
-        for s in &shots_snapshot {
-            self.ensure_screenshot_thumbnail(&s.path, ctx);
-        }
+        let (cols, _card_w, inner_w) =
+            compute_screenshot_grid_layout((ui.available_width() - 14.0).max(200.0));
+        let spacing = 10.0_f32;
+        let img_w = inner_w;
+        let img_h = (img_w * 0.5625).clamp(96.0, 165.0);
+        let card_h = img_h + 88.0;
+        let row_h = card_h + 8.0;
+        let num_rows = self.selected_screenshots.len().div_ceil(cols);
+        let mut rendered_rows: Option<std::ops::Range<usize>> = None;
 
         ScrollArea::vertical()
             .id_salt("screenshots_list_scroll")
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                // Compute columns inside ScrollArea so the vertical scrollbar width is respected.
-                let (cols, _card_w, inner_w) = compute_screenshot_grid_layout(ui.available_width());
-                let spacing = 10.0_f32;
-                let img_w = inner_w;
-                let img_h = (img_w * 0.5625).clamp(96.0, 165.0);
-
-                for row in shots_snapshot.chunks(cols) {
+            .show_rows(ui, row_h, num_rows, |ui, row_range| {
+                rendered_rows = Some(row_range.clone());
+                for row_idx in row_range {
+                    let start = row_idx * cols;
+                    let end = (start + cols).min(self.selected_screenshots.len());
+                    if start >= end {
+                        continue;
+                    }
+                    let row = &self.selected_screenshots[start..end];
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = spacing;
                         for s in row {
@@ -1573,6 +1579,7 @@ impl McwApp {
                                     .inner_margin(egui::Margin::same(8))
                                     .show(ui, |ui| {
                                         ui.set_width(inner_w);
+                                        ui.set_min_height((card_h - 18.0).max(img_h + 64.0));
                                         let box_size = Vec2::new(img_w, img_h);
                                         let box_resp = ui.allocate_ui_with_layout(
                                             box_size,
@@ -1659,6 +1666,22 @@ impl McwApp {
                     ui.add_space(8.0);
                 }
             });
+
+        if let Some(range) = rendered_rows {
+            let lookahead_end = range.end.saturating_add(1).min(num_rows);
+            let mut visible_paths: Vec<PathBuf> = Vec::new();
+            for row_idx in range.start..lookahead_end {
+                let start = row_idx * cols;
+                let end = (start + cols).min(self.selected_screenshots.len());
+                for s in &self.selected_screenshots[start..end] {
+                    visible_paths.push(s.path.clone());
+                }
+            }
+            self.last_visible_screenshot_count = visible_paths.len();
+            for p_path in &visible_paths {
+                self.ensure_screenshot_thumbnail(p_path, ctx);
+            }
+        }
 
         if let Some(path) = open_preview {
             self.screenshot_preview_rename_input = path
