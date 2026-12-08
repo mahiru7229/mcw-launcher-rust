@@ -2,11 +2,11 @@ use crate::{LauncherPaths, Result, StorageError};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-const HASH_CHUNK_SIZE: usize = 1024 * 1024;
+const IO_BUF_SIZE: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct MaterializationResult {
@@ -30,17 +30,16 @@ pub struct ContentStoreStats {
 pub struct ContentStore;
 
 impl ContentStore {
-    /// Streamingly computes lowercase hex SHA-256 of a file using a 1 MiB buffer.
+    /// Streamingly computes lowercase hex SHA-256 of a file using a 64 KiB stack buffer.
     pub fn sha256_file(path: &Path) -> Result<String> {
-        let file = File::open(path).map_err(|source| StorageError::Io {
+        let mut file = File::open(path).map_err(|source| StorageError::Io {
             path: path.display().to_string(),
             source,
         })?;
-        let mut reader = BufReader::with_capacity(HASH_CHUNK_SIZE, file);
         let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; 64 * 1024];
+        let mut buf = [0u8; IO_BUF_SIZE];
         loop {
-            let n = reader.read(&mut buf).map_err(|source| StorageError::Io {
+            let n = file.read(&mut buf).map_err(|source| StorageError::Io {
                 path: path.display().to_string(),
                 source,
             })?;
@@ -50,7 +49,13 @@ impl ContentStore {
             hasher.update(&buf[..n]);
         }
         let digest = hasher.finalize();
-        Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(64);
+        for &b in &digest {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        Ok(out)
     }
 
     /// Publishes `source` into the shared content store (`cache/content_store/<p2>/<sha256>`)
@@ -69,6 +74,15 @@ impl ContentStore {
             })?
             .len();
         let digest = Self::sha256_file(source)?;
+        Self::adopt_with_known_hash(paths, source, digest, size_bytes)
+    }
+
+    fn adopt_with_known_hash(
+        paths: &LauncherPaths,
+        source: &Path,
+        digest: String,
+        size_bytes: u64,
+    ) -> Result<MaterializationResult> {
         let target = paths.content_store_blob(&digest)?;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|err| StorageError::Io {
@@ -83,7 +97,7 @@ impl ContentStore {
             Self::publish_new_blob(source, &target, &digest, size_bytes)?;
         }
 
-        let hardlinked = Self::replace_with_hardlink(source, &target, &digest, size_bytes);
+        let hardlinked = Self::replace_with_hardlink(source, &target);
         Ok(MaterializationResult {
             path: source.to_path_buf(),
             canonical_path: target,
@@ -126,6 +140,16 @@ impl ContentStore {
             (source.to_path_buf(), sha, size)
         };
 
+        Self::materialize_verified(&canonical, digest, size_bytes, destination, prefer_hardlink)
+    }
+
+    fn materialize_verified(
+        canonical: &Path,
+        digest: String,
+        size_bytes: u64,
+        destination: &Path,
+        prefer_hardlink: bool,
+    ) -> Result<MaterializationResult> {
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent).map_err(|err| StorageError::Io {
                 path: parent.display().to_string(),
@@ -144,11 +168,32 @@ impl ContentStore {
         let _ = fs::remove_file(&temp);
 
         let mut hardlinked = false;
-        if prefer_hardlink && fs::hard_link(&canonical, &temp).is_ok() {
+        if prefer_hardlink && fs::hard_link(canonical, &temp).is_ok() {
             hardlinked = true;
         }
         if !hardlinked {
-            if let Err(err) = fs::copy(&canonical, &temp) {
+            if let Err(err) = fs::copy(canonical, &temp) {
+                let _ = fs::remove_file(&temp);
+                return Err(StorageError::Io {
+                    path: destination.display().to_string(),
+                    source: err,
+                });
+            }
+            if let Err(err) = Self::verify_blob(&temp, &digest, size_bytes) {
+                let _ = fs::remove_file(&temp);
+                return Err(err);
+            }
+        }
+
+        if let Err(err) = fs::rename(&temp, destination) {
+            #[cfg(windows)]
+            let renamed = {
+                let _ = fs::remove_file(destination);
+                fs::rename(&temp, destination).is_ok()
+            };
+            #[cfg(not(windows))]
+            let renamed = false;
+            if !renamed {
                 let _ = fs::remove_file(&temp);
                 return Err(StorageError::Io {
                     path: destination.display().to_string(),
@@ -157,25 +202,9 @@ impl ContentStore {
             }
         }
 
-        if let Err(err) = Self::verify_blob(&temp, &digest, size_bytes) {
-            let _ = fs::remove_file(&temp);
-            return Err(err);
-        }
-
-        if destination.exists() {
-            let _ = fs::remove_file(destination);
-        }
-        if let Err(err) = fs::rename(&temp, destination) {
-            let _ = fs::remove_file(&temp);
-            return Err(StorageError::Io {
-                path: destination.display().to_string(),
-                source: err,
-            });
-        }
-
         Ok(MaterializationResult {
             path: destination.to_path_buf(),
-            canonical_path: canonical,
+            canonical_path: canonical.to_path_buf(),
             sha256: digest,
             size_bytes,
             hardlinked,
@@ -194,10 +223,14 @@ impl ContentStore {
             return None;
         }
         let blob = paths.content_store_blob(&clean).ok()?;
-        if !blob.is_file() {
+        let meta = fs::metadata(&blob).ok()?;
+        if !meta.is_file() {
             return None;
         }
-        let res = Self::materialize(paths, &blob, destination, false, true).ok()?;
+        let size_bytes = meta.len();
+        Self::verify_blob(&blob, &clean, size_bytes).ok()?;
+        let res =
+            Self::materialize_verified(&blob, clean, size_bytes, destination, true).ok()?;
         Some(res.canonical_path)
     }
 
@@ -290,7 +323,7 @@ impl ContentStore {
         let mut deduplicated_files = 0usize;
         let mut estimated_saved_bytes = 0u64;
 
-        for (_hash, entries) in by_hash {
+        for (hash, entries) in by_hash {
             if entries.len() < 2 {
                 continue;
             }
@@ -298,7 +331,7 @@ impl ContentStore {
             let mut file_size = 0u64;
             for (p, size) in entries {
                 file_size = size;
-                if let Ok(res) = Self::adopt(paths, &p) {
+                if let Ok(res) = Self::adopt_with_known_hash(paths, &p, hash.clone(), size) {
                     if res.hardlinked {
                         linked_copies += 1;
                     }
@@ -319,7 +352,7 @@ impl ContentStore {
 
     fn publish_new_blob(source: &Path, target: &Path, digest: &str, size: u64) -> Result<()> {
         if fs::hard_link(source, target).is_ok() {
-            return Self::verify_blob(target, digest, size);
+            return Ok(());
         }
         if target.is_file() {
             return Self::verify_blob(target, digest, size);
@@ -352,10 +385,10 @@ impl ContentStore {
                 source: err,
             }
         })?;
-        Self::verify_blob(target, digest, size)
+        Ok(())
     }
 
-    fn replace_with_hardlink(source: &Path, target: &Path, digest: &str, size: u64) -> bool {
+    fn replace_with_hardlink(source: &Path, target: &Path) -> bool {
         let temp = source.with_file_name(format!(
             ".{}.{}.hardlink",
             source.file_name().and_then(|n| n.to_str()).unwrap_or("src"),
@@ -365,17 +398,12 @@ impl ContentStore {
         if fs::hard_link(target, &temp).is_err() {
             return false;
         }
-        if Self::verify_blob(&temp, digest, size).is_err() {
-            let _ = fs::remove_file(&temp);
-            return false;
-        }
         // On Windows, replacing an existing file via rename may require remove first.
         #[cfg(windows)]
         {
             if fs::rename(&temp, source).is_ok() {
                 return true;
             }
-            // Keep safe backup copy path? Only if hardlink target already exists & verified!
             let _ = fs::remove_file(source);
             if fs::rename(&temp, source).is_ok() {
                 return true;
@@ -464,12 +492,29 @@ impl SharedFileMaterializer {
         if m1.len() != m2.len() {
             return false;
         }
-        match (
-            ContentStore::sha256_file(first),
-            ContentStore::sha256_file(second),
-        ) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => false,
+        let (Ok(mut f1), Ok(mut f2)) = (File::open(first), File::open(second)) else {
+            return false;
+        };
+        let mut b1 = [0u8; IO_BUF_SIZE];
+        let mut b2 = [0u8; IO_BUF_SIZE];
+        loop {
+            let Ok(n1) = f1.read(&mut b1) else {
+                return false;
+            };
+            if n1 == 0 {
+                return matches!(f2.read(&mut b2), Ok(0));
+            }
+            let mut filled = 0usize;
+            while filled < n1 {
+                match f2.read(&mut b2[filled..n1]) {
+                    Ok(0) => return false,
+                    Ok(n2) => filled += n2,
+                    Err(_) => return false,
+                }
+            }
+            if b1[..n1] != b2[..n1] {
+                return false;
+            }
         }
     }
 }
@@ -522,5 +567,21 @@ mod tests {
         assert!(dest.is_file());
         assert_eq!(mat.size_bytes, jar_bytes.len() as u64);
         assert!(SharedFileMaterializer::same_content(&mod_a, &dest));
+    }
+
+    #[test]
+    fn try_hardlink_from_store_rejects_corrupted_blob() {
+        let dir = tempdir().unwrap();
+        let paths = LauncherPaths::portable(dir.path());
+        paths.initialize().unwrap();
+
+        let fake_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let blob_path = paths.content_store_blob(fake_sha).unwrap();
+        fs::create_dir_all(blob_path.parent().unwrap()).unwrap();
+        fs::write(&blob_path, b"corrupted-payload-that-does-not-match-hash").unwrap();
+
+        let dest = dir.path().join("dest").join("mod.jar");
+        assert!(ContentStore::try_hardlink_from_store(&paths, fake_sha, &dest).is_none());
+        assert!(!dest.exists());
     }
 }
