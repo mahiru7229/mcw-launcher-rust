@@ -536,7 +536,7 @@ pub(crate) async fn install_solder_mods(
 ) -> Result<(Vec<TechnicManagedFile>, usize)> {
     let staging = StagingDirGuard::new("technic-solder")?;
     let mut requests = Vec::new();
-    let mut staged: Vec<(&SolderModEntry, PathBuf)> = Vec::new();
+    let mut staged: Vec<(SolderModEntry, PathBuf)> = Vec::new();
 
     for (idx, m) in mods.iter().enumerate() {
         let url = m.url.trim();
@@ -556,7 +556,7 @@ pub(crate) async fn install_solder_mods(
         );
         let dest = staging.path().join(safe_name);
         requests.push(DownloadRequest::new(url, &dest));
-        staged.push((m, dest));
+        staged.push((m.clone(), dest));
     }
 
     let total = requests.len() as u64;
@@ -580,46 +580,54 @@ pub(crate) async fn install_solder_mods(
         })
         .await?;
 
-    let mut seen_paths = HashSet::new();
-    let mut managed_files = Vec::new();
-    let mut extracted_count = 0usize;
+    let mc_dir_owned = mc_dir.to_path_buf();
+    let skip_owned: Vec<String> = skip_prefixes.iter().map(|s| (*s).to_string()).collect();
+    let progress_owned = progress.clone();
+    tokio::task::spawn_blocking(move || -> Result<(Vec<TechnicManagedFile>, usize)> {
+        let skip_refs: Vec<&str> = skip_owned.iter().map(String::as_str).collect();
+        let mut seen_paths = HashSet::new();
+        let mut managed_files = Vec::new();
+        let mut extracted_count = 0usize;
 
-    for (idx, (m, zip_path)) in staged.iter().enumerate() {
-        if let Some(ref cb) = progress {
-            cb(
-                idx as u64 + 1,
-                staged.len() as u64,
-                format!("Verifying & extracting {}...", m.name),
-            );
-        }
-        let expected_md5 = m.md5.trim().to_ascii_lowercase();
-        if !expected_md5.is_empty() {
-            let actual = compute_file_md5(zip_path)?;
-            if actual != expected_md5 {
-                return Err(ProviderError::Io(io::Error::other(format!(
-                    "MD5 checksum mismatch for Technic mod '{}': expected {expected_md5}, got {actual}",
-                    m.name
-                ))));
+        for (idx, (m, zip_path)) in staged.iter().enumerate() {
+            if let Some(ref cb) = progress_owned {
+                cb(
+                    idx as u64 + 1,
+                    staged.len() as u64,
+                    format!("Verifying & extracting {}...", m.name),
+                );
+            }
+            let expected_md5 = m.md5.trim().to_ascii_lowercase();
+            if !expected_md5.is_empty() {
+                let actual = compute_file_md5(zip_path)?;
+                if actual != expected_md5 {
+                    return Err(ProviderError::Io(io::Error::other(format!(
+                        "MD5 checksum mismatch for Technic mod '{}': expected {expected_md5}, got {actual}",
+                        m.name
+                    ))));
+                }
+            }
+            let rels = extract_zip_safe(zip_path, &mc_dir_owned, &skip_refs)?;
+            extracted_count += rels.len();
+            for rel in rels {
+                let norm = safe_relative_posix(&rel, "mod.bin");
+                if seen_paths.insert(norm.to_ascii_lowercase()) {
+                    managed_files.push(TechnicManagedFile {
+                        name: m.name.clone(),
+                        version: m.version.clone(),
+                        path: norm,
+                        md5: expected_md5.clone(),
+                        url: m.url.clone(),
+                        provider: "technic".to_string(),
+                    });
+                }
             }
         }
-        let rels = extract_zip_safe(zip_path, mc_dir, skip_prefixes)?;
-        extracted_count += rels.len();
-        for rel in rels {
-            let norm = safe_relative_posix(&rel, "mod.bin");
-            if seen_paths.insert(norm.to_ascii_lowercase()) {
-                managed_files.push(TechnicManagedFile {
-                    name: m.name.clone(),
-                    version: m.version.clone(),
-                    path: norm,
-                    md5: expected_md5.clone(),
-                    url: m.url.clone(),
-                    provider: "technic".to_string(),
-                });
-            }
-        }
-    }
 
-    Ok((managed_files, extracted_count))
+        Ok((managed_files, extracted_count))
+    })
+    .await
+    .map_err(|e| ProviderError::Io(io::Error::other(e.to_string())))?
 }
 
 pub(crate) fn compute_file_md5(path: &Path) -> Result<String> {
@@ -647,7 +655,7 @@ pub(crate) fn extract_zip_safe(
     skip_prefixes: &[&str],
 ) -> Result<Vec<String>> {
     let file = File::open(archive_path)?;
-    let mut archive = ZipArchive::new(file)
+    let mut archive = ZipArchive::new(io::BufReader::new(file))
         .map_err(|e| ProviderError::Io(io::Error::other(format!("Invalid ZIP archive: {e}"))))?;
     let mut extracted = Vec::new();
     for i in 0..archive.len() {
@@ -670,8 +678,9 @@ pub(crate) fn extract_zip_safe(
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut out = File::create(&dest)?;
+        let mut out = io::BufWriter::with_capacity(64 * 1024, File::create(&dest)?);
         io::copy(&mut entry, &mut out)?;
+        io::Write::flush(&mut out)?;
         extracted.push(clean_rel);
     }
     Ok(extracted)

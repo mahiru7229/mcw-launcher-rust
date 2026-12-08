@@ -685,8 +685,6 @@ impl ModpackUpdateService {
             }
         }
 
-        let removed_files =
-            prune_obsolete_managed_files(&mc_dir, &old_rec.managed_files, &new_managed);
         let downloaded_files = requests.len();
         let prog_cb = on_progress.clone();
         downloader
@@ -701,6 +699,9 @@ impl ModpackUpdateService {
             })
             .await?;
 
+        let removed_files =
+            prune_obsolete_managed_files(&mc_dir, &old_rec.managed_files, &new_managed);
+
         let override_prefix = format!(
             "{}/",
             manifest
@@ -709,12 +710,18 @@ impl ModpackUpdateService {
                 .unwrap_or("overrides")
                 .trim_matches('/')
         );
-        let extracted_overrides = extract_overrides_filtered(
-            &archive_path,
-            &[&override_prefix],
-            &mc_dir,
-            PRESERVED_OVERRIDE_PREFIXES,
-        )?;
+        let archive_owned = archive_path.clone();
+        let mc_dir_owned = mc_dir.clone();
+        let extracted_overrides = tokio::task::spawn_blocking(move || {
+            extract_overrides_filtered(
+                &archive_owned,
+                &[&override_prefix],
+                &mc_dir_owned,
+                PRESERVED_OVERRIDE_PREFIXES,
+            )
+        })
+        .await
+        .map_err(|e| ProviderError::Io(io::Error::other(e.to_string())))??;
         store
             .set_runtime_profile(instance_id, &game_version, loader.clone())
             .map_err(|e| ProviderError::Io(io::Error::other(e.to_string())))?;
@@ -873,7 +880,6 @@ impl ModpackUpdateService {
             .iter()
             .map(|m| m.path.clone())
             .collect();
-        let removed_files = prune_obsolete_managed_files(&mc_dir, &old_paths, &new_managed_paths);
         let downloaded_files = requests.len();
         let prog_cb = on_progress.clone();
         downloader
@@ -887,6 +893,7 @@ impl ModpackUpdateService {
                 }
             })
             .await?;
+        let removed_files = prune_obsolete_managed_files(&mc_dir, &old_paths, &new_managed_paths);
 
         let store = InstanceStore::new(paths);
         store
@@ -946,19 +953,9 @@ impl ModpackUpdateService {
                 format!("Fetching ATLauncher Configs.json v{}...", target.version_id),
             );
         }
-        let cfg_url = format!(
-            "{ATLAUNCHER_CDN_BASE}packs/{safe_name}/versions/{}/Configs.json",
-            target.version_id
-        );
-        let resp = atl.http.get(&cfg_url).send().await?;
-        let status = resp.status();
-        let text = resp.text().await?;
-        if !status.is_success() {
-            return Err(ProviderError::ApiError {
-                status: status.as_u16(),
-                message: format!("Failed to fetch ATLauncher Configs.json: {text}"),
-            });
-        }
+        let text = atl
+            .fetch_configs_json_cached(&safe_name, &target.version_id)
+            .await?;
         let cfg: serde_json::Value = serde_json::from_str(&text)?;
         let game_version = cfg
             .get("minecraft")
@@ -1037,7 +1034,6 @@ impl ModpackUpdateService {
             .iter()
             .map(|m| m.path.clone())
             .collect();
-        let removed_files = prune_obsolete_managed_files(&mc_dir, &old_paths, &new_managed_paths);
         let downloaded_files = requests.len();
         let prog_cb = on_progress.clone();
         downloader
@@ -1051,6 +1047,7 @@ impl ModpackUpdateService {
                 }
             })
             .await?;
+        let removed_files = prune_obsolete_managed_files(&mc_dir, &old_paths, &new_managed_paths);
 
         let store = InstanceStore::new(paths);
         store
@@ -1178,7 +1175,12 @@ impl ModpackUpdateService {
                         }
                     })
                     .await?;
-                let rels = extract_zip_safe(&archive_path, &mc_dir, PRESERVED_OVERRIDE_PREFIXES)?;
+                let mc_dir_owned = mc_dir.clone();
+                let rels = tokio::task::spawn_blocking(move || {
+                    extract_zip_safe(&archive_path, &mc_dir_owned, PRESERVED_OVERRIDE_PREFIXES)
+                })
+                .await
+                .map_err(|e| ProviderError::Io(io::Error::other(e.to_string())))??;
                 let managed: Vec<TechnicManagedFile> = rels
                     .into_iter()
                     .map(|rel| TechnicManagedFile {
@@ -1304,10 +1306,6 @@ impl ModpackUpdateService {
             requests.push(req);
         }
 
-        // Remove ONLY obsolete managed files from the old manifest while protecting user data.
-        let removed_files =
-            prune_obsolete_managed_files(&mc_dir, &old_record.managed_files, &new_managed);
-
         let downloaded_files = requests.len();
         let prog_cb = on_progress.clone();
         downloader
@@ -1318,6 +1316,10 @@ impl ModpackUpdateService {
             })
             .await?;
 
+        // Remove ONLY obsolete managed files from the old manifest after downloads succeed.
+        let removed_files =
+            prune_obsolete_managed_files(&mc_dir, &old_record.managed_files, &new_managed);
+
         if let Some(ref cb) = on_progress {
             cb(
                 1,
@@ -1325,12 +1327,18 @@ impl ModpackUpdateService {
                 "Applying updated overrides (preserving saves & options)...".to_string(),
             );
         }
-        let extracted_overrides = extract_overrides_filtered(
-            archive_path,
-            &["overrides/", "client-overrides/"],
-            &mc_dir,
-            PRESERVED_OVERRIDE_PREFIXES,
-        )?;
+        let archive_owned = archive_path.to_path_buf();
+        let mc_dir_owned = mc_dir.clone();
+        let extracted_overrides = tokio::task::spawn_blocking(move || {
+            extract_overrides_filtered(
+                &archive_owned,
+                &["overrides/", "client-overrides/"],
+                &mc_dir_owned,
+                PRESERVED_OVERRIDE_PREFIXES,
+            )
+        })
+        .await
+        .map_err(|e| ProviderError::Io(io::Error::other(e.to_string())))??;
 
         store
             .set_runtime_profile(instance_id, &game_version, loader.clone())

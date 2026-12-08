@@ -311,10 +311,11 @@ impl ModrinthPackRegistry {
         let mut normalized = record.clone();
         normalized.source = "modrinth".to_string();
         normalized.updated_at = unix_timestamp_string();
-        let mut clean_files = Vec::new();
+        let mut seen = std::collections::HashSet::with_capacity(normalized.managed_files.len());
+        let mut clean_files = Vec::with_capacity(normalized.managed_files.len());
         for f in &normalized.managed_files {
             let rel = safe_relative_posix(f, f);
-            if !rel.is_empty() && !clean_files.iter().any(|x| x == &rel) {
+            if !rel.is_empty() && seen.insert(rel.clone()) {
                 clean_files.push(rel);
             }
         }
@@ -390,10 +391,11 @@ impl CurseForgePackRegistry {
         let mut normalized = record.clone();
         normalized.source = "curseforge".to_string();
         normalized.updated_at = unix_timestamp_string();
-        let mut clean_files = Vec::new();
+        let mut seen = std::collections::HashSet::with_capacity(normalized.managed_files.len());
+        let mut clean_files = Vec::with_capacity(normalized.managed_files.len());
         for f in &normalized.managed_files {
             let rel = safe_relative_posix(f, f);
-            if !rel.is_empty() && !clean_files.iter().any(|x| x == &rel) {
+            if !rel.is_empty() && seen.insert(rel.clone()) {
                 clean_files.push(rel);
             }
         }
@@ -561,9 +563,9 @@ pub fn detect_export_origin(instance_dir: &Path, icon_source: &str) -> InstanceE
     {
         return InstanceExportOrigin::CurseForge;
     }
-    if FtbPackRegistry::is_managed(instance_dir)
-        || AtLauncherPackRegistry::is_managed(instance_dir)
-        || TechnicPackRegistry::is_managed(instance_dir)
+    if FtbPackRegistry::registry_path(instance_dir).is_file()
+        || AtLauncherPackRegistry::registry_path(instance_dir).is_file()
+        || TechnicPackRegistry::registry_path(instance_dir).is_file()
         || matches!(
             src.as_str(),
             "modpack:ftb" | "modpack:atlauncher" | "modpack:technic"

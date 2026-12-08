@@ -913,14 +913,24 @@ impl ModpackInstaller {
                 }
             })
             .await?;
-        adopt_downloaded_mods(paths, &outcomes);
 
         if let Some(ref cb) = on_progress {
             cb(1, 1, "Extracting overrides...".to_string());
         }
-        let extracted_overrides =
-            extract_overrides(archive_path, &["overrides/", "client-overrides/"], &mc_dir)?;
-        extract_embedded_instance_icon(archive_path, &store, &inst.instance_id);
+        let paths_bg = paths.clone();
+        let archive_bg = archive_path.to_path_buf();
+        let mc_dir_bg = mc_dir.clone();
+        let inst_id_bg = inst.instance_id.clone();
+        let extracted_overrides = tokio::task::spawn_blocking(move || -> Result<usize> {
+            adopt_downloaded_mods(&paths_bg, &outcomes);
+            let extracted =
+                extract_overrides(&archive_bg, &["overrides/", "client-overrides/"], &mc_dir_bg)?;
+            let store_bg = InstanceStore::new(&paths_bg);
+            extract_embedded_instance_icon(&archive_bg, &store_bg, &inst_id_bg);
+            Ok(extracted)
+        })
+        .await
+        .map_err(|e| ProviderError::Io(io::Error::other(e.to_string())))??;
         let _ = crate::pack_registry::ModrinthPackRegistry::save(
             &paths.instance_dir(&inst.instance_id),
             &crate::pack_registry::ModrinthPackRecord {
@@ -1086,7 +1096,6 @@ impl ModpackInstaller {
                 }
             })
             .await?;
-        adopt_downloaded_mods(paths, &outcomes);
 
         if let Some(ref cb) = on_progress {
             cb(1, 1, "Extracting overrides...".to_string());
@@ -1099,8 +1108,19 @@ impl ModpackInstaller {
                 .unwrap_or("overrides")
                 .trim_matches('/')
         );
-        let extracted_overrides = extract_overrides(archive_path, &[&override_prefix], &mc_dir)?;
-        extract_embedded_instance_icon(archive_path, &store, &inst.instance_id);
+        let paths_bg = paths.clone();
+        let archive_bg = archive_path.to_path_buf();
+        let mc_dir_bg = mc_dir.clone();
+        let inst_id_bg = inst.instance_id.clone();
+        let extracted_overrides = tokio::task::spawn_blocking(move || -> Result<usize> {
+            adopt_downloaded_mods(&paths_bg, &outcomes);
+            let extracted = extract_overrides(&archive_bg, &[&override_prefix], &mc_dir_bg)?;
+            let store_bg = InstanceStore::new(&paths_bg);
+            extract_embedded_instance_icon(&archive_bg, &store_bg, &inst_id_bg);
+            Ok(extracted)
+        })
+        .await
+        .map_err(|e| ProviderError::Io(io::Error::other(e.to_string())))??;
         let _ = crate::pack_registry::CurseForgePackRegistry::save(
             &paths.instance_dir(&inst.instance_id),
             &crate::pack_registry::CurseForgePackRecord {
@@ -1305,7 +1325,7 @@ impl ModpackInstaller {
             fs::create_dir_all(parent)?;
         }
         let file = File::create(output_path)?;
-        let mut zip = ZipWriter::new(file);
+        let mut zip = ZipWriter::new(io::BufWriter::with_capacity(256 * 1024, file));
         let opts =
             SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
@@ -1403,50 +1423,72 @@ impl ModpackInstaller {
 
         let mut out = Vec::new();
         for (dir_name, dir_path) in top_dirs {
-            let (file_count, size_bytes) = dir_tree_stats(&dir_path);
             let def_inc = default_dirs
                 .iter()
                 .any(|d| d.eq_ignore_ascii_case(dir_name.as_str()));
-            out.push(ExportTreeEntry {
-                rel_path: dir_name.clone(),
-                parent_dir: None,
-                is_dir: true,
-                file_count,
-                size_bytes,
-                default_included: def_inc,
-            });
+
+            let mut total_files = 0usize;
+            let mut total_bytes = 0u64;
+            let mut child_rows = Vec::new();
 
             if let Ok(read_children) = fs::read_dir(&dir_path) {
-                let mut child_entries: Vec<(String, PathBuf, bool)> = read_children
+                let mut child_entries: Vec<(String, PathBuf, bool, u64)> = read_children
                     .flatten()
-                    .map(|c| {
-                        let p = c.path();
+                    .filter_map(|c| {
                         let n = c.file_name().to_string_lossy().to_string();
-                        let is_d = p.is_dir();
-                        (n, p, is_d)
+                        if n.trim().is_empty() {
+                            return None;
+                        }
+                        let p = c.path();
+                        let meta = c.metadata().ok();
+                        let is_d = meta
+                            .as_ref()
+                            .map(|m| m.is_dir())
+                            .unwrap_or_else(|| p.is_dir());
+                        let fsize = if is_d {
+                            0
+                        } else {
+                            meta.map(|m| m.len()).unwrap_or(0)
+                        };
+                        Some((n, p, is_d, fsize))
                     })
-                    .filter(|(n, _, _)| !n.trim().is_empty())
                     .collect();
                 child_entries.sort_by(|a, b| {
                     b.2.cmp(&a.2)
                         .then_with(|| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()))
                 });
-                for (child_name, child_path, is_dir) in child_entries.into_iter().take(200) {
+                for (idx, (child_name, child_path, is_dir, fsize)) in
+                    child_entries.into_iter().enumerate()
+                {
                     let (c_count, c_size) = if is_dir {
                         dir_tree_stats(&child_path)
                     } else {
-                        (1, fs::metadata(&child_path).map(|m| m.len()).unwrap_or(0))
+                        (1, fsize)
                     };
-                    out.push(ExportTreeEntry {
-                        rel_path: format!("{dir_name}/{child_name}"),
-                        parent_dir: Some(dir_name.clone()),
-                        is_dir,
-                        file_count: c_count,
-                        size_bytes: c_size,
-                        default_included: def_inc,
-                    });
+                    total_files += c_count;
+                    total_bytes = total_bytes.saturating_add(c_size);
+                    if idx < 200 {
+                        child_rows.push(ExportTreeEntry {
+                            rel_path: format!("{dir_name}/{child_name}"),
+                            parent_dir: Some(dir_name.clone()),
+                            is_dir,
+                            file_count: c_count,
+                            size_bytes: c_size,
+                            default_included: def_inc,
+                        });
+                    }
                 }
             }
+
+            out.push(ExportTreeEntry {
+                rel_path: dir_name.clone(),
+                parent_dir: None,
+                is_dir: true,
+                file_count: total_files,
+                size_bytes: total_bytes,
+                default_included: def_inc,
+            });
+            out.extend(child_rows);
         }
 
         for (file_name, size_bytes) in top_files {
@@ -1487,7 +1529,7 @@ impl ModpackInstaller {
             fs::create_dir_all(parent)?;
         }
         let file = File::create(output_path)?;
-        let mut zip = ZipWriter::new(file);
+        let mut zip = ZipWriter::new(io::BufWriter::with_capacity(256 * 1024, file));
         let zopts =
             SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
@@ -1658,9 +1700,9 @@ struct ExportZipContext<'a> {
 }
 
 impl ExportZipContext<'_> {
-    fn add_file(
+    fn add_file<W: io::Write + io::Seek>(
         &mut self,
-        zip: &mut zip::ZipWriter<File>,
+        zip: &mut zip::ZipWriter<W>,
         abs_path: &Path,
         rel_posix: &str,
     ) -> Result<usize> {
@@ -1673,12 +1715,16 @@ impl ExportZipContext<'_> {
         }
         zip.start_file(&zip_path, self.zopts)
             .map_err(|e| ProviderError::Io(io::Error::other(e.to_string())))?;
-        let mut src = File::open(abs_path)?;
+        let mut src = io::BufReader::with_capacity(64 * 1024, File::open(abs_path)?);
         io::copy(&mut src, zip)?;
         Ok(1)
     }
 
-    fn add_dir(&mut self, zip: &mut zip::ZipWriter<File>, sub: &str) -> Result<usize> {
+    fn add_dir<W: io::Write + io::Seek>(
+        &mut self,
+        zip: &mut zip::ZipWriter<W>,
+        sub: &str,
+    ) -> Result<usize> {
         let dir = self.mc_dir.join(sub);
         if !dir.is_dir() {
             return Ok(0);
@@ -1927,7 +1973,7 @@ fn extract_embedded_instance_icon(archive_path: &Path, store: &InstanceStore, in
     let Ok(file) = File::open(archive_path) else {
         return;
     };
-    let Ok(mut archive) = ZipArchive::new(file) else {
+    let Ok(mut archive) = ZipArchive::new(io::BufReader::new(file)) else {
         return;
     };
     const PREFIXES: &[&str] = &[
@@ -1936,22 +1982,25 @@ fn extract_embedded_instance_icon(archive_path: &Path, store: &InstanceStore, in
         "overrides/.mcw/instance-icon.",
         "overrides/mcw/instance-icon.",
     ];
-    for i in 0..archive.len() {
-        let Ok(mut entry) = archive.by_index(i) else {
-            continue;
-        };
-        if entry.is_dir() {
-            continue;
-        }
-        let name = entry.name().replace('\\', "/");
-        let is_icon = PREFIXES.iter().any(|p| name.starts_with(p))
-            || name == "icon.png"
-            || name == "overrides/icon.png";
-        if is_icon {
-            let mut buf = Vec::new();
-            if io::Read::read_to_end(&mut entry, &mut buf).is_ok() && !buf.is_empty() {
-                let _ = store.set_instance_icon_bytes_with_origin(instance_id, &buf, "embedded");
-                return;
+    let matched_name: Option<String> = archive
+        .file_names()
+        .find(|raw| {
+            if raw.ends_with('/') || raw.ends_with('\\') {
+                return false;
+            }
+            let name = raw.replace('\\', "/");
+            PREFIXES.iter().any(|p| name.starts_with(p))
+                || name == "icon.png"
+                || name == "overrides/icon.png"
+        })
+        .map(str::to_string);
+    if let Some(name) = matched_name {
+        if let Ok(mut entry) = archive.by_name(&name) {
+            if !entry.is_dir() {
+                let mut buf = Vec::with_capacity((entry.size() as usize).min(1024 * 1024));
+                if io::Read::read_to_end(&mut entry, &mut buf).is_ok() && !buf.is_empty() {
+                    let _ = store.set_instance_icon_bytes_with_origin(instance_id, &buf, "embedded");
+                }
             }
         }
     }
@@ -1972,8 +2021,8 @@ pub(crate) fn extract_overrides_filtered(
     skip_prefixes: &[&str],
 ) -> Result<usize> {
     let file = File::open(archive_path)?;
-    let mut archive =
-        ZipArchive::new(file).map_err(|e| ProviderError::Io(io::Error::other(e.to_string())))?;
+    let mut archive = ZipArchive::new(io::BufReader::new(file))
+        .map_err(|e| ProviderError::Io(io::Error::other(e.to_string())))?;
 
     let mut extracted = 0usize;
     for i in 0..archive.len() {
@@ -2003,8 +2052,9 @@ pub(crate) fn extract_overrides_filtered(
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut out = File::create(&target)?;
+        let mut out = io::BufWriter::with_capacity(64 * 1024, File::create(&target)?);
         io::copy(&mut entry, &mut out)?;
+        io::Write::flush(&mut out)?;
         extracted += 1;
     }
     Ok(extracted)
@@ -2020,18 +2070,15 @@ struct PrismInstanceCfg {
     jvm_args: Vec<String>,
 }
 
-fn find_prism_prefix(archive: &mut ZipArchive<File>) -> Option<String> {
+fn find_prism_prefix<R: io::Read + io::Seek>(archive: &mut ZipArchive<R>) -> Option<String> {
     let mut best_cfg_prefix: Option<String> = None;
     let mut best_pack_prefix: Option<String> = None;
 
-    for i in 0..archive.len() {
-        let Ok(entry) = archive.by_index(i) else {
-            continue;
-        };
-        if entry.is_dir() {
+    for raw in archive.file_names() {
+        if raw.ends_with('/') || raw.ends_with('\\') {
             continue;
         }
-        let name = entry.name().replace('\\', "/");
+        let name = raw.replace('\\', "/");
         let clean = name.trim_start_matches('/');
         if clean == "mmc-pack.json" {
             return Some(String::new());
