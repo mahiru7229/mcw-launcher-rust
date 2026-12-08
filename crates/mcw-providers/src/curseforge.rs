@@ -323,6 +323,29 @@ impl CurseForgeClient {
         downloader: &DownloadClient,
     ) -> Result<PathBuf> {
         let mut visited = std::collections::HashSet::new();
+        self.install_mod_with_visited(
+            mod_id,
+            slug,
+            game_version,
+            loader,
+            mods_dir,
+            downloader,
+            &mut visited,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn install_mod_with_visited(
+        &self,
+        mod_id: u64,
+        slug: Option<&str>,
+        game_version: &str,
+        loader: &str,
+        mods_dir: &Path,
+        downloader: &DownloadClient,
+        visited: &mut std::collections::HashSet<u64>,
+    ) -> Result<PathBuf> {
         let mut queue = std::collections::VecDeque::new();
         queue.push_back((mod_id, slug.map(String::from)));
         let mut primary_dest: Option<PathBuf> = None;
@@ -406,9 +429,17 @@ impl CurseForgeClient {
         visited.insert(mod_id);
         let mut installed = Vec::new();
         for dep in &root_file.dependencies {
-            if dep.relation_type == 3 && visited.insert(dep.mod_id) {
+            if dep.relation_type == 3 && !visited.contains(&dep.mod_id) {
                 if let Ok(p) = self
-                    .install_mod(dep.mod_id, None, game_version, loader, mods_dir, downloader)
+                    .install_mod_with_visited(
+                        dep.mod_id,
+                        None,
+                        game_version,
+                        loader,
+                        mods_dir,
+                        downloader,
+                        &mut visited,
+                    )
                     .await
                 {
                     installed.push(p);
@@ -591,66 +622,79 @@ impl CurseForgeClient {
         Ok(serde_json::from_value(data)?)
     }
 
-    /// Batch-resolve CurseForge mod metadata (including `slug` and `links.websiteUrl`)
-    /// in chunks of 50 IDs (`POST /v1/mods`) so manual download links route directly to
-    /// `https://www.curseforge.com/minecraft/.../{slug}/download/{file_id}`.
-    pub async fn get_mods_batch(&self, mod_ids: &[u64]) -> Result<Vec<CurseForgeMod>> {
-        let mut all = Vec::with_capacity(mod_ids.len());
-        let url = format!("{CURSEFORGE_API_BASE}/mods");
+    async fn fetch_batch_by_ids<T: serde::de::DeserializeOwned + Send + 'static>(
+        &self,
+        url: String,
+        field: &'static str,
+        ids: &[u64],
+    ) -> Result<Vec<T>> {
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
+        let unique_ids: Vec<u64> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
+        if unique_ids.is_empty() {
+            return Ok(Vec::new());
+        }
 
-        for chunk in mod_ids.chunks(BATCH_CHUNK_SIZE) {
-            let resp = self
-                .http
-                .post(&url)
-                .header("x-api-key", &self.api_key)
-                .json(&json!({ "modIds": chunk }))
-                .send()
-                .await?;
+        let sem = Arc::new(tokio::sync::Semaphore::new(6));
+        let mut join_set: tokio::task::JoinSet<Result<Vec<T>>> = tokio::task::JoinSet::new();
 
-            let status = resp.status();
-            let text = resp.text().await?;
-            if !status.is_success() {
-                return Err(ProviderError::ApiError {
-                    status: status.as_u16(),
-                    message: text,
-                });
-            }
-            let val: serde_json::Value = serde_json::from_str(&text)?;
-            let data = val.get("data").cloned().unwrap_or_else(|| json!([]));
-            let mut batch: Vec<CurseForgeMod> = serde_json::from_value(data)?;
+        for chunk in unique_ids.chunks(BATCH_CHUNK_SIZE) {
+            let chunk_vec = chunk.to_vec();
+            let http = self.http.clone();
+            let api_key = self.api_key.clone();
+            let url_c = url.clone();
+            let sem_c = Arc::clone(&sem);
+            join_set.spawn(async move {
+                let _permit = sem_c
+                    .acquire()
+                    .await
+                    .map_err(|e| ProviderError::Io(std::io::Error::other(e.to_string())))?;
+                let body = json!({ field: chunk_vec });
+                let resp = http
+                    .post(&url_c)
+                    .header("x-api-key", &api_key)
+                    .json(&body)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let text = resp.text().await?;
+                if !status.is_success() {
+                    return Err(ProviderError::ApiError {
+                        status: status.as_u16(),
+                        message: text,
+                    });
+                }
+                let val: serde_json::Value = serde_json::from_str(&text)?;
+                let data = val.get("data").cloned().unwrap_or_else(|| json!([]));
+                let batch: Vec<T> = serde_json::from_value(data)?;
+                Ok(batch)
+            });
+        }
+
+        let mut all = Vec::with_capacity(unique_ids.len());
+        while let Some(res) = join_set.join_next().await {
+            let mut batch = res
+                .map_err(|e| ProviderError::Io(std::io::Error::other(e.to_string())))??;
             all.append(&mut batch);
         }
         Ok(all)
     }
 
+    /// Batch-resolve CurseForge mod metadata (including `slug` and `links.websiteUrl`)
+    /// in chunks of 50 IDs (`POST /v1/mods`) so manual download links route directly to
+    /// `https://www.curseforge.com/minecraft/.../{slug}/download/{file_id}`.
+    pub async fn get_mods_batch(&self, mod_ids: &[u64]) -> Result<Vec<CurseForgeMod>> {
+        self.fetch_batch_by_ids(format!("{CURSEFORGE_API_BASE}/mods"), "modIds", mod_ids)
+            .await
+    }
+
     /// Batch-resolve CurseForge file metadata in chunks of 50 IDs (for large modpacks).
     pub async fn get_files_batch(&self, file_ids: &[u64]) -> Result<Vec<CurseForgeFile>> {
-        let mut all = Vec::with_capacity(file_ids.len());
-        let url = format!("{CURSEFORGE_API_BASE}/mods/files");
-
-        for chunk in file_ids.chunks(BATCH_CHUNK_SIZE) {
-            let resp = self
-                .http
-                .post(&url)
-                .header("x-api-key", &self.api_key)
-                .json(&json!({ "fileIds": chunk }))
-                .send()
-                .await?;
-
-            let status = resp.status();
-            let text = resp.text().await?;
-            if !status.is_success() {
-                return Err(ProviderError::ApiError {
-                    status: status.as_u16(),
-                    message: text,
-                });
-            }
-            let val: serde_json::Value = serde_json::from_str(&text)?;
-            let data = val.get("data").cloned().unwrap_or_else(|| json!([]));
-            let mut batch: Vec<CurseForgeFile> = serde_json::from_value(data)?;
-            all.append(&mut batch);
-        }
-        Ok(all)
+        self.fetch_batch_by_ids(
+            format!("{CURSEFORGE_API_BASE}/mods/files"),
+            "fileIds",
+            file_ids,
+        )
+        .await
     }
 
     /// Fetches a project's long HTML description (`GET /v1/mods/{mod_id}/description`)

@@ -112,10 +112,15 @@ impl FtbClient {
     /// Search FTB packs and fetch their metadata concurrently (matching Python FTBClient).
     pub async fn search_packs(&self, term: &str, limit: usize) -> Result<Vec<FtbPackSummary>> {
         let ids = self.search_ids(term, limit.min(50) as u32).await?;
+        let sem = Arc::new(tokio::sync::Semaphore::new(10));
         let mut join_set = tokio::task::JoinSet::new();
         for id in ids.into_iter().take(limit) {
             let client = self.clone();
-            join_set.spawn(async move { client.get_pack(id).await.ok() });
+            let sem_c = Arc::clone(&sem);
+            join_set.spawn(async move {
+                let _permit = sem_c.acquire().await.ok()?;
+                client.get_pack(id).await.ok()
+            });
         }
         let mut packs = Vec::new();
         while let Some(res) = join_set.join_next().await {

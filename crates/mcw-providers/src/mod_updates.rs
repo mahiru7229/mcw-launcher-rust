@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 const PROVENANCE_REL_PATH: &str = ".mcw/mod-provenance.json";
 pub const LAN_HOSTING_MANAGED_BY: &str = "mcw_lan_hosting";
@@ -132,7 +135,10 @@ impl ModUpdateManager {
     ) -> Vec<ModUpdateCandidate> {
         let reg = ModProvenanceRegistry::load(instance_dir);
         let mods_dir = mc_dir.join("mods");
-        let mut candidates = Vec::new();
+        let sem = Arc::new(Semaphore::new(12));
+        let mut join_set: JoinSet<Option<ModUpdateCandidate>> = JoinSet::new();
+        let gv = game_version.to_string();
+        let ldr = loader.to_string();
 
         for (key, entry) in reg.mods {
             let enabled_path = mods_dir.join(&entry.file_name);
@@ -142,70 +148,86 @@ impl ModUpdateManager {
             }
 
             if entry.provider == "modrinth" {
-                if let Ok(versions) = modrinth
-                    .list_versions(&entry.project_id, Some(loader), Some(game_version))
-                    .await
-                {
-                    if let Some(latest) = versions.first() {
-                        if let Some(primary) = latest.primary_file() {
-                            let update_available = latest.id != entry.version_id
-                                && latest.version_number != entry.version_number;
-                            candidates.push(ModUpdateCandidate {
-                                key,
-                                project_id: entry.project_id,
-                                provider: entry.provider,
-                                title: entry.title,
-                                current_file_name: entry.file_name,
-                                current_version_id: entry.version_id,
-                                current_version_number: entry.version_number,
-                                latest_version_id: latest.id.clone(),
-                                latest_version_number: latest.version_number.clone(),
-                                latest_file_name: primary.filename.clone(),
-                                download_url: primary.url.clone(),
-                                file_size: primary.size,
-                                sha1: primary.hashes.get("sha1").cloned(),
-                                locked: entry.locked,
-                                update_available,
-                            });
-                        }
-                    }
-                }
-            } else if entry.provider == "curseforge" {
-                if let (Some(cf), Ok(mod_id)) = (curseforge, entry.project_id.parse::<u64>()) {
-                    if let Ok(files) = cf
-                        .get_mod_files(mod_id, Some(game_version), Some(loader))
+                let mr = modrinth.clone();
+                let sem_c = Arc::clone(&sem);
+                let gv_c = gv.clone();
+                let ldr_c = ldr.clone();
+                join_set.spawn(async move {
+                    let _permit = sem_c.acquire().await.ok()?;
+                    let versions = mr
+                        .list_versions(&entry.project_id, Some(&ldr_c), Some(&gv_c))
                         .await
-                    {
-                        if let Some(latest) = files.first() {
-                            if let Ok(dl_url) = latest.require_download_url(None) {
-                                let latest_id_str = latest.id.to_string();
-                                let update_available = latest_id_str != entry.version_id
-                                    && latest.file_name != entry.file_name;
-                                candidates.push(ModUpdateCandidate {
-                                    key,
-                                    project_id: entry.project_id,
-                                    provider: entry.provider,
-                                    title: entry.title,
-                                    current_file_name: entry.file_name,
-                                    current_version_id: entry.version_id,
-                                    current_version_number: entry.version_number,
-                                    latest_version_id: latest_id_str,
-                                    latest_version_number: if latest.display_name.is_empty() {
-                                        latest.file_name.clone()
-                                    } else {
-                                        latest.display_name.clone()
-                                    },
-                                    latest_file_name: latest.file_name.clone(),
-                                    download_url: dl_url,
-                                    file_size: latest.file_length,
-                                    sha1: latest.sha1(),
-                                    locked: entry.locked,
-                                    update_available,
-                                });
-                            }
-                        }
-                    }
+                        .ok()?;
+                    let latest = versions.first()?;
+                    let primary = latest.primary_file()?;
+                    let update_available =
+                        latest.id != entry.version_id && latest.version_number != entry.version_number;
+                    Some(ModUpdateCandidate {
+                        key,
+                        project_id: entry.project_id,
+                        provider: entry.provider,
+                        title: entry.title,
+                        current_file_name: entry.file_name,
+                        current_version_id: entry.version_id,
+                        current_version_number: entry.version_number,
+                        latest_version_id: latest.id.clone(),
+                        latest_version_number: latest.version_number.clone(),
+                        latest_file_name: primary.filename.clone(),
+                        download_url: primary.url.clone(),
+                        file_size: primary.size,
+                        sha1: primary.hashes.get("sha1").cloned(),
+                        locked: entry.locked,
+                        update_available,
+                    })
+                });
+            } else if entry.provider == "curseforge" {
+                if let (Some(cf), Ok(mod_id)) =
+                    (curseforge.cloned(), entry.project_id.parse::<u64>())
+                {
+                    let sem_c = Arc::clone(&sem);
+                    let gv_c = gv.clone();
+                    let ldr_c = ldr.clone();
+                    join_set.spawn(async move {
+                        let _permit = sem_c.acquire().await.ok()?;
+                        let files = cf
+                            .get_mod_files(mod_id, Some(&gv_c), Some(&ldr_c))
+                            .await
+                            .ok()?;
+                        let latest = files.first()?;
+                        let dl_url = latest.require_download_url(None).ok()?;
+                        let latest_id_str = latest.id.to_string();
+                        let update_available =
+                            latest_id_str != entry.version_id && latest.file_name != entry.file_name;
+                        Some(ModUpdateCandidate {
+                            key,
+                            project_id: entry.project_id,
+                            provider: entry.provider,
+                            title: entry.title,
+                            current_file_name: entry.file_name,
+                            current_version_id: entry.version_id,
+                            current_version_number: entry.version_number,
+                            latest_version_id: latest_id_str,
+                            latest_version_number: if latest.display_name.is_empty() {
+                                latest.file_name.clone()
+                            } else {
+                                latest.display_name.clone()
+                            },
+                            latest_file_name: latest.file_name.clone(),
+                            download_url: dl_url,
+                            file_size: latest.file_length,
+                            sha1: latest.sha1(),
+                            locked: entry.locked,
+                            update_available,
+                        })
+                    });
                 }
+            }
+        }
+
+        let mut candidates = Vec::new();
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(Some(cand)) = res {
+                candidates.push(cand);
             }
         }
 
@@ -231,9 +253,10 @@ impl ModUpdateManager {
     ) -> Result<usize> {
         let mods_dir = mc_dir.join("mods");
         fs::create_dir_all(&mods_dir)?;
-        let provenance = ModProvenanceRegistry::load(instance_dir);
-        let mut updated_count = 0usize;
+        let mut provenance = ModProvenanceRegistry::load(instance_dir);
 
+        let mut requests = Vec::new();
+        let mut eligible: Vec<&ModUpdateCandidate> = Vec::new();
         for cand in candidates {
             let clean_cur = cand.current_file_name.trim_end_matches(".disabled");
             let locked_on_disk = provenance
@@ -260,11 +283,21 @@ impl ModUpdateManager {
                 cand.latest_file_name.clone()
             };
             let dest_path = mods_dir.join(&dest_name);
-            let req = DownloadRequest::new(&cand.download_url, &dest_path)
-                .with_sha1(cand.sha1.clone())
-                .with_size(cand.file_size);
-            downloader.download_file(&req).await?;
+            requests.push(
+                DownloadRequest::new(&cand.download_url, &dest_path)
+                    .with_sha1(cand.sha1.clone())
+                    .with_size(cand.file_size),
+            );
+            eligible.push(cand);
+        }
 
+        if requests.is_empty() {
+            return Ok(0);
+        }
+
+        downloader.download_batch(requests, 12, |_, _| {}).await?;
+
+        for cand in &eligible {
             // Remove old file if filename changed
             if cand.current_file_name != cand.latest_file_name {
                 let _ = fs::remove_file(mods_dir.join(&cand.current_file_name));
@@ -272,8 +305,10 @@ impl ModUpdateManager {
                     fs::remove_file(mods_dir.join(format!("{}.disabled", cand.current_file_name)));
             }
 
-            let _ = ModProvenanceRegistry::record_install(
-                instance_dir,
+            let key = format!("{}:{}", cand.provider, cand.project_id);
+            let was_locked = provenance.mods.get(&key).map(|m| m.locked).unwrap_or(false);
+            provenance.mods.insert(
+                key,
                 TrackedModEntry {
                     project_id: cand.project_id.clone(),
                     provider: cand.provider.clone(),
@@ -281,14 +316,14 @@ impl ModUpdateManager {
                     file_name: cand.latest_file_name.clone(),
                     version_id: cand.latest_version_id.clone(),
                     version_number: cand.latest_version_number.clone(),
-                    locked: false,
+                    locked: was_locked,
                     managed_by: None,
                 },
             );
-            updated_count += 1;
         }
+        let _ = ModProvenanceRegistry::save(instance_dir, &provenance);
 
-        Ok(updated_count)
+        Ok(eligible.len())
     }
 
     pub async fn check_content_pack_updates(
@@ -299,28 +334,32 @@ impl ModUpdateManager {
         modrinth: &ModrinthClient,
     ) -> Vec<ContentPackUpdateCandidate> {
         let dir = mc_dir.join(kind_folder);
-        let Ok(entries) = fs::read_dir(&dir) else {
-            return Vec::new();
-        };
-
-        let mut file_hashes: Vec<(String, String)> = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
+        let file_hashes: Vec<(String, String)> = tokio::task::spawn_blocking(move || {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                return Vec::new();
+            };
+            let mut hashes = Vec::new();
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                let low = name.to_ascii_lowercase();
+                if !(low.ends_with(".zip") || low.ends_with(".zip.disabled")) {
+                    continue;
+                }
+                if let Ok(sha1) = mcw_net::compute_sha1(&path) {
+                    hashes.push((name, sha1.to_ascii_lowercase()));
+                }
+                if hashes.len() >= 200 {
+                    break;
+                }
             }
-            let name = entry.file_name().to_string_lossy().to_string();
-            let low = name.to_ascii_lowercase();
-            if !(low.ends_with(".zip") || low.ends_with(".zip.disabled")) {
-                continue;
-            }
-            if let Ok(sha1) = mcw_net::compute_sha1(&path) {
-                file_hashes.push((name, sha1.to_ascii_lowercase()));
-            }
-            if file_hashes.len() >= 200 {
-                break;
-            }
-        }
+            hashes
+        })
+        .await
+        .unwrap_or_default();
         if file_hashes.is_empty() {
             return Vec::new();
         }
@@ -347,6 +386,9 @@ impl ModUpdateManager {
     ) -> Result<usize> {
         let dir = mc_dir.join(kind_folder);
         fs::create_dir_all(&dir)?;
+
+        let mut requests = Vec::new();
+        let mut stale_files = Vec::new();
         let mut updated = 0usize;
 
         for cand in candidates {
@@ -360,15 +402,25 @@ impl ModUpdateManager {
                 cand.latest_file_name.clone()
             };
             let dest_path = dir.join(&target_name);
-            let req = DownloadRequest::new(&cand.download_url, &dest_path)
-                .with_sha1(cand.sha1.clone())
-                .with_size(cand.file_size);
-            downloader.download_file(&req).await?;
-
+            requests.push(
+                DownloadRequest::new(&cand.download_url, &dest_path)
+                    .with_sha1(cand.sha1.clone())
+                    .with_size(cand.file_size),
+            );
             if cand.file_name != target_name {
-                let _ = fs::remove_file(dir.join(&cand.file_name));
+                stale_files.push(cand.file_name.clone());
             }
             updated += 1;
+        }
+
+        if requests.is_empty() {
+            return Ok(0);
+        }
+
+        downloader.download_batch(requests, 8, |_, _| {}).await?;
+
+        for old_name in stale_files {
+            let _ = fs::remove_file(dir.join(old_name));
         }
 
         Ok(updated)
