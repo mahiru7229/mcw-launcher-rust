@@ -1,9 +1,9 @@
-use mcw_runtime::detect_jar_required_java;
+use mcw_runtime::detect_archive_required_java;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{Cursor, Read};
+use std::io::{BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use zip::ZipArchive;
@@ -145,7 +145,7 @@ impl ModScanner {
             let scanned: Vec<(String, u64, u128, ModInfo)> = to_inspect
                 .par_iter()
                 .map(|(fname, size, mtime, path)| {
-                    (fname.clone(), *size, *mtime, Self::inspect_jar(path))
+                    (fname.clone(), *size, *mtime, Self::inspect_jar_with_size(path, Some(*size)))
                 })
                 .collect();
             for (fname, size_bytes, mtime_ns, info) in scanned {
@@ -183,19 +183,22 @@ impl ModScanner {
     }
 
     pub fn inspect_jar(path: &Path) -> ModInfo {
+        Self::inspect_jar_with_size(path, None)
+    }
+
+    fn inspect_jar_with_size(path: &Path, known_size: Option<u64>) -> ModInfo {
         let file_name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("unknown.jar")
             .to_string();
         let enabled = !file_name.to_ascii_lowercase().ends_with(".disabled");
-        let size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let size_bytes = known_size
+            .unwrap_or_else(|| fs::metadata(path).map(|m| m.len()).unwrap_or(0));
         let fallback_name = file_name
             .trim_end_matches(".disabled")
             .trim_end_matches(".jar")
             .to_string();
-
-        let required_java_major = detect_jar_required_java(path);
 
         let mut info = ModInfo {
             file_name,
@@ -208,7 +211,7 @@ impl ModScanner {
             description: String::new(),
             authors: Vec::new(),
             loader: ModLoaderTag::Unknown,
-            required_java_major,
+            required_java_major: 8,
             embedded_mod_ids: Vec::new(),
             depends: Vec::new(),
         };
@@ -216,15 +219,19 @@ impl ModScanner {
         let Ok(file) = File::open(path) else {
             return info;
         };
-        let Ok(mut archive) = ZipArchive::new(file) else {
+        let Ok(mut archive) = ZipArchive::new(BufReader::new(file)) else {
             return info;
         };
 
         // 1. Parse primary mod metadata in priority order: Quilt -> Fabric -> NeoForge -> Forge -> Legacy mcmod.info
+        let mut quilt_raw: Option<String> = None;
+        let mut fabric_raw: Option<String> = None;
         if let Some(raw) = read_zip_text(&mut archive, "quilt.mod.json") {
             apply_quilt_metadata(&mut info, &raw);
+            quilt_raw = Some(raw);
         } else if let Some(raw) = read_zip_text(&mut archive, "fabric.mod.json") {
             apply_fabric_metadata(&mut info, &raw);
+            fabric_raw = Some(raw);
         } else if let Some(raw) = read_zip_text(&mut archive, "META-INF/neoforge.mods.toml") {
             apply_toml_metadata(&mut info, &raw, ModLoaderTag::NeoForge);
         } else if let Some(raw) = read_zip_text(&mut archive, "META-INF/mods.toml") {
@@ -233,7 +240,9 @@ impl ModScanner {
             apply_mcmod_info(&mut info, &raw);
         }
 
-        // 2. Inspect Jar-in-Jar (`META-INF/jars/*.jar` and `META-INF/jarjar/*.jar`)
+        // 2. Detect required Java version and Jar-in-Jar IDs from the same open archive
+        info.required_java_major =
+            detect_archive_required_java(&mut archive, fabric_raw.as_deref(), quilt_raw.as_deref());
         info.embedded_mod_ids = extract_embedded_mod_ids(&mut archive);
 
         info
@@ -445,19 +454,15 @@ fn apply_mcmod_info(info: &mut ModInfo, raw: &str) {
 }
 
 fn extract_embedded_mod_ids<R: Read + std::io::Seek>(archive: &mut ZipArchive<R>) -> Vec<String> {
-    let nested_names: Vec<String> = (0..archive.len())
-        .filter_map(|i| {
-            let entry = archive.by_index(i).ok()?;
-            let name = entry.name().to_string();
+    const MAX_NESTED_JAR_BYTES: u64 = 64 * 1024 * 1024;
+    let nested_names: Vec<String> = archive
+        .file_names()
+        .filter(|name| {
             let lower = name.to_ascii_lowercase();
-            if (lower.starts_with("meta-inf/jars/") || lower.starts_with("meta-inf/jarjar/"))
+            (lower.starts_with("meta-inf/jars/") || lower.starts_with("meta-inf/jarjar/"))
                 && lower.ends_with(".jar")
-            {
-                Some(name)
-            } else {
-                None
-            }
         })
+        .map(str::to_string)
         .collect();
 
     let mut embedded = Vec::new();
@@ -465,7 +470,10 @@ fn extract_embedded_mod_ids<R: Read + std::io::Seek>(archive: &mut ZipArchive<R>
         let Ok(mut entry) = archive.by_name(&nested) else {
             continue;
         };
-        let mut bytes = Vec::new();
+        if entry.size() > MAX_NESTED_JAR_BYTES {
+            continue;
+        }
+        let mut bytes = Vec::with_capacity((entry.size() as usize).min(4 * 1024 * 1024));
         if entry.read_to_end(&mut bytes).is_err() {
             continue;
         }

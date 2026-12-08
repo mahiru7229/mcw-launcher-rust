@@ -15,7 +15,9 @@ pub mod security_agent;
 pub mod supervisor;
 pub mod window_activator;
 
-pub use bytecode::{detect_jar_required_java, detect_mods_required_java};
+pub use bytecode::{
+    detect_archive_required_java, detect_jar_required_java, detect_mods_required_java,
+};
 pub use compactor::JavaCommandCompactor;
 pub use diagnostics::{
     analyze_crash_cause, find_latest_crash_report, CrashCauseSummary, DiagnosticsExporter,

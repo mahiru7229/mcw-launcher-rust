@@ -86,16 +86,37 @@ pub fn detect_jar_required_java(jar_path: &Path) -> u32 {
         return 8;
     };
 
+    let detected = detect_archive_required_java(&mut archive, None, None);
+
+    if mtime_ns > 0 {
+        if let Ok(mut guard) = jar_java_cache().lock() {
+            guard.insert(jar_path.to_path_buf(), (file_len, mtime_ns, detected));
+        }
+    }
+
+    detected
+}
+
+/// Inspect an already-open mod `ZipArchive` for Java version requirements without reopening the file.
+pub fn detect_archive_required_java<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    fabric_json: Option<&str>,
+    quilt_json: Option<&str>,
+) -> u32 {
     let mut detected = 8u32;
 
-    if let Ok(mut fabric_entry) = archive.by_name("fabric.mod.json") {
+    if let Some(raw) = fabric_json {
+        detected = detected.max(parse_fabric_java_depends(raw));
+    } else if let Ok(mut fabric_entry) = archive.by_name("fabric.mod.json") {
         let mut raw = String::new();
         if fabric_entry.read_to_string(&mut raw).is_ok() {
             detected = detected.max(parse_fabric_java_depends(&raw));
         }
     }
 
-    if let Ok(mut quilt_entry) = archive.by_name("quilt.mod.json") {
+    if let Some(raw) = quilt_json {
+        detected = detected.max(parse_quilt_java_depends(raw));
+    } else if let Ok(mut quilt_entry) = archive.by_name("quilt.mod.json") {
         let mut raw = String::new();
         if quilt_entry.read_to_string(&mut raw).is_ok() {
             detected = detected.max(parse_quilt_java_depends(&raw));
@@ -126,12 +147,6 @@ pub fn detect_jar_required_java(jar_path: &Path) -> u32 {
             if magic == CLASS_MAGIC && major >= 52 {
                 detected = detected.max(major - 44);
             }
-        }
-    }
-
-    if mtime_ns > 0 {
-        if let Ok(mut guard) = jar_java_cache().lock() {
-            guard.insert(jar_path.to_path_buf(), (file_len, mtime_ns, detected));
         }
     }
 
