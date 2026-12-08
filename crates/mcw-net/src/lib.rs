@@ -23,10 +23,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 
-type VerificationKey = (PathBuf, u64, u128);
+type VerificationEntry = (u64, u128, String);
 
-fn verification_cache() -> &'static Mutex<HashMap<VerificationKey, String>> {
-    static CACHE: OnceLock<Mutex<HashMap<VerificationKey, String>>> = OnceLock::new();
+fn verification_cache() -> &'static Mutex<HashMap<PathBuf, VerificationEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, VerificationEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -36,6 +36,7 @@ fn verification_cache_file() -> &'static Mutex<Option<PathBuf>> {
 }
 
 static VERIFICATION_CACHE_DIRTY: AtomicUsize = AtomicUsize::new(0);
+static VERIFICATION_FLUSH_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static GLOBAL_SEGMENTS_PER_FILE: AtomicUsize = AtomicUsize::new(6);
 const SEGMENT_MIN_BYTES: u64 = 4 * 1024 * 1024;
 const PROGRESS_THROTTLE_BYTES: u64 = 128 * 1024;
@@ -436,14 +437,16 @@ impl DownloadClient {
         F: Fn(u64, u64) + Send + Sync + 'static,
     {
         self.check_control().await?;
-        if req.destination.is_file()
-            && verify_file(
-                &req.destination,
-                req.expected_sha1.as_deref(),
-                req.expected_size,
-            )
-            .is_ok()
-        {
+        let precheck_dest = req.destination.clone();
+        let precheck_sha1 = req.expected_sha1.clone();
+        let precheck_size = req.expected_size;
+        let already_valid = tokio::task::spawn_blocking(move || {
+            precheck_dest.is_file()
+                && verify_file(&precheck_dest, precheck_sha1.as_deref(), precheck_size).is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        if already_valid {
             return Ok(DownloadOutcome {
                 destination: req.destination.clone(),
                 skipped: true,
@@ -466,9 +469,8 @@ impl DownloadClient {
         let mut last_err = String::from("no candidate URLs");
         let seg_count = global_segments_per_file();
 
-        for url in urls {
-            let mut allow_segmented = seg_count >= 2
-                && (req.expected_size == 0 || req.expected_size >= SEGMENT_MIN_BYTES);
+        'urls: for url in urls {
+            let mut allow_segmented = seg_count >= 2 && req.expected_size >= SEGMENT_MIN_BYTES;
 
             if allow_segmented {
                 if let Some(total_len) = self.probe_range_length(url, req.expected_size).await {
@@ -485,41 +487,71 @@ impl DownloadClient {
                                 )
                                 .await
                             {
-                                Ok(bytes_written) => {
-                                    verify_file(
+                                Ok((bytes_written, actual_sha1)) => {
+                                    match verify_downloaded_stats(
                                         &part_path,
+                                        bytes_written,
+                                        Some(&actual_sha1),
                                         req.expected_sha1.as_deref(),
                                         req.expected_size,
-                                    )?;
-                                    rename_with_retry(&part_path, &req.destination)?;
-                                    return Ok(DownloadOutcome {
-                                        destination: req.destination.clone(),
-                                        skipped: false,
-                                        bytes_written,
-                                    });
+                                    ) {
+                                        Ok(()) => {
+                                            if let Err(err) =
+                                                rename_with_retry_async(&part_path, &req.destination)
+                                                    .await
+                                            {
+                                                let _ = tokio::fs::remove_file(&part_path).await;
+                                                return Err(err);
+                                            }
+                                            record_verified_file(&req.destination, &actual_sha1);
+                                            return Ok(DownloadOutcome {
+                                                destination: req.destination.clone(),
+                                                skipped: false,
+                                                bytes_written,
+                                            });
+                                        }
+                                        Err(err) => {
+                                            let _ = tokio::fs::remove_file(&part_path).await;
+                                            last_err = err.to_string();
+                                            debug!(
+                                                url = %url,
+                                                attempt = attempt + 1,
+                                                error = %last_err,
+                                                "segmented download verification failed"
+                                            );
+                                            if attempt < self.max_retries {
+                                                sleep(Duration::from_millis(
+                                                    250 * (1 << attempt.min(4)),
+                                                ))
+                                                .await;
+                                            }
+                                        }
+                                    }
                                 }
                                 Err(SegmentAttemptError::Cancelled) => {
-                                    cleanup_segment_files(&part_path, seg_count);
+                                    cleanup_segment_files_async(&part_path, seg_count).await;
+                                    let _ = tokio::fs::remove_file(&part_path).await;
                                     return Err(NetError::Cancelled);
                                 }
                                 Err(SegmentAttemptError::Io { path, source }) => {
-                                    cleanup_segment_files(&part_path, seg_count);
+                                    cleanup_segment_files_async(&part_path, seg_count).await;
+                                    let _ = tokio::fs::remove_file(&part_path).await;
                                     return Err(NetError::Io { path, source });
                                 }
                                 Err(SegmentAttemptError::FallbackSingleStream(reason)) => {
-                                    cleanup_segment_files(&part_path, seg_count);
+                                    cleanup_segment_files_async(&part_path, seg_count).await;
                                     debug!(url = %url, reason = %reason, "Falling back to single-stream download");
                                     allow_segmented = false;
                                     break;
                                 }
                                 Err(SegmentAttemptError::Permanent(reason)) => {
-                                    cleanup_segment_files(&part_path, seg_count);
+                                    cleanup_segment_files_async(&part_path, seg_count).await;
+                                    let _ = tokio::fs::remove_file(&part_path).await;
                                     last_err = reason;
-                                    allow_segmented = false;
-                                    break;
+                                    continue 'urls;
                                 }
                                 Err(SegmentAttemptError::Retryable(reason)) => {
-                                    cleanup_segment_files(&part_path, seg_count);
+                                    cleanup_segment_files_async(&part_path, seg_count).await;
                                     last_err = reason;
                                     if attempt < self.max_retries {
                                         sleep(Duration::from_millis(250 * (1 << attempt.min(4))))
@@ -531,7 +563,7 @@ impl DownloadClient {
                         if allow_segmented {
                             // Retries exhausted on segmented download; try next mirror URL
                             let _ = tokio::fs::remove_file(&part_path).await;
-                            continue;
+                            continue 'urls;
                         }
                     }
                 }
@@ -543,16 +575,65 @@ impl DownloadClient {
                     .download_once_with_progress(url, &part_path, req, Arc::clone(&on_bytes_cb))
                     .await
                 {
-                    Ok(bytes_written) => {
-                        verify_file(&part_path, req.expected_sha1.as_deref(), req.expected_size)?;
-                        rename_with_retry(&part_path, &req.destination)?;
-                        return Ok(DownloadOutcome {
-                            destination: req.destination.clone(),
-                            skipped: false,
-                            bytes_written,
-                        });
+                    Ok((bytes_written, inline_sha1)) => {
+                        let verified_sha1 = match inline_sha1 {
+                            Some(actual_sha1) => verify_downloaded_stats(
+                                &part_path,
+                                bytes_written,
+                                Some(&actual_sha1),
+                                req.expected_sha1.as_deref(),
+                                req.expected_size,
+                            )
+                            .map(|()| Some(actual_sha1)),
+                            None => {
+                                let p = part_path.clone();
+                                let exp_sha1 = req.expected_sha1.clone();
+                                let exp_size = req.expected_size;
+                                tokio::task::spawn_blocking(move || {
+                                    verify_file_uncached(&p, exp_sha1.as_deref(), exp_size)
+                                })
+                                .await
+                                .map_err(|e| NetError::DownloadFailed {
+                                    url: url.to_string(),
+                                    reason: format!("Verification task panicked: {e}"),
+                                })?
+                            }
+                        };
+                        match verified_sha1 {
+                            Ok(sha1_opt) => {
+                                if let Err(err) =
+                                    rename_with_retry_async(&part_path, &req.destination).await
+                                {
+                                    let _ = tokio::fs::remove_file(&part_path).await;
+                                    return Err(err);
+                                }
+                                if let Some(sha1) = sha1_opt {
+                                    record_verified_file(&req.destination, &sha1);
+                                }
+                                return Ok(DownloadOutcome {
+                                    destination: req.destination.clone(),
+                                    skipped: false,
+                                    bytes_written,
+                                });
+                            }
+                            Err(err) => {
+                                let _ = tokio::fs::remove_file(&part_path).await;
+                                last_err = err.to_string();
+                                debug!(
+                                    url = %url,
+                                    attempt = attempt + 1,
+                                    error = %last_err,
+                                    "download verification failed"
+                                );
+                                if attempt < self.max_retries {
+                                    sleep(Duration::from_millis(250 * (1 << attempt.min(4))))
+                                        .await;
+                                }
+                            }
+                        }
                     }
                     Err(NetError::Cancelled) => {
+                        let _ = tokio::fs::remove_file(&part_path).await;
                         return Err(NetError::Cancelled);
                     }
                     Err(err) => {
@@ -564,12 +645,6 @@ impl DownloadClient {
                             error = %last_err,
                             "download attempt failed"
                         );
-                        if matches!(
-                            err,
-                            NetError::HashMismatch { .. } | NetError::SizeMismatch { .. }
-                        ) {
-                            let _ = tokio::fs::remove_file(&part_path).await;
-                        }
                         if non_retryable {
                             break;
                         }
@@ -579,6 +654,8 @@ impl DownloadClient {
                     }
                 }
             }
+            // Clear partial bytes before falling back to the next mirror URL
+            let _ = tokio::fs::remove_file(&part_path).await;
         }
 
         let _ = tokio::fs::remove_file(&part_path).await;
@@ -631,7 +708,7 @@ impl DownloadClient {
         total_len: u64,
         segments: usize,
         on_bytes: Arc<dyn Fn(u64, u64) + Send + Sync>,
-    ) -> std::result::Result<u64, SegmentAttemptError> {
+    ) -> std::result::Result<(u64, String), SegmentAttemptError> {
         let ranges = compute_byte_ranges(total_len, segments);
         if ranges.len() <= 1 {
             return Err(SegmentAttemptError::FallbackSingleStream(
@@ -690,15 +767,16 @@ impl DownloadClient {
 
         let ordered_paths: Vec<PathBuf> = seg_files.into_iter().flatten().collect();
         let dest_part = part_path.to_path_buf();
-        tokio::task::spawn_blocking(move || combine_segment_files(&ordered_paths, &dest_part))
-            .await
-            .map_err(|e| SegmentAttemptError::Retryable(format!("Segment join panicked: {e}")))?
-            .map_err(|source| SegmentAttemptError::Io {
-                path: part_path.display().to_string(),
-                source,
-            })?;
+        let actual_sha1 =
+            tokio::task::spawn_blocking(move || combine_segment_files(&ordered_paths, &dest_part))
+                .await
+                .map_err(|e| SegmentAttemptError::Retryable(format!("Segment join panicked: {e}")))?
+                .map_err(|source| SegmentAttemptError::Io {
+                    path: part_path.display().to_string(),
+                    source,
+                })?;
 
-        Ok(combined_written)
+        Ok((combined_written, actual_sha1))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -802,7 +880,7 @@ impl DownloadClient {
         part_path: &Path,
         req: &DownloadRequest,
         on_bytes: Arc<dyn Fn(u64, u64) + Send + Sync>,
-    ) -> Result<u64> {
+    ) -> Result<(u64, Option<String>)> {
         let existing_len = tokio::fs::metadata(part_path)
             .await
             .map(|m| m.len())
@@ -883,6 +961,7 @@ impl DownloadClient {
 
         let mut written = if append_mode { resume_from } else { 0 };
         let mut last_reported = written;
+        let mut hasher = (!append_mode).then(Sha1::new);
         on_bytes(written, total_len);
 
         let mut stream = response.bytes_stream();
@@ -898,6 +977,9 @@ impl DownloadClient {
                     path: part_path.display().to_string(),
                     source,
                 })?;
+            if let Some(ref mut h) = hasher {
+                h.update(&chunk);
+            }
             written += chunk.len() as u64;
             GLOBAL_DOWNLOADED_BYTES.fetch_add(chunk.len() as u64, Ordering::Relaxed);
             if written.saturating_sub(last_reported) >= PROGRESS_THROTTLE_BYTES {
@@ -912,7 +994,8 @@ impl DownloadClient {
         })?;
         on_bytes(written, total_len.max(written));
 
-        Ok(written)
+        let sha1_opt = hasher.map(|h| hex_encode(&h.finalize()));
+        Ok((written, sha1_opt))
     }
 
     pub async fn download_batch<F>(
@@ -1007,10 +1090,13 @@ pub fn init_persistent_verification_cache(cache_file: &Path) {
     };
     if let Ok(mut guard) = verification_cache().lock() {
         for item in entries {
-            let p = PathBuf::from(&item.path);
-            if p.is_file() {
-                guard.insert((p, item.size, item.mtime_ns), item.sha1);
+            if item.path.ends_with(".part") {
+                continue;
             }
+            guard.insert(
+                PathBuf::from(item.path),
+                (item.size, item.mtime_ns, item.sha1),
+            );
         }
     }
 }
@@ -1025,13 +1111,16 @@ pub fn flush_persistent_verification_cache() {
         return;
     };
     let entries: Vec<PersistedVerifyEntry> = {
-        let Ok(guard) = verification_cache().lock() else {
+        let Ok(mut guard) = verification_cache().lock() else {
             return;
         };
+        if guard.len() > MAX_PERSISTED_VERIFY_ENTRIES {
+            guard.retain(|path, _| path.is_file());
+        }
         guard
             .iter()
             .take(MAX_PERSISTED_VERIFY_ENTRIES)
-            .map(|((path, size, mtime_ns), sha1)| PersistedVerifyEntry {
+            .map(|(path, (size, mtime_ns, sha1))| PersistedVerifyEntry {
                 path: path.to_string_lossy().to_string(),
                 size: *size,
                 mtime_ns: *mtime_ns,
@@ -1043,6 +1132,117 @@ pub fn flush_persistent_verification_cache() {
     if let Ok(json) = serde_json::to_string(&entries) {
         let _ = write_text_atomic(&cache_path, &json);
     }
+}
+
+fn maybe_trigger_background_cache_flush() {
+    if VERIFICATION_CACHE_DIRTY.fetch_add(1, Ordering::Relaxed) + 1 >= 128
+        && VERIFICATION_FLUSH_IN_PROGRESS
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(|| {
+                flush_persistent_verification_cache();
+                VERIFICATION_FLUSH_IN_PROGRESS.store(false, Ordering::Release);
+            });
+        } else {
+            flush_persistent_verification_cache();
+            VERIFICATION_FLUSH_IN_PROGRESS.store(false, Ordering::Release);
+        }
+    }
+}
+
+fn file_mtime_ns(meta: &fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+fn record_verified_file(path: &Path, actual_sha1: &str) {
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    let mtime_ns = file_mtime_ns(&meta);
+    if mtime_ns == 0 {
+        return;
+    }
+    if let Ok(mut guard) = verification_cache().lock() {
+        guard.insert(
+            path.to_path_buf(),
+            (meta.len(), mtime_ns, actual_sha1.to_ascii_lowercase()),
+        );
+    }
+    maybe_trigger_background_cache_flush();
+}
+
+fn verify_downloaded_stats(
+    dest: &Path,
+    bytes_written: u64,
+    actual_sha1: Option<&str>,
+    expected_sha1: Option<&str>,
+    expected_size: u64,
+) -> Result<()> {
+    if expected_size > 0 && bytes_written != expected_size {
+        return Err(NetError::SizeMismatch {
+            path: dest.display().to_string(),
+            expected: expected_size,
+            actual: bytes_written,
+        });
+    }
+    if let Some(expected) = expected_sha1 {
+        let expected_trimmed = expected.trim();
+        if !expected_trimmed.is_empty() {
+            if let Some(actual) = actual_sha1 {
+                if !actual.eq_ignore_ascii_case(expected_trimmed) {
+                    return Err(NetError::HashMismatch {
+                        path: dest.display().to_string(),
+                        expected: expected_trimmed.to_ascii_lowercase(),
+                        actual: actual.to_ascii_lowercase(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_file_uncached(
+    path: &Path,
+    expected_sha1: Option<&str>,
+    expected_size: u64,
+) -> Result<Option<String>> {
+    let meta = fs::metadata(path).map_err(|source| NetError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+
+    // Lesson #1 from 1.8.x: Maven servers may report size == 0; only check size when > 0.
+    if expected_size > 0 && meta.len() != expected_size {
+        return Err(NetError::SizeMismatch {
+            path: path.display().to_string(),
+            expected: expected_size,
+            actual: meta.len(),
+        });
+    }
+
+    if let Some(expected) = expected_sha1 {
+        let expected_trimmed = expected.trim();
+        if !expected_trimmed.is_empty() {
+            let actual = compute_sha1(path)?;
+            if !actual.eq_ignore_ascii_case(expected_trimmed) {
+                return Err(NetError::HashMismatch {
+                    path: path.display().to_string(),
+                    expected: expected_trimmed.to_ascii_lowercase(),
+                    actual,
+                });
+            }
+            return Ok(Some(actual));
+        }
+    }
+
+    Ok(None)
 }
 
 /// Verify file size (only when `expected_size > 0`) and SHA-1 (when provided),
@@ -1064,19 +1264,17 @@ pub fn verify_file(path: &Path, expected_sha1: Option<&str>, expected_size: u64)
     }
 
     if let Some(expected) = expected_sha1 {
-        let expected_clean = expected.trim().to_ascii_lowercase();
-        if !expected_clean.is_empty() {
-            let mtime_ns = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let cache_key = (path.to_path_buf(), meta.len(), mtime_ns);
+        let expected_trimmed = expected.trim();
+        if !expected_trimmed.is_empty() {
+            let mtime_ns = file_mtime_ns(&meta);
+            let file_len = meta.len();
             if mtime_ns > 0 {
                 if let Ok(guard) = verification_cache().lock() {
-                    if let Some(cached_sha1) = guard.get(&cache_key) {
-                        if cached_sha1 == &expected_clean {
+                    if let Some((cached_size, cached_mtime, cached_sha1)) = guard.get(path) {
+                        if *cached_size == file_len
+                            && *cached_mtime == mtime_ns
+                            && cached_sha1.eq_ignore_ascii_case(expected_trimmed)
+                        {
                             return Ok(());
                         }
                     }
@@ -1084,20 +1282,18 @@ pub fn verify_file(path: &Path, expected_sha1: Option<&str>, expected_size: u64)
             }
 
             let actual = compute_sha1(path)?;
-            if actual != expected_clean {
+            if !actual.eq_ignore_ascii_case(expected_trimmed) {
                 return Err(NetError::HashMismatch {
                     path: path.display().to_string(),
-                    expected: expected_clean,
+                    expected: expected_trimmed.to_ascii_lowercase(),
                     actual,
                 });
             }
             if mtime_ns > 0 {
                 if let Ok(mut guard) = verification_cache().lock() {
-                    guard.insert(cache_key, actual);
+                    guard.insert(path.to_path_buf(), (file_len, mtime_ns, actual));
                 }
-                if VERIFICATION_CACHE_DIRTY.fetch_add(1, Ordering::Relaxed) >= 128 {
-                    flush_persistent_verification_cache();
-                }
+                maybe_trigger_background_cache_flush();
             }
         }
     }
@@ -1121,23 +1317,32 @@ fn segment_path_for(part_path: &Path, idx: usize) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn cleanup_segment_files(part_path: &Path, segments: usize) {
+async fn cleanup_segment_files_async(part_path: &Path, segments: usize) {
     for idx in 0..segments {
-        let _ = fs::remove_file(segment_path_for(part_path, idx));
+        let _ = tokio::fs::remove_file(segment_path_for(part_path, idx)).await;
     }
 }
 
-fn combine_segment_files(seg_paths: &[PathBuf], dest_part: &Path) -> io::Result<()> {
+fn combine_segment_files(seg_paths: &[PathBuf], dest_part: &Path) -> io::Result<String> {
     let out = File::create(dest_part)?;
     let mut writer = io::BufWriter::with_capacity(DISK_BUF_BYTES, out);
+    let mut hasher = Sha1::new();
+    let mut buf = [0u8; 64 * 1024];
     for seg in seg_paths {
-        let mut reader = io::BufReader::with_capacity(DISK_BUF_BYTES, File::open(seg)?);
-        io::copy(&mut reader, &mut writer)?;
+        let mut reader = File::open(seg)?;
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            io::Write::write_all(&mut writer, &buf[..n])?;
+        }
         drop(reader);
         let _ = fs::remove_file(seg);
     }
     io::Write::flush(&mut writer)?;
-    Ok(())
+    Ok(hex_encode(&hasher.finalize()))
 }
 
 fn etag_sidecar_path(cache_path: &Path) -> PathBuf {
@@ -1151,24 +1356,27 @@ fn write_text_atomic(dest: &Path, content: &str) -> io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     let tmp = part_path_for(dest);
-    fs::write(&tmp, content.as_bytes())?;
-    let _ = fs::remove_file(dest);
-    fs::rename(&tmp, dest)
+    if let Err(err) = fs::write(&tmp, content.as_bytes()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn is_permanent_download_error(err: &NetError) -> bool {
     matches!(err, NetError::DownloadFailed { reason, .. } if reason.contains("(non-retryable)"))
 }
 
-fn rename_with_retry(from: &Path, to: &Path) -> Result<()> {
+async fn rename_with_retry_async(from: &Path, to: &Path) -> Result<()> {
     for attempt in 0..=5 {
-        if to.exists() {
-            let _ = fs::remove_file(to);
-        }
-        match fs::rename(from, to) {
+        match tokio::fs::rename(from, to).await {
             Ok(()) => return Ok(()),
             Err(err) if attempt < 5 && err.kind() == io::ErrorKind::PermissionDenied => {
-                std::thread::sleep(Duration::from_millis(25 * (attempt as u64 + 1)));
+                sleep(Duration::from_millis(25 * (attempt as u64 + 1))).await;
             }
             Err(source) => {
                 return Err(NetError::Io {
@@ -1196,8 +1404,11 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    static TEST_CACHE_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn verify_file_allows_zero_expected_size_and_checks_sha1() {
+        let _lock = TEST_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempdir().unwrap();
         let path = dir.path().join("sample.jar");
         fs::write(&path, b"hello world").unwrap();
@@ -1225,6 +1436,7 @@ mod tests {
 
     #[test]
     fn persistent_verification_cache_roundtrips_to_disk() {
+        let _lock = TEST_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempdir().unwrap();
         let sample = dir.path().join("asset.dat");
         let cache_file = dir.path().join("verify.json");
@@ -1241,7 +1453,69 @@ mod tests {
         }
         init_persistent_verification_cache(&cache_file);
         if let Ok(guard) = verification_cache().lock() {
-            assert!(guard.values().any(|v| v == sha1));
+            assert!(guard.values().any(|(_, _, v)| v == sha1));
+        }
+    }
+
+    #[test]
+    fn verification_cache_skips_part_entries_and_overwrites_same_path() {
+        let _lock = TEST_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("mod.jar");
+        let part = dir.path().join("mod.jar.1-1.part");
+        let cache_file = dir.path().join("verify-clean.json");
+        fs::write(&target, b"hello world").unwrap();
+        let old_sha1 = "2aae6c35c94fcfb415dbe95f408b9ce91ee846ed";
+
+        // Simulate legacy persisted cache containing a polluted `.part` entry.
+        let seeded = vec![
+            PersistedVerifyEntry {
+                path: part.to_string_lossy().to_string(),
+                size: 11,
+                mtime_ns: 123,
+                sha1: old_sha1.to_string(),
+            },
+            PersistedVerifyEntry {
+                path: target.to_string_lossy().to_string(),
+                size: 11,
+                mtime_ns: 123,
+                sha1: old_sha1.to_string(),
+            },
+        ];
+        fs::write(&cache_file, serde_json::to_string(&seeded).unwrap()).unwrap();
+
+        if let Ok(mut guard) = verification_cache().lock() {
+            guard.clear();
+        }
+        init_persistent_verification_cache(&cache_file);
+        if let Ok(guard) = verification_cache().lock() {
+            assert!(!guard.contains_key(&part));
+            assert!(guard.contains_key(&target));
+        }
+
+        // Overwrite with new content and verify the path entry updates in-place without duplicates.
+        fs::write(&target, b"updated bytes").unwrap();
+        let new_sha1 = compute_sha1(&target).unwrap();
+        assert!(verify_file(&target, Some(&new_sha1), 13).is_ok());
+        if let Ok(guard) = verification_cache().lock() {
+            let matching = guard.keys().filter(|k| *k == &target).count();
+            assert_eq!(matching, 1);
+            assert_eq!(guard.get(&target).map(|(_, _, h)| h.as_str()), Some(new_sha1.as_str()));
+        }
+    }
+
+    #[test]
+    fn verify_file_uncached_does_not_pollute_cache() {
+        let _lock = TEST_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempdir().unwrap();
+        let part = dir.path().join("download.1-99.part");
+        fs::write(&part, b"hello world").unwrap();
+        let sha1 = "2aae6c35c94fcfb415dbe95f408b9ce91ee846ed";
+
+        let res = verify_file_uncached(&part, Some(sha1), 11).unwrap();
+        assert_eq!(res.as_deref(), Some(sha1));
+        if let Ok(guard) = verification_cache().lock() {
+            assert!(!guard.contains_key(&part));
         }
     }
 }
