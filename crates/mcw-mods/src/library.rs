@@ -1,5 +1,5 @@
 use crate::content::{ContentKind, ContentPackManager};
-use crate::manager::ModManager;
+use crate::scanner::ModScanner;
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -112,12 +112,14 @@ impl InstalledContentLibrary {
         let provenance = Self::load_mod_provenance_providers(instance_dir);
         let mut items = Vec::new();
 
-        // 1. Mods
+        // 1. Mods (using on-disk metadata cache to avoid re-parsing unchanged JARs)
         let mods_dir = mc_dir.join("mods");
-        for m in ModManager::new(&mods_dir).list() {
+        let mods_cache_file = instance_dir.join(".mcw").join("mods-cache.json");
+        for m in ModScanner::scan_dir_cached(&mods_dir, &mods_cache_file) {
             let key = m.file_name.to_ascii_lowercase();
+            let prov_key = key.trim_end_matches(".disabled");
             let provider = provenance
-                .get(&key)
+                .get(prov_key)
                 .cloned()
                 .unwrap_or_else(|| "local".to_string());
             let item_id = format!("mod:{provider}:{key}");
@@ -156,7 +158,7 @@ impl InstalledContentLibrary {
                 "shaderpacks",
             ),
         ] {
-            for p in ContentPackManager::list(&mc_dir, kind) {
+            for p in ContentPackManager::list_metadata(&mc_dir, kind) {
                 let item_id = format!(
                     "{}:{}:{}",
                     out_kind.as_str(),
@@ -252,13 +254,15 @@ impl InstalledContentLibrary {
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
             return map;
         };
-        if let Some(entries) = val.get("files").and_then(|v| v.as_array()) {
-            for e in entries {
+        // Rust ModProvenanceRegistry format: { "mods": { "<provider>:<project_id>": { "file_name": ..., "provider": ... } } }
+        if let Some(mods_obj) = val.get("mods").and_then(|v| v.as_object()) {
+            for e in mods_obj.values() {
                 let fname = e
-                    .get("fileName")
-                    .or_else(|| e.get("file_name"))
+                    .get("file_name")
+                    .or_else(|| e.get("fileName"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
+                    .trim_end_matches(".disabled")
                     .to_ascii_lowercase();
                 let provider = e
                     .get("provider")
@@ -267,6 +271,26 @@ impl InstalledContentLibrary {
                     .to_string();
                 if !fname.is_empty() {
                     map.insert(fname, provider);
+                }
+            }
+        }
+        // Legacy Python format: { "files": [ { "fileName": ..., "provider": ... } ] }
+        if let Some(entries) = val.get("files").and_then(|v| v.as_array()) {
+            for e in entries {
+                let fname = e
+                    .get("fileName")
+                    .or_else(|| e.get("file_name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim_end_matches(".disabled")
+                    .to_ascii_lowercase();
+                let provider = e
+                    .get("provider")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("local")
+                    .to_string();
+                if !fname.is_empty() {
+                    map.entry(fname).or_insert(provider);
                 }
             }
         }
@@ -325,5 +349,38 @@ mod tests {
             .unwrap();
         assert!(mod_item2.pinned);
         assert!(mod_item2.ignored_update);
+    }
+
+    #[test]
+    fn resolves_rust_mod_provenance_providers_in_library_scan() {
+        let dir = tempdir().unwrap();
+        let inst_dir = dir.path().join("demo");
+        let mc_dir = inst_dir.join(".minecraft");
+        fs::create_dir_all(mc_dir.join("mods")).unwrap();
+        fs::create_dir_all(inst_dir.join(".mcw")).unwrap();
+
+        let mod_path = mc_dir.join("mods").join("sodium.jar");
+        {
+            let f = fs::File::create(&mod_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("fabric.mod.json", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(br#"{"id":"sodium","name":"Sodium","version":"0.6.0"}"#)
+                .unwrap();
+            zw.finish().unwrap();
+        }
+        fs::write(
+            inst_dir.join(".mcw").join("mod-provenance.json"),
+            r#"{"mods":{"modrinth:AANobbMI":{"project_id":"AANobbMI","provider":"modrinth","title":"Sodium","file_name":"sodium.jar","version_id":"v1","version_number":"0.6.0"}}}"#,
+        )
+        .unwrap();
+
+        let items = InstalledContentLibrary::scan(&inst_dir, "demo");
+        let sodium = items
+            .iter()
+            .find(|i| i.kind == InstalledContentKind::Mod && i.file_name == "sodium.jar")
+            .unwrap();
+        assert_eq!(sodium.provider, "modrinth");
+        assert_eq!(sodium.item_id, "mod:modrinth:sodium.jar");
     }
 }
