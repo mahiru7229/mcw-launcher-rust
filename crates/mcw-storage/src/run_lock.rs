@@ -137,10 +137,7 @@ impl InstanceRunLock {
 
     pub fn inspect(paths: &LauncherPaths, instance_id: &str) -> Option<RunningInstanceInfo> {
         let lock_path = Self::lock_path_for(paths, instance_id);
-        if !Self::is_lock_file_active(&lock_path) {
-            return None;
-        }
-        Self::read_info(&lock_path)
+        Self::inspect_lock_file(&lock_path)
     }
 
     /// Reconcile and remove stale `.lock` files whose owning launcher/game process has exited.
@@ -172,6 +169,36 @@ impl InstanceRunLock {
         serde_json::from_str(&raw).ok()
     }
 
+    fn inspect_lock_file(lock_path: &Path) -> Option<RunningInstanceInfo> {
+        let meta = fs::metadata(lock_path).ok()?;
+        let age_secs = meta
+            .modified()
+            .ok()
+            .and_then(|m| SystemTime::now().duration_since(m).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let info = Self::read_info(lock_path)?;
+        Self::is_info_active(&info, age_secs).then_some(info)
+    }
+
+    fn is_info_active(info: &RunningInstanceInfo, age_secs: u64) -> bool {
+        match info.state {
+            LockState::Preparing => {
+                if age_secs > PREPARING_TIMEOUT_SECS {
+                    return false;
+                }
+                is_pid_alive(info.launcher_pid)
+            }
+            LockState::Running => {
+                if let Some(mc_pid) = info.minecraft_pid {
+                    is_pid_alive(mc_pid)
+                } else {
+                    is_pid_alive(info.launcher_pid)
+                }
+            }
+        }
+    }
+
     fn is_lock_file_active(lock_path: &Path) -> bool {
         let Ok(meta) = fs::metadata(lock_path) else {
             return false;
@@ -188,21 +215,7 @@ impl InstanceRunLock {
             return age_secs < MALFORMED_GRACE_SECS;
         };
 
-        match info.state {
-            LockState::Preparing => {
-                if age_secs > PREPARING_TIMEOUT_SECS {
-                    return false;
-                }
-                is_pid_alive(info.launcher_pid)
-            }
-            LockState::Running => {
-                if let Some(mc_pid) = info.minecraft_pid {
-                    is_pid_alive(mc_pid)
-                } else {
-                    is_pid_alive(info.launcher_pid)
-                }
-            }
-        }
+        Self::is_info_active(&info, age_secs)
     }
 }
 
@@ -228,17 +241,25 @@ fn is_pid_alive(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        // Fast check without spawning PowerShell: use OpenProcess? Without windows-rs in storage,
-        // check `tasklist /FI "PID eq <pid>" /NH` or treat current process as alive.
-        // We keep storage lightweight; ProcessSupervisor in mcw-runtime will use Win32 APIs directly.
-        std::process::Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .output()
-            .map(|out| {
-                let text = String::from_utf8_lossy(&out.stdout);
-                text.contains(&format!("\"{pid}\""))
-            })
-            .unwrap_or(true)
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        const ERROR_ACCESS_DENIED: u32 = 5;
+        extern "system" {
+            fn OpenProcess(access: u32, inherit_handle: i32, pid: u32) -> *mut core::ffi::c_void;
+            fn GetExitCodeProcess(process: *mut core::ffi::c_void, exit_code: *mut u32) -> i32;
+            fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+            fn GetLastError() -> u32;
+        }
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return GetLastError() == ERROR_ACCESS_DENIED;
+            }
+            let mut exit_code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut exit_code);
+            CloseHandle(handle);
+            ok != 0 && exit_code == STILL_ACTIVE
+        }
     }
     #[cfg(not(windows))]
     {
@@ -272,5 +293,12 @@ mod tests {
         // Dropped -> released
         assert!(!InstanceRunLock::is_running(&paths, "survival"));
         assert!(InstanceRunLock::acquire(&paths, "survival").is_ok());
+    }
+
+    #[test]
+    fn pid_liveness_checks_current_zero_and_nonexistent() {
+        assert!(is_pid_alive(std::process::id()));
+        assert!(!is_pid_alive(0));
+        assert!(!is_pid_alive(u32::MAX));
     }
 }
