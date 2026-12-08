@@ -514,22 +514,22 @@ impl McwApp {
 
     pub(crate) fn ensure_instance_icon(&mut self, inst: &Instance, ctx: &egui::Context) {
         let key = format!("{}|{}", inst.instance_id, inst.icon);
-        if self.instance_icon_textures.contains_key(&key) {
+        if self.instance_icon_textures.contains_key(&key)
+            || !self.instance_icons_loading.insert(key.clone())
+        {
             return;
         }
-        let store = InstanceStore::new(&self.paths);
-        let tex = store.resolve_instance_icon_path(inst).and_then(|path| {
-            let bytes = std::fs::read(&path).ok()?;
-            let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
-            let size = [img.width() as usize, img.height() as usize];
-            let color_img = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
-            Some(ctx.load_texture(
-                format!("inst_icon:{key}"),
-                color_img,
-                egui::TextureOptions::LINEAR,
-            ))
+        let paths = self.paths.clone();
+        let inst_owned = inst.clone();
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+        self.runtime.spawn_blocking(move || {
+            let decoded = InstanceStore::new(&paths)
+                .resolve_instance_icon_path(&inst_owned)
+                .and_then(|path| crate::app::controllers::decode_image_file_rgba(&path, None));
+            let _ = tx.send(AppEvent::InstanceIconLoaded { key, decoded });
+            ctx_c.request_repaint();
         });
-        self.instance_icon_textures.insert(key, tex);
     }
 
     pub(crate) fn render_instance_icon(&self, ui: &mut egui::Ui, inst: &Instance, size: f32) {

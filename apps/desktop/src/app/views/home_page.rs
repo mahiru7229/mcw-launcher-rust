@@ -1205,7 +1205,7 @@ impl McwApp {
                                 self.open_manual_downloads_for(&inst.instance_id, ctx);
                             }
                             if ui.button("Scan Now").clicked() {
-                                self.run_manual_downloads_scan(&inst.instance_id, true);
+                                self.run_manual_downloads_scan(&inst.instance_id, true, ctx);
                             }
                         });
                     });

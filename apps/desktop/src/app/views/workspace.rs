@@ -1708,6 +1708,8 @@ impl McwApp {
                 .unwrap_or("")
                 .to_string();
             self.screenshot_preview_path = Some(path);
+            self.screenshot_preview_loading = None;
+            self.screenshot_preview_failed = None;
             self.screenshot_preview_texture = None;
         }
         if let Some(path) = delete_path {
@@ -1731,7 +1733,6 @@ impl McwApp {
         inst: &Instance,
     ) {
         let p = self.palette;
-        let mc_dir = self.paths.minecraft_dir(&inst.instance_id);
         let log_file = self
             .paths
             .logs_root
@@ -1802,35 +1803,7 @@ impl McwApp {
                     "Zip Archive (*.zip)|*.zip|All Files (*.*)|*.*",
                     &default_name,
                 ) {
-                    let live_lines: Vec<String> = self
-                        .instance_logs
-                        .get(&inst.instance_id)
-                        .map(|v| v.iter().map(|l| l.line.text.clone()).collect())
-                        .unwrap_or_default();
-                    match DiagnosticsExporter::export_bundle(
-                        &mc_dir,
-                        &inst.name,
-                        &inst.version_id,
-                        &inst.mod_loader.name,
-                        self.pc_ram_mb,
-                        &self.java_installations,
-                        &live_lines,
-                        &out_zip,
-                    ) {
-                        Ok(path) => {
-                            self.notice_banner = Some((
-                                format!(
-                                    "Exported sanitized diagnostic bundle to {}",
-                                    path.display()
-                                ),
-                                false,
-                            ));
-                        }
-                        Err(e) => {
-                            self.notice_banner =
-                                Some((format!("Failed to export diagnostic bundle: {e}"), true));
-                        }
-                    }
+                    self.start_export_diagnostics_bundle(inst, out_zip, ctx);
                 }
             }
             let upload_label = if self.uploading_mclogs {

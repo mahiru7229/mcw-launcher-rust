@@ -177,7 +177,6 @@ impl McwApp {
                             self.instance_logs
                                 .insert(inst.instance_id.clone(), VecDeque::new());
                         }
-                        let mc_dir = self.paths.minecraft_dir(&inst.instance_id);
                         let log_file = self
                             .paths
                             .logs_root
@@ -244,37 +243,7 @@ impl McwApp {
                                 "Zip Archive (*.zip)|*.zip|All Files (*.*)|*.*",
                                 &default_name,
                             ) {
-                                let live_lines: Vec<String> = self
-                                    .instance_logs
-                                    .get(&inst.instance_id)
-                                    .map(|v| v.iter().map(|l| l.line.text.clone()).collect())
-                                    .unwrap_or_default();
-                                match DiagnosticsExporter::export_bundle(
-                                    &mc_dir,
-                                    &inst.name,
-                                    &inst.version_id,
-                                    &inst.mod_loader.name,
-                                    self.pc_ram_mb,
-                                    &self.java_installations,
-                                    &live_lines,
-                                    &out_zip,
-                                ) {
-                                    Ok(path) => {
-                                        self.notice_banner = Some((
-                                            format!(
-                                                "Exported diagnostic bundle to {}",
-                                                path.display()
-                                            ),
-                                            false,
-                                        ));
-                                    }
-                                    Err(e) => {
-                                        self.notice_banner = Some((
-                                            format!("Failed to export diagnostics: {e}"),
-                                            true,
-                                        ));
-                                    }
-                                }
+                                self.start_export_diagnostics_bundle(&inst, out_zip, ctx);
                             }
                         }
                     }

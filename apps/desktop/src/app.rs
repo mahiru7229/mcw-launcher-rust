@@ -329,6 +329,7 @@ pub struct McwApp {
     export_checked_paths: HashSet<String>,
     export_tree_expanded_dirs: HashSet<String>,
     export_tree_key: Option<(String, String, bool)>,
+    export_tree_loading_key: Option<(String, String, bool)>,
     last_connectivity_check_at: Instant,
     changelog_markdown: String,
     changelog_refreshing: bool,
@@ -344,6 +345,7 @@ pub struct McwApp {
     manual_auto_scan: bool,
     last_manual_scan_at: Option<Instant>,
     manual_scan_status: HashMap<String, String>,
+    manual_downloads_scanning: HashSet<String>,
 
     // Launcher Settings in-app modal
     show_launcher_settings: bool,
@@ -441,7 +443,9 @@ pub struct McwApp {
 
     // Local instance icon texture cache (keyed by "<instance_id>|<icon>")
     instance_icon_textures: HashMap<String, Option<egui::TextureHandle>>,
+    instance_icons_loading: HashSet<String>,
     world_icon_textures: HashMap<PathBuf, Option<egui::TextureHandle>>,
+    world_icons_loading: HashSet<PathBuf>,
     pack_icon_textures: HashMap<PathBuf, Option<egui::TextureHandle>>,
     checking_pack_updates: bool,
     pack_update_candidates: Vec<ContentPackUpdateCandidate>,
@@ -451,6 +455,8 @@ pub struct McwApp {
     screenshot_thumb_lru: Vec<PathBuf>,
     last_visible_screenshot_count: usize,
     screenshot_preview_path: Option<PathBuf>,
+    screenshot_preview_loading: Option<PathBuf>,
+    screenshot_preview_failed: Option<PathBuf>,
     screenshot_preview_texture: Option<(PathBuf, egui::TextureHandle)>,
     screenshot_preview_rename_input: String,
     gallery_preview_url: Option<String>,
@@ -910,6 +916,7 @@ impl McwApp {
             export_checked_paths: HashSet::new(),
             export_tree_expanded_dirs: HashSet::new(),
             export_tree_key: None,
+            export_tree_loading_key: None,
             last_connectivity_check_at: Instant::now(),
             changelog_markdown: String::new(),
             changelog_refreshing: false,
@@ -923,6 +930,7 @@ impl McwApp {
             manual_auto_scan: true,
             last_manual_scan_at: None,
             manual_scan_status: HashMap::new(),
+            manual_downloads_scanning: HashSet::new(),
             show_launcher_settings: false,
             launcher_settings_tab: LauncherSettingsTab::General,
             show_rename_modal: false,
@@ -1006,7 +1014,9 @@ impl McwApp {
             modpack_update_confirm_candidate: None,
             pending_backup_before_modpack_update: None,
             instance_icon_textures: HashMap::new(),
+            instance_icons_loading: HashSet::new(),
             world_icon_textures: HashMap::new(),
+            world_icons_loading: HashSet::new(),
             pack_icon_textures: HashMap::new(),
             checking_pack_updates: false,
             pack_update_candidates: Vec::new(),
@@ -1016,6 +1026,8 @@ impl McwApp {
             screenshot_thumb_lru: Vec::new(),
             last_visible_screenshot_count: 0,
             screenshot_preview_path: None,
+            screenshot_preview_loading: None,
+            screenshot_preview_failed: None,
             screenshot_preview_texture: None,
             screenshot_preview_rename_input: String::new(),
             gallery_preview_url: None,
@@ -1564,7 +1576,7 @@ impl eframe::App for McwApp {
             if due {
                 let ids = self.open_manual_modals.clone();
                 for inst_id in ids {
-                    self.run_manual_downloads_scan(&inst_id, false);
+                    self.run_manual_downloads_scan(&inst_id, false, ctx);
                 }
             }
             ctx.request_repaint_after(Duration::from_secs(2));

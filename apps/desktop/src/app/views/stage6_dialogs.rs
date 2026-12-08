@@ -1163,33 +1163,7 @@ impl McwApp {
                     "ZIP archive (*.zip)|*.zip|All Files (*.*)|*.*",
                     &format!("{}-diagnostics.zip", inst.instance_id),
                 ) {
-                    let live: Vec<String> = self
-                        .instance_logs
-                        .get(&inst.instance_id)
-                        .map(|v| v.iter().map(|l| l.line.text.clone()).collect())
-                        .unwrap_or_default();
-                    let mc_dir = self.paths.minecraft_dir(&inst.instance_id);
-                    match DiagnosticsExporter::export_bundle(
-                        &mc_dir,
-                        &inst.name,
-                        &inst.version_id,
-                        &inst.mod_loader.name,
-                        self.pc_ram_mb,
-                        &self.java_installations,
-                        &live,
-                        &dest,
-                    ) {
-                        Ok(path) => {
-                            self.notice_banner = Some((
-                                format!("Exported diagnostics bundle to {}", path.display()),
-                                false,
-                            ));
-                        }
-                        Err(e) => {
-                            self.notice_banner =
-                                Some((format!("Failed to export diagnostics: {e}"), true));
-                        }
-                    }
+                    self.start_export_diagnostics_bundle(&inst, dest, ctx);
                 }
             } else {
                 self.notice_banner = Some((

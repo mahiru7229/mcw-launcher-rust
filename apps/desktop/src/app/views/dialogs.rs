@@ -779,22 +779,38 @@ impl McwApp {
                                     mode_key.to_string(),
                                     effective_saves,
                                 );
-                                if self.export_tree_key.as_ref() != Some(&expected_tree_key) {
-                                    self.export_tree_entries =
-                                        ModpackInstaller::scan_export_candidates(
-                                            &self.paths,
-                                            &inst.instance_id,
-                                            effective_mode,
-                                            effective_saves,
-                                        );
-                                    self.export_checked_paths = self
-                                        .export_tree_entries
-                                        .iter()
-                                        .filter(|e| e.default_included)
-                                        .map(|e| e.rel_path.clone())
-                                        .collect();
-                                    self.export_tree_key = Some(expected_tree_key);
-                                }
+                                let export_tree_loading = self.export_tree_key.as_ref()
+                                    != Some(&expected_tree_key)
+                                    && {
+                                        if self.export_tree_loading_key.as_ref()
+                                            != Some(&expected_tree_key)
+                                        {
+                                            self.export_tree_loading_key =
+                                                Some(expected_tree_key.clone());
+                                            self.export_tree_entries.clear();
+                                            self.export_checked_paths.clear();
+                                            let paths = self.paths.clone();
+                                            let inst_id = inst.instance_id.clone();
+                                            let scan_key = expected_tree_key.clone();
+                                            let tx = self.tx.clone();
+                                            let ctx_c = ctx.clone();
+                                            self.runtime.spawn_blocking(move || {
+                                                let entries =
+                                                    ModpackInstaller::scan_export_candidates(
+                                                        &paths,
+                                                        &inst_id,
+                                                        effective_mode,
+                                                        effective_saves,
+                                                    );
+                                                let _ = tx.send(AppEvent::ExportCandidatesScanned {
+                                                    key: scan_key,
+                                                    entries,
+                                                });
+                                                ctx_c.request_repaint();
+                                            });
+                                        }
+                                        true
+                                    };
 
                                 let top_entries: Vec<ExportTreeEntry> = self
                                     .export_tree_entries
@@ -851,7 +867,13 @@ impl McwApp {
                                         }
                                     });
                                     ui.add_space(4.0);
-                                    if top_entries.is_empty() {
+                                    if export_tree_loading && top_entries.is_empty() {
+                                        ui.label(
+                                            RichText::new("Scanning instance files...")
+                                                .size(11.0)
+                                                .color(p.text_muted),
+                                        );
+                                    } else if top_entries.is_empty() {
                                         ui.label(
                                             RichText::new("No files found in .minecraft/.")
                                                 .size(11.0)
@@ -2865,7 +2887,7 @@ impl McwApp {
         }
 
         for id in to_scan {
-            self.run_manual_downloads_scan(&id, true);
+            self.run_manual_downloads_scan(&id, true, ctx);
         }
         for id in to_close {
             self.open_manual_modals.retain(|open_id| open_id != &id);
@@ -4928,30 +4950,29 @@ impl McwApp {
         let Some(path) = self.screenshot_preview_path.clone() else {
             return;
         };
-        if !path.is_file() {
-            self.screenshot_preview_path = None;
-            self.screenshot_preview_texture = None;
-            return;
-        }
-        let needs_load = self
+        let has_tex = self
             .screenshot_preview_texture
             .as_ref()
-            .is_none_or(|(p, _)| p != &path);
-        if needs_load {
-            if let Ok(bytes) = std::fs::read(&path) {
-                if let Ok(img) = image::load_from_memory(&bytes) {
-                    let rgba = img.to_rgba8();
-                    let size = [rgba.width() as usize, rgba.height() as usize];
-                    let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                    let tex = ctx.load_texture(
-                        format!("mcw_shot_preview_{}", path.display()),
-                        color_img,
-                        egui::TextureOptions::LINEAR,
-                    );
-                    self.screenshot_preview_texture = Some((path.clone(), tex));
-                }
-            }
+            .is_some_and(|(p, _)| p == &path);
+        let is_failed = self.screenshot_preview_failed.as_ref() == Some(&path);
+        if !has_tex
+            && !is_failed
+            && self.screenshot_preview_loading.as_ref() != Some(&path)
+        {
+            self.screenshot_preview_loading = Some(path.clone());
+            let path_owned = path.clone();
+            let tx = self.tx.clone();
+            let ctx_c = ctx.clone();
+            self.runtime.spawn_blocking(move || {
+                let decoded = crate::app::controllers::decode_image_file_rgba(&path_owned, None);
+                let _ = tx.send(AppEvent::ScreenshotPreviewLoaded {
+                    path: path_owned,
+                    decoded,
+                });
+                ctx_c.request_repaint();
+            });
         }
+        let is_loading = !has_tex && self.screenshot_preview_loading.as_ref() == Some(&path);
 
         let p = self.palette;
         let notice = self.modal_notice_for("mcw_modal_screenshot_preview");
@@ -4987,6 +5008,8 @@ impl McwApp {
                             );
                         },
                     );
+                } else if is_loading {
+                    ui.label(RichText::new("Loading preview...").color(p.text_muted));
                 } else {
                     ui.label(RichText::new("Unable to decode image preview.").color(p.warning));
                 }
@@ -5024,6 +5047,8 @@ impl McwApp {
         }
         if !keep_open || close {
             self.screenshot_preview_path = None;
+            self.screenshot_preview_loading = None;
+            self.screenshot_preview_failed = None;
             self.screenshot_preview_texture = None;
             return;
         }
@@ -5032,6 +5057,8 @@ impl McwApp {
             match ScreenshotManager::rename_screenshot(&path, &candidate) {
                 Ok(new_path) => {
                     self.screenshot_preview_path = Some(new_path.clone());
+                    self.screenshot_preview_loading = None;
+                    self.screenshot_preview_failed = None;
                     self.screenshot_preview_texture = None;
                     if let Some(inst_id) = self.selected_instance_id.clone() {
                         self.screenshots_cache.remove(&inst_id);
@@ -5056,6 +5083,8 @@ impl McwApp {
             match ScreenshotManager::delete_screenshot(&path) {
                 Ok(()) => {
                     self.screenshot_preview_path = None;
+                    self.screenshot_preview_loading = None;
+                    self.screenshot_preview_failed = None;
                     self.screenshot_preview_texture = None;
                     if let Some(inst_id) = self.selected_instance_id.clone() {
                         self.screenshots_cache.remove(&inst_id);

@@ -302,81 +302,51 @@ impl McwApp {
         }
     }
 
-    pub(crate) fn run_manual_downloads_scan(&mut self, inst_id: &str, manual_trigger: bool) {
-        let current_items = self
+    pub(crate) fn run_manual_downloads_scan(
+        &mut self,
+        inst_id: &str,
+        manual_trigger: bool,
+        ctx: &egui::Context,
+    ) {
+        if !self.manual_downloads_scanning.insert(inst_id.to_string()) {
+            return;
+        }
+        let cached_items = self
             .manual_downloads_cache
             .get(inst_id)
             .cloned()
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| {
-                ModpackInstaller::load_pending_manual_downloads(&self.paths, inst_id)
-            });
-        if current_items.is_empty() {
-            self.pending_manual_counts.remove(inst_id);
-            self.manual_downloads_cache.remove(inst_id);
-            self.open_manual_modals.retain(|id| id != inst_id);
-            return;
-        }
-
+            .filter(|v| !v.is_empty());
         let dl_dir = PathBuf::from(self.manual_downloads_dir_input.trim());
         self.last_manual_scan_at = Some(Instant::now());
 
-        match ModpackInstaller::scan_and_import_manual_downloads(
-            &self.paths,
-            inst_id,
-            &current_items,
-            &dl_dir,
-        ) {
-            Ok((resolved, remaining)) => {
-                if remaining.is_empty() {
-                    self.pending_manual_counts.remove(inst_id);
-                    self.manual_downloads_cache.remove(inst_id);
-                    self.open_manual_modals.retain(|id| id != inst_id);
-                } else {
-                    self.pending_manual_counts
-                        .insert(inst_id.to_string(), remaining.len());
-                    self.manual_downloads_cache
-                        .insert(inst_id.to_string(), remaining.clone());
-                }
+        let paths = self.paths.clone();
+        let inst_id_owned = inst_id.to_string();
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
 
-                if resolved > 0 {
-                    self.mods_cache.remove(inst_id);
-                    if self.selected_instance_id.as_deref() == Some(inst_id) {
-                        self.sync_selected_from_cache();
-                    }
-                    let msg = if remaining.is_empty() {
-                        format!(
-                            "Imported {resolved} mod(s) for '{inst_id}'. All manual downloads complete - modpack is ready!"
-                        )
-                    } else {
-                        format!(
-                            "Imported {resolved} mod(s) ({} remaining).",
-                            remaining.len()
-                        )
-                    };
-                    self.manual_scan_status
-                        .insert(inst_id.to_string(), msg.clone());
-                    self.notice_banner = Some((msg, false));
-                } else if manual_trigger {
-                    let msg = format!(
-                        "No new matching .jar files found in {} ({} still missing).",
-                        dl_dir.display(),
-                        remaining.len()
-                    );
-                    self.manual_scan_status
-                        .insert(inst_id.to_string(), msg.clone());
-                    self.notice_banner = Some((msg, false));
-                }
-            }
-            Err(e) => {
-                let msg = format!("Scan Downloads failed: {e}");
-                self.manual_scan_status
-                    .insert(inst_id.to_string(), msg.clone());
-                if manual_trigger {
-                    self.notice_banner = Some((msg, true));
-                }
-            }
-        }
+        self.runtime.spawn_blocking(move || {
+            let current_items = cached_items.unwrap_or_else(|| {
+                ModpackInstaller::load_pending_manual_downloads(&paths, &inst_id_owned)
+            });
+            let result = if current_items.is_empty() {
+                Ok((0, Vec::new()))
+            } else {
+                ModpackInstaller::scan_and_import_manual_downloads(
+                    &paths,
+                    &inst_id_owned,
+                    &current_items,
+                    &dl_dir,
+                )
+                .map_err(|e| e.to_string())
+            };
+            let _ = tx.send(AppEvent::ManualDownloadsScanned {
+                instance_id: inst_id_owned,
+                manual_trigger,
+                dl_dir,
+                result,
+            });
+            ctx_c.request_repaint();
+        });
     }
 
     /// Lightweight, instantaneous instance switch: NEVER scans `mods/` JARs or `backups/` on disk.
@@ -5225,6 +5195,138 @@ impl McwApp {
                         self.skin_preview_dirty = true;
                     }
                 }
+                AppEvent::DiagnosticsExportFinished(res) => match res {
+                    Ok(path) => {
+                        self.notice_banner = Some((
+                            format!(
+                                "Exported sanitized diagnostic bundle to {}",
+                                path.display()
+                            ),
+                            false,
+                        ));
+                    }
+                    Err(e) => {
+                        self.notice_banner =
+                            Some((format!("Failed to export diagnostic bundle: {e}"), true));
+                    }
+                },
+                AppEvent::InstanceIconLoaded { key, decoded } => {
+                    self.instance_icons_loading.remove(&key);
+                    let tex = decoded.map(|(size, rgba)| {
+                        let color_img = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
+                        ctx.load_texture(
+                            format!("inst_icon:{key}"),
+                            color_img,
+                            egui::TextureOptions::LINEAR,
+                        )
+                    });
+                    self.instance_icon_textures.insert(key, tex);
+                }
+                AppEvent::WorldIconLoaded { path, decoded } => {
+                    self.world_icons_loading.remove(&path);
+                    let tex = decoded.map(|(size, rgba)| {
+                        let color_img = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
+                        ctx.load_texture(
+                            format!("world_icon_{}", path.display()),
+                            color_img,
+                            egui::TextureOptions::LINEAR,
+                        )
+                    });
+                    self.world_icon_textures.insert(path, tex);
+                }
+                AppEvent::ScreenshotPreviewLoaded { path, decoded } => {
+                    if self.screenshot_preview_loading.as_ref() == Some(&path) {
+                        self.screenshot_preview_loading = None;
+                    }
+                    if self.screenshot_preview_path.as_ref() == Some(&path) {
+                        if let Some((size, rgba)) = decoded {
+                            let color_img = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
+                            let tex = ctx.load_texture(
+                                format!("mcw_shot_preview_{}", path.display()),
+                                color_img,
+                                egui::TextureOptions::LINEAR,
+                            );
+                            self.screenshot_preview_failed = None;
+                            self.screenshot_preview_texture = Some((path, tex));
+                        } else {
+                            self.screenshot_preview_texture = None;
+                            self.screenshot_preview_failed = Some(path);
+                        }
+                    }
+                }
+                AppEvent::ManualDownloadsScanned {
+                    instance_id,
+                    manual_trigger,
+                    dl_dir,
+                    result,
+                } => {
+                    self.manual_downloads_scanning.remove(&instance_id);
+                    match result {
+                        Ok((resolved, remaining)) => {
+                            if remaining.is_empty() {
+                                self.pending_manual_counts.remove(&instance_id);
+                                self.manual_downloads_cache.remove(&instance_id);
+                                self.open_manual_modals.retain(|id| id != &instance_id);
+                            } else {
+                                self.pending_manual_counts
+                                    .insert(instance_id.clone(), remaining.len());
+                                self.manual_downloads_cache
+                                    .insert(instance_id.clone(), remaining.clone());
+                            }
+
+                            if resolved > 0 {
+                                self.mods_cache.remove(&instance_id);
+                                self.invalidate_instance_ui_caches(&instance_id);
+                                if self.selected_instance_id.as_deref() == Some(instance_id.as_str())
+                                {
+                                    self.sync_selected_from_cache();
+                                }
+                                let msg = if remaining.is_empty() {
+                                    format!(
+                                        "Imported {resolved} mod(s) for '{instance_id}'. All manual downloads complete - modpack is ready!"
+                                    )
+                                } else {
+                                    format!(
+                                        "Imported {resolved} mod(s) ({} remaining).",
+                                        remaining.len()
+                                    )
+                                };
+                                self.manual_scan_status
+                                    .insert(instance_id.clone(), msg.clone());
+                                self.notice_banner = Some((msg, false));
+                            } else if manual_trigger && !remaining.is_empty() {
+                                let msg = format!(
+                                    "No new matching .jar files found in {} ({} still missing).",
+                                    dl_dir.display(),
+                                    remaining.len()
+                                );
+                                self.manual_scan_status
+                                    .insert(instance_id, msg.clone());
+                                self.notice_banner = Some((msg, false));
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("Scan Downloads failed: {e}");
+                            self.manual_scan_status
+                                .insert(instance_id, msg.clone());
+                            if manual_trigger {
+                                self.notice_banner = Some((msg, true));
+                            }
+                        }
+                    }
+                }
+                AppEvent::ExportCandidatesScanned { key, entries } => {
+                    if self.export_tree_loading_key.as_ref() == Some(&key) {
+                        self.export_tree_loading_key = None;
+                    }
+                    self.export_checked_paths = entries
+                        .iter()
+                        .filter(|e| e.default_included)
+                        .map(|e| e.rel_path.clone())
+                        .collect();
+                    self.export_tree_entries = entries;
+                    self.export_tree_key = Some(key);
+                }
             }
         }
     }
@@ -7846,6 +7948,44 @@ impl McwApp {
         Some(ctx.load_texture(key.to_string(), color, egui::TextureOptions::LINEAR))
     }
 
+    pub(crate) fn start_export_diagnostics_bundle(
+        &mut self,
+        inst: &Instance,
+        out_zip: PathBuf,
+        ctx: &egui::Context,
+    ) {
+        let mc_dir = self.paths.minecraft_dir(&inst.instance_id);
+        let inst_name = inst.name.clone();
+        let version_id = inst.version_id.clone();
+        let loader_name = inst.mod_loader.name.clone();
+        let pc_ram_mb = self.pc_ram_mb;
+        let java_installations = self.java_installations.clone();
+        let live_lines: Vec<String> = self
+            .instance_logs
+            .get(&inst.instance_id)
+            .map(|v| v.iter().map(|l| l.line.text.clone()).collect())
+            .unwrap_or_default();
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+
+        self.notice_banner = Some(("Exporting diagnostic bundle...".to_string(), false));
+        self.runtime.spawn_blocking(move || {
+            let res = DiagnosticsExporter::export_bundle(
+                &mc_dir,
+                &inst_name,
+                &version_id,
+                &loader_name,
+                pc_ram_mb,
+                &java_installations,
+                &live_lines,
+                &out_zip,
+            )
+            .map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::DiagnosticsExportFinished(res));
+            ctx_c.request_repaint();
+        });
+    }
+
     pub(crate) fn load_world_icon_texture(
         &mut self,
         icon_path: &std::path::Path,
@@ -7854,13 +7994,20 @@ impl McwApp {
         if let Some(cached) = self.world_icon_textures.get(icon_path) {
             return cached.clone();
         }
-        let key = format!("world_icon_{}", icon_path.display());
-        let tex = std::fs::read(icon_path)
-            .ok()
-            .and_then(|bytes| Self::decode_image_bytes_to_texture(&key, &bytes, 96, ctx));
-        self.world_icon_textures
-            .insert(icon_path.to_path_buf(), tex.clone());
-        tex
+        if self.world_icons_loading.insert(icon_path.to_path_buf()) {
+            let path_owned = icon_path.to_path_buf();
+            let tx = self.tx.clone();
+            let ctx_c = ctx.clone();
+            self.runtime.spawn_blocking(move || {
+                let decoded = decode_image_file_rgba(&path_owned, Some(96));
+                let _ = tx.send(AppEvent::WorldIconLoaded {
+                    path: path_owned,
+                    decoded,
+                });
+                ctx_c.request_repaint();
+            });
+        }
+        None
     }
 
     pub(crate) fn ensure_pack_icons_loaded(&mut self, ctx: &egui::Context) {
@@ -9340,6 +9487,20 @@ pub(crate) fn matches_log_level_flags(is_err: bool, is_warn: bool, level_filter:
         "info" => !is_err && !is_warn,
         _ => true,
     }
+}
+
+pub(crate) fn decode_image_file_rgba(
+    path: &std::path::Path,
+    max_dim: Option<u32>,
+) -> Option<([usize; 2], Vec<u8>)> {
+    let bytes = std::fs::read(path).ok()?;
+    let img = image::load_from_memory(&bytes).ok()?;
+    let rgba = match max_dim {
+        Some(dim) => img.thumbnail(dim, dim).to_rgba8(),
+        None => img.to_rgba8(),
+    };
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Some((size, rgba.into_raw()))
 }
 
 /// Evaluates whether a log line matches `"all"`, `"info"`, `"warn"`, or `"error"` level filters.

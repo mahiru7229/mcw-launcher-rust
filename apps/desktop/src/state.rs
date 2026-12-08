@@ -8,9 +8,9 @@ use mcw_models::progress::{ProgressEvent, ProgressSink};
 use mcw_mods::{ContentKind, ContentPackInfo, InstalledContentItem, ModInfo};
 use mcw_net::{ConnectivityStatus, TaskControl};
 use mcw_providers::{
-    AtLauncherPack, ContentPackUpdateCandidate, CurseForgeMod, FtbPackSummary, ModUpdateCandidate,
-    ModpackInstallReport, ModpackOptionalFile, ModpackUpdateCheck, ModpackUpdateReport,
-    ModrinthSearchHit, TechnicModpackSummary,
+    AtLauncherPack, ContentPackUpdateCandidate, CurseForgeMod, ExportTreeEntry, FtbPackSummary,
+    ManualDownloadItem, ModUpdateCandidate, ModpackInstallReport, ModpackOptionalFile,
+    ModpackUpdateCheck, ModpackUpdateReport, ModrinthSearchHit, TechnicModpackSummary,
 };
 use mcw_runtime::{
     FirstRunRecommendation, JavaDiagnostic, JavaInstallation, LogLine, LogSink, McLogsUploadResult,
@@ -559,6 +559,29 @@ pub enum AppEvent {
     SkinCapePreviewLoaded {
         cape_id: String,
         bytes: Option<Vec<u8>>,
+    },
+    DiagnosticsExportFinished(Result<PathBuf, String>),
+    InstanceIconLoaded {
+        key: String,
+        decoded: Option<([usize; 2], Vec<u8>)>,
+    },
+    WorldIconLoaded {
+        path: PathBuf,
+        decoded: Option<([usize; 2], Vec<u8>)>,
+    },
+    ScreenshotPreviewLoaded {
+        path: PathBuf,
+        decoded: Option<([usize; 2], Vec<u8>)>,
+    },
+    ManualDownloadsScanned {
+        instance_id: String,
+        manual_trigger: bool,
+        dl_dir: PathBuf,
+        result: Result<(usize, Vec<ManualDownloadItem>), String>,
+    },
+    ExportCandidatesScanned {
+        key: (String, String, bool),
+        entries: Vec<ExportTreeEntry>,
     },
 }
 
