@@ -78,18 +78,51 @@ impl AtLauncherPack {
     }
 }
 
+#[derive(Clone)]
 pub struct AtLauncherClient {
     pub(crate) http: reqwest::Client,
     cache: Option<Arc<ApiCache>>,
 }
 
 impl AtLauncherClient {
+    pub fn with_client(http: reqwest::Client, cache: Option<Arc<ApiCache>>) -> Self {
+        Self { http, cache }
+    }
+
     pub fn new(cache: Option<Arc<ApiCache>>) -> Result<Self> {
         let http = reqwest::Client::builder()
             .user_agent(mcw_models::user_agent())
             .timeout(Duration::from_secs(20))
             .build()?;
-        Ok(Self { http, cache })
+        Ok(Self::with_client(http, cache))
+    }
+
+    pub(crate) async fn fetch_configs_json_cached(
+        &self,
+        safe_name: &str,
+        version: &str,
+    ) -> Result<String> {
+        let key = format!("atlauncher:cfg:{safe_name}:{version}");
+        if let Some(ref cache) = self.cache {
+            if let Some(hit) = cache.get(&key) {
+                return Ok(hit);
+            }
+        }
+        let cfg_url =
+            format!("{ATLAUNCHER_CDN_BASE}packs/{safe_name}/versions/{version}/Configs.json");
+        let resp = self.http.get(&cfg_url).send().await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(ProviderError::ApiError {
+                status: status.as_u16(),
+                message: format!("Failed to fetch ATLauncher Configs.json: {text}"),
+            });
+        }
+        if let Some(ref cache) = self.cache {
+            let _ = cache.set(&key, &text, ATL_TTL_SECS);
+        }
+        Ok(text)
     }
 
     pub async fn list_packs(&self) -> Result<Vec<AtLauncherPack>> {
@@ -161,19 +194,9 @@ impl AtLauncherClient {
             )))
         })?;
         let safe_name = pack.effective_safe_name();
-        let cfg_url = format!(
-            "{ATLAUNCHER_CDN_BASE}packs/{safe_name}/versions/{}/Configs.json",
-            chosen.version
-        );
-        let resp = self.http.get(&cfg_url).send().await?;
-        let status = resp.status();
-        let text = resp.text().await?;
-        if !status.is_success() {
-            return Err(ProviderError::ApiError {
-                status: status.as_u16(),
-                message: format!("Failed to fetch ATLauncher Configs.json: {text}"),
-            });
-        }
+        let text = self
+            .fetch_configs_json_cached(&safe_name, &chosen.version)
+            .await?;
         let cfg: serde_json::Value = serde_json::from_str(&text)?;
         let mut optionals = Vec::new();
         if let Some(mods) = cfg.get("mods").and_then(|v| v.as_array()) {
@@ -293,19 +316,9 @@ impl AtLauncherClient {
                 pack.name, chosen.version
             ),
         );
-        let cfg_url = format!(
-            "{ATLAUNCHER_CDN_BASE}packs/{safe_name}/versions/{}/Configs.json",
-            chosen.version
-        );
-        let resp = self.http.get(&cfg_url).send().await?;
-        let status = resp.status();
-        let text = resp.text().await?;
-        if !status.is_success() {
-            return Err(ProviderError::ApiError {
-                status: status.as_u16(),
-                message: format!("Failed to fetch ATLauncher Configs.json: {text}"),
-            });
-        }
+        let text = self
+            .fetch_configs_json_cached(&safe_name, &chosen.version)
+            .await?;
         let cfg: serde_json::Value = serde_json::from_str(&text)?;
 
         let game_version = cfg

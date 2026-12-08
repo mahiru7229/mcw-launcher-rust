@@ -265,6 +265,7 @@ pub fn build_curseforge_countdown_url(
     format!("https://www.curseforge.com/minecraft/search?search={mod_id}")
 }
 
+#[derive(Clone)]
 pub struct CurseForgeClient {
     http: reqwest::Client,
     api_key: String,
@@ -272,6 +273,22 @@ pub struct CurseForgeClient {
 }
 
 impl CurseForgeClient {
+    pub fn with_client(
+        http: reqwest::Client,
+        api_key: impl Into<String>,
+        cache: Option<Arc<ApiCache>>,
+    ) -> Result<Self> {
+        let key = api_key.into().trim().to_string();
+        if key.is_empty() {
+            return Err(ProviderError::MissingApiKey);
+        }
+        Ok(Self {
+            http,
+            api_key: key,
+            cache,
+        })
+    }
+
     pub fn new(api_key: impl Into<String>, cache: Option<Arc<ApiCache>>) -> Result<Self> {
         let key = api_key.into().trim().to_string();
         if key.is_empty() {
@@ -281,11 +298,7 @@ impl CurseForgeClient {
             .user_agent(mcw_models::user_agent())
             .timeout(Duration::from_secs(15))
             .build()?;
-        Ok(Self {
-            http,
-            api_key: key,
-            cache,
-        })
+        Self::with_client(http, key, cache)
     }
 
     pub fn from_env(cache: Option<Arc<ApiCache>>) -> Result<Self> {

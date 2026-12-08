@@ -169,18 +169,23 @@ pub struct InstalledModFile {
     pub is_dependency: bool,
 }
 
+#[derive(Clone)]
 pub struct ModrinthClient {
     http: reqwest::Client,
     cache: Option<Arc<ApiCache>>,
 }
 
 impl ModrinthClient {
+    pub fn with_client(http: reqwest::Client, cache: Option<Arc<ApiCache>>) -> Self {
+        Self { http, cache }
+    }
+
     pub fn new(cache: Option<Arc<ApiCache>>) -> Result<Self> {
         let http = reqwest::Client::builder()
             .user_agent(mcw_models::user_agent())
             .timeout(Duration::from_secs(20))
             .build()?;
-        Ok(Self { http, cache })
+        Ok(Self::with_client(http, cache))
     }
 
     pub async fn search(&self, params: &ModrinthSearchParams) -> Result<ModrinthSearchResult> {

@@ -164,12 +164,16 @@ pub struct TechnicClient {
 }
 
 impl TechnicClient {
+    pub fn with_client(http: reqwest::Client, cache: Option<Arc<ApiCache>>) -> Self {
+        Self { http, cache }
+    }
+
     pub fn new(cache: Option<Arc<ApiCache>>) -> Result<Self> {
         let http = reqwest::Client::builder()
             .user_agent(mcw_models::user_agent())
             .timeout(Duration::from_secs(15))
             .build()?;
-        Ok(Self { http, cache })
+        Ok(Self::with_client(http, cache))
     }
 
     /// Extract a Technic modpack slug from either a raw slug or pasted Technic Platform/Website URL.

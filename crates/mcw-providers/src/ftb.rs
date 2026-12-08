@@ -72,12 +72,16 @@ pub struct FtbClient {
 }
 
 impl FtbClient {
+    pub fn with_client(http: reqwest::Client, cache: Option<Arc<ApiCache>>) -> Self {
+        Self { http, cache }
+    }
+
     pub fn new(cache: Option<Arc<ApiCache>>) -> Result<Self> {
         let http = reqwest::Client::builder()
             .user_agent(mcw_models::user_agent())
             .timeout(Duration::from_secs(15))
             .build()?;
-        Ok(Self { http, cache })
+        Ok(Self::with_client(http, cache))
     }
 
     pub async fn search_ids(&self, term: &str, limit: u32) -> Result<Vec<u64>> {
