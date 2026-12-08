@@ -627,7 +627,9 @@ impl MojangLibrarySync {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                Some(expected) => mcw_net::verify_file(&version_json_path, Some(expected), 0).is_ok(),
+                Some(expected) => {
+                    mcw_net::verify_file(&version_json_path, Some(expected), 0).is_ok()
+                }
                 None => false,
             }
         } else {

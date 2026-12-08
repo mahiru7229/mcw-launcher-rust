@@ -923,8 +923,11 @@ impl ModpackInstaller {
         let inst_id_bg = inst.instance_id.clone();
         let extracted_overrides = tokio::task::spawn_blocking(move || -> Result<usize> {
             adopt_downloaded_mods(&paths_bg, &outcomes);
-            let extracted =
-                extract_overrides(&archive_bg, &["overrides/", "client-overrides/"], &mc_dir_bg)?;
+            let extracted = extract_overrides(
+                &archive_bg,
+                &["overrides/", "client-overrides/"],
+                &mc_dir_bg,
+            )?;
             let store_bg = InstanceStore::new(&paths_bg);
             extract_embedded_instance_icon(&archive_bg, &store_bg, &inst_id_bg);
             Ok(extracted)
@@ -1999,7 +2002,8 @@ fn extract_embedded_instance_icon(archive_path: &Path, store: &InstanceStore, in
             if !entry.is_dir() {
                 let mut buf = Vec::with_capacity((entry.size() as usize).min(1024 * 1024));
                 if io::Read::read_to_end(&mut entry, &mut buf).is_ok() && !buf.is_empty() {
-                    let _ = store.set_instance_icon_bytes_with_origin(instance_id, &buf, "embedded");
+                    let _ =
+                        store.set_instance_icon_bytes_with_origin(instance_id, &buf, "embedded");
                 }
             }
         }

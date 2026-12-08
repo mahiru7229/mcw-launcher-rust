@@ -598,7 +598,9 @@ async fn wait_for_oauth_callback(
     while tokio::time::Instant::now() < deadline {
         let accept_res = tokio::time::timeout_at(deadline, listener.accept())
             .await
-            .map_err(|_| AuthError::TimedOut("No OAuth callback received from browser".to_string()))?;
+            .map_err(|_| {
+                AuthError::TimedOut("No OAuth callback received from browser".to_string())
+            })?;
 
         let (mut stream, _) = accept_res?;
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -705,9 +707,11 @@ mod tests {
             assert!(resp1_str.starts_with("HTTP/1.1 204"));
 
             let mut s2 = tokio::net::TcpStream::connect(addr).await.unwrap();
-            s2.write_all(b"GET /?code=testcode&state=teststate HTTP/1.1\r\nHost: localhost\r\n\r\n")
-                .await
-                .unwrap();
+            s2.write_all(
+                b"GET /?code=testcode&state=teststate HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .await
+            .unwrap();
             let mut resp2 = [0u8; 512];
             let n2 = s2.read(&mut resp2).await.unwrap();
             let resp2_str = String::from_utf8_lossy(&resp2[..n2]);

@@ -1646,11 +1646,8 @@ impl McwApp {
                     if let Ok(bytes) = resp.bytes().await {
                         let decoded = tokio::task::spawn_blocking(move || {
                             let img = image::load_from_memory(&bytes).ok()?;
-                            let thumb = img.resize_to_fill(
-                                48,
-                                48,
-                                image::imageops::FilterType::Triangle,
-                            );
+                            let thumb =
+                                img.resize_to_fill(48, 48, image::imageops::FilterType::Triangle);
                             let rgba = thumb.to_rgba8();
                             let (w, h) = rgba.dimensions();
                             Some(([w as usize, h as usize], rgba.into_raw()))
@@ -4920,8 +4917,8 @@ impl McwApp {
                     self.screenshot_thumb_lru.retain(|k| k != &path);
                     self.screenshot_thumb_lru.push(path.clone());
                     self.screenshot_thumbs.insert(path, handle);
-                    let max_thumbs = 96usize
-                        .max(self.last_visible_screenshot_count.saturating_mul(2));
+                    let max_thumbs =
+                        96usize.max(self.last_visible_screenshot_count.saturating_mul(2));
                     while self.screenshot_thumbs.len() > max_thumbs {
                         if let Some(oldest) = self.screenshot_thumb_lru.first().cloned() {
                             self.screenshot_thumb_lru.remove(0);
@@ -5198,10 +5195,7 @@ impl McwApp {
                 AppEvent::DiagnosticsExportFinished(res) => match res {
                     Ok(path) => {
                         self.notice_banner = Some((
-                            format!(
-                                "Exported sanitized diagnostic bundle to {}",
-                                path.display()
-                            ),
+                            format!("Exported sanitized diagnostic bundle to {}", path.display()),
                             false,
                         ));
                     }
@@ -5277,7 +5271,8 @@ impl McwApp {
                             if resolved > 0 {
                                 self.mods_cache.remove(&instance_id);
                                 self.invalidate_instance_ui_caches(&instance_id);
-                                if self.selected_instance_id.as_deref() == Some(instance_id.as_str())
+                                if self.selected_instance_id.as_deref()
+                                    == Some(instance_id.as_str())
                                 {
                                     self.sync_selected_from_cache();
                                 }
@@ -5300,15 +5295,13 @@ impl McwApp {
                                     dl_dir.display(),
                                     remaining.len()
                                 );
-                                self.manual_scan_status
-                                    .insert(instance_id, msg.clone());
+                                self.manual_scan_status.insert(instance_id, msg.clone());
                                 self.notice_banner = Some((msg, false));
                             }
                         }
                         Err(e) => {
                             let msg = format!("Scan Downloads failed: {e}");
-                            self.manual_scan_status
-                                .insert(instance_id, msg.clone());
+                            self.manual_scan_status.insert(instance_id, msg.clone());
                             if manual_trigger {
                                 self.notice_banner = Some((msg, true));
                             }
@@ -9456,8 +9449,7 @@ pub(crate) struct CachedLogLine {
 impl CachedLogLine {
     pub(crate) fn from_log_line(line: LogLine) -> Self {
         let is_stderr = matches!(line.stream, LogStream::Stderr);
-        let (is_error, is_warn, errors_only_match) =
-            classify_log_severity(&line.text, is_stderr);
+        let (is_error, is_warn, errors_only_match) = classify_log_severity(&line.text, is_stderr);
         Self {
             line,
             is_error,

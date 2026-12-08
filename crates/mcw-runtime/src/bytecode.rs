@@ -11,8 +11,10 @@ use zip::ZipArchive;
 const CLASS_MAGIC: u32 = 0xCAFE_BABE;
 const MAX_CLASSES_PER_JAR: usize = 12;
 
-fn jar_java_cache() -> &'static Mutex<HashMap<PathBuf, (u64, u128, u32)>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (u64, u128, u32)>>> = OnceLock::new();
+type JarJavaCacheMap = HashMap<PathBuf, (u64, u128, u32)>;
+
+fn jar_java_cache() -> &'static Mutex<JarJavaCacheMap> {
+    static CACHE: OnceLock<Mutex<JarJavaCacheMap>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 

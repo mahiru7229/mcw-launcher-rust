@@ -184,8 +184,8 @@ impl LanAgentTargetResolver {
     }
 
     fn load_cached_mojang_client_mappings(mapping_path: &Path) -> Option<LanAgentTarget> {
-        static CACHE: OnceLock<Mutex<HashMap<(PathBuf, u64, u128), Option<LanAgentTarget>>>> =
-            OnceLock::new();
+        type MappingCacheMap = HashMap<(PathBuf, u64, u128), Option<LanAgentTarget>>;
+        static CACHE: OnceLock<Mutex<MappingCacheMap>> = OnceLock::new();
         let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
 
         let stamp = fs::metadata(mapping_path).ok().map(|m| {
@@ -208,7 +208,8 @@ impl LanAgentTargetResolver {
         }
 
         let file = File::open(mapping_path).ok()?;
-        let parsed = Self::parse_mojang_client_mappings_reader(BufReader::with_capacity(64 * 1024, file));
+        let parsed =
+            Self::parse_mojang_client_mappings_reader(BufReader::with_capacity(64 * 1024, file));
 
         if let Some(key) = stamp {
             if let Ok(mut guard) = cache.lock() {

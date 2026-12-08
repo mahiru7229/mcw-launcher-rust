@@ -42,8 +42,7 @@ pub fn is_quick_play_supported(version_str: &str) -> bool {
     if v.is_empty() {
         return false;
     }
-    let release_re =
-        RELEASE_RE.get_or_init(|| Regex::new(r"^(\d+)\.(\d+)(?:\.(\d+))?").unwrap());
+    let release_re = RELEASE_RE.get_or_init(|| Regex::new(r"^(\d+)\.(\d+)(?:\.(\d+))?").unwrap());
     if let Some(caps) = release_re.captures(v) {
         let major: u32 = caps[1].parse().unwrap_or(0);
         let minor: u32 = caps[2].parse().unwrap_or(0);

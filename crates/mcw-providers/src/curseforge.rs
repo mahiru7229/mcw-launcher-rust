@@ -672,8 +672,8 @@ impl CurseForgeClient {
 
         let mut all = Vec::with_capacity(unique_ids.len());
         while let Some(res) = join_set.join_next().await {
-            let mut batch = res
-                .map_err(|e| ProviderError::Io(std::io::Error::other(e.to_string())))??;
+            let mut batch =
+                res.map_err(|e| ProviderError::Io(std::io::Error::other(e.to_string())))??;
             all.append(&mut batch);
         }
         Ok(all)

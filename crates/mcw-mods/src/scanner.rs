@@ -145,7 +145,12 @@ impl ModScanner {
             let scanned: Vec<(String, u64, u128, ModInfo)> = to_inspect
                 .par_iter()
                 .map(|(fname, size, mtime, path)| {
-                    (fname.clone(), *size, *mtime, Self::inspect_jar_with_size(path, Some(*size)))
+                    (
+                        fname.clone(),
+                        *size,
+                        *mtime,
+                        Self::inspect_jar_with_size(path, Some(*size)),
+                    )
                 })
                 .collect();
             for (fname, size_bytes, mtime_ns, info) in scanned {
@@ -193,8 +198,8 @@ impl ModScanner {
             .unwrap_or("unknown.jar")
             .to_string();
         let enabled = !file_name.to_ascii_lowercase().ends_with(".disabled");
-        let size_bytes = known_size
-            .unwrap_or_else(|| fs::metadata(path).map(|m| m.len()).unwrap_or(0));
+        let size_bytes =
+            known_size.unwrap_or_else(|| fs::metadata(path).map(|m| m.len()).unwrap_or(0));
         let fallback_name = file_name
             .trim_end_matches(".disabled")
             .trim_end_matches(".jar")

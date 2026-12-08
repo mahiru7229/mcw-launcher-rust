@@ -324,10 +324,7 @@ impl StorageCleanupService {
                     let Ok(rel) = e.path().strip_prefix(cache_root) else {
                         return true;
                     };
-                    !matches!(
-                        rel.to_str(),
-                        Some("updates" | "forge-staging" | "tmp")
-                    )
+                    !matches!(rel.to_str(), Some("updates" | "forge-staging" | "tmp"))
                 })
                 .filter_map(|e| e.ok())
             {

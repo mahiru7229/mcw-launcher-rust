@@ -206,7 +206,10 @@ mod tests {
 
     #[test]
     fn wrap_manifest_line_preserves_multibyte_utf8() {
-        let input = format!("Class-Path: file:///C:/Users/{}/mods/mod.jar", "NgôViệt".repeat(12));
+        let input = format!(
+            "Class-Path: file:///C:/Users/{}/mods/mod.jar",
+            "NgôViệt".repeat(12)
+        );
         let wrapped = JavaCommandCompactor::wrap_manifest_line(&input);
         assert!(wrapped.len() > 1);
         assert!(wrapped.iter().all(|l| l.len() <= 70));

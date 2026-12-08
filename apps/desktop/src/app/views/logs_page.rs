@@ -274,9 +274,7 @@ impl McwApp {
                         })
                         .collect();
                     if filtered.is_empty() {
-                        ui.label(
-                            RichText::new("No matching log lines yet.").color(p.text_muted),
-                        );
+                        ui.label(RichText::new("No matching log lines yet.").color(p.text_muted));
                     } else {
                         ScrollArea::both()
                             .id_salt("logs_page_scroll")
@@ -326,9 +324,7 @@ impl McwApp {
                         })
                         .collect();
                     if filtered.is_empty() {
-                        ui.label(
-                            RichText::new("No matching log lines yet.").color(p.text_muted),
-                        );
+                        ui.label(RichText::new("No matching log lines yet.").color(p.text_muted));
                     } else {
                         ScrollArea::both()
                             .id_salt("logs_page_scroll")

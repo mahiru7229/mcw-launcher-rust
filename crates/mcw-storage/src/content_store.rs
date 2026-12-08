@@ -229,8 +229,7 @@ impl ContentStore {
         }
         let size_bytes = meta.len();
         Self::verify_blob(&blob, &clean, size_bytes).ok()?;
-        let res =
-            Self::materialize_verified(&blob, clean, size_bytes, destination, true).ok()?;
+        let res = Self::materialize_verified(&blob, clean, size_bytes, destination, true).ok()?;
         Some(res.canonical_path)
     }
 

@@ -255,8 +255,7 @@ impl<'a> ForgeLoaderService<'a> {
             .trim()
             .strip_prefix(&format!("{}-", base.id))
             .unwrap_or(requested_version.trim());
-        let is_pinned =
-            !clean.is_empty() && clean != "-1" && !clean.eq_ignore_ascii_case("latest");
+        let is_pinned = !clean.is_empty() && clean != "-1" && !clean.eq_ignore_ascii_case("latest");
 
         let mut entry = if is_pinned {
             let direct = build_direct_loader_version(family, &base.id, clean);
@@ -350,7 +349,11 @@ impl<'a> ForgeLoaderService<'a> {
             let merged = if let Some(legacy) = try_read_legacy_profile(&installer_jar)? {
                 info!("Installing legacy Forge profile directly (no Swing UI)");
                 extract_legacy_universal_jar_at(&paths_owned, &installer_jar, &legacy.install)?;
-                merge_forge_profile(&base_owned, &legacy.version_info, &paths_owned.libraries_dir())
+                merge_forge_profile(
+                    &base_owned,
+                    &legacy.version_info,
+                    &paths_owned.libraries_dir(),
+                )
             } else {
                 info!("Installing modern Forge/NeoForge profile via --installClient");
                 let profile = run_modern_installer_at(
@@ -367,7 +370,9 @@ impl<'a> ForgeLoaderService<'a> {
             Ok(merged)
         })
         .await
-        .map_err(|e| MinecraftError::InvalidMetadata(format!("Forge installer task error: {e}")))??;
+        .map_err(|e| {
+            MinecraftError::InvalidMetadata(format!("Forge installer task error: {e}"))
+        })??;
 
         Ok(merged)
     }

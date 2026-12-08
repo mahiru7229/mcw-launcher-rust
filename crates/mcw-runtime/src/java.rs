@@ -233,8 +233,9 @@ impl JavaDiscovery {
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let cache_key =
-            strip_verbatim_prefix(std::fs::canonicalize(java_exe).unwrap_or_else(|_| java_exe.to_path_buf()));
+        let cache_key = strip_verbatim_prefix(
+            std::fs::canonicalize(java_exe).unwrap_or_else(|_| java_exe.to_path_buf()),
+        );
 
         if mtime_ns > 0 {
             if let Ok(guard) = java_probe_cache().lock() {
@@ -272,7 +273,10 @@ impl JavaDiscovery {
 
         if mtime_ns > 0 {
             if let Ok(mut guard) = java_probe_cache().lock() {
-                guard.insert(cache_key, (file_len, mtime_ns, major, version_string.clone()));
+                guard.insert(
+                    cache_key,
+                    (file_len, mtime_ns, major, version_string.clone()),
+                );
             }
         }
 
@@ -521,7 +525,8 @@ mod tests {
 
     #[test]
     fn probe_reads_jdk_release_file_without_spawning_jvm() {
-        let dir = std::env::temp_dir().join(format!("mcw_java_release_test_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("mcw_java_release_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let bin_dir = dir.join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();

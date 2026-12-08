@@ -496,9 +496,11 @@ impl DownloadClient {
                                         req.expected_size,
                                     ) {
                                         Ok(()) => {
-                                            if let Err(err) =
-                                                rename_with_retry_async(&part_path, &req.destination)
-                                                    .await
+                                            if let Err(err) = rename_with_retry_async(
+                                                &part_path,
+                                                &req.destination,
+                                            )
+                                            .await
                                             {
                                                 let _ = tokio::fs::remove_file(&part_path).await;
                                                 return Err(err);
@@ -593,9 +595,11 @@ impl DownloadClient {
                                     verify_file_uncached(&p, exp_sha1.as_deref(), exp_size)
                                 })
                                 .await
-                                .map_err(|e| NetError::DownloadFailed {
-                                    url: url.to_string(),
-                                    reason: format!("Verification task panicked: {e}"),
+                                .map_err(|e| {
+                                    NetError::DownloadFailed {
+                                        url: url.to_string(),
+                                        reason: format!("Verification task panicked: {e}"),
+                                    }
                                 })?
                             }
                         };
@@ -626,8 +630,7 @@ impl DownloadClient {
                                     "download verification failed"
                                 );
                                 if attempt < self.max_retries {
-                                    sleep(Duration::from_millis(250 * (1 << attempt.min(4))))
-                                        .await;
+                                    sleep(Duration::from_millis(250 * (1 << attempt.min(4)))).await;
                                 }
                             }
                         }
@@ -1500,7 +1503,10 @@ mod tests {
         if let Ok(guard) = verification_cache().lock() {
             let matching = guard.keys().filter(|k| *k == &target).count();
             assert_eq!(matching, 1);
-            assert_eq!(guard.get(&target).map(|(_, _, h)| h.as_str()), Some(new_sha1.as_str()));
+            assert_eq!(
+                guard.get(&target).map(|(_, _, h)| h.as_str()),
+                Some(new_sha1.as_str())
+            );
         }
     }
 

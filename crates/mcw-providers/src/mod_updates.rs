@@ -160,8 +160,8 @@ impl ModUpdateManager {
                         .ok()?;
                     let latest = versions.first()?;
                     let primary = latest.primary_file()?;
-                    let update_available =
-                        latest.id != entry.version_id && latest.version_number != entry.version_number;
+                    let update_available = latest.id != entry.version_id
+                        && latest.version_number != entry.version_number;
                     Some(ModUpdateCandidate {
                         key,
                         project_id: entry.project_id,
@@ -196,8 +196,8 @@ impl ModUpdateManager {
                         let latest = files.first()?;
                         let dl_url = latest.require_download_url(None).ok()?;
                         let latest_id_str = latest.id.to_string();
-                        let update_available =
-                            latest_id_str != entry.version_id && latest.file_name != entry.file_name;
+                        let update_available = latest_id_str != entry.version_id
+                            && latest.file_name != entry.file_name;
                         Some(ModUpdateCandidate {
                             key,
                             project_id: entry.project_id,

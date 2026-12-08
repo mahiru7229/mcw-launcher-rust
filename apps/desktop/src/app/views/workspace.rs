@@ -914,10 +914,11 @@ impl McwApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for pack in &self.selected_content_packs {
-                    let icon_tex = self.pack_icon_textures.get(&pack.path).and_then(|o| o.as_ref());
-                    let pack_upd = pack_updates_by_file
-                        .get(pack.file_name.as_str())
-                        .copied();
+                    let icon_tex = self
+                        .pack_icon_textures
+                        .get(&pack.path)
+                        .and_then(|o| o.as_ref());
+                    let pack_upd = pack_updates_by_file.get(pack.file_name.as_str()).copied();
                     Frame::new()
                         .fill(p.surface)
                         .stroke(Stroke::new(1.0_f32, p.border))
@@ -930,7 +931,7 @@ impl McwApp {
                                 if ui.checkbox(&mut en, "").changed() {
                                     toggle_action = Some((pack.file_name.clone(), en));
                                 }
-                                if let Some(ref tex) = icon_tex {
+                                if let Some(tex) = icon_tex {
                                     ui.add(
                                         egui::Image::new((tex.id(), Vec2::splat(32.0)))
                                             .corner_radius(CornerRadius::same(6)),

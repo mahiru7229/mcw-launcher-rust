@@ -4955,10 +4955,7 @@ impl McwApp {
             .as_ref()
             .is_some_and(|(p, _)| p == &path);
         let is_failed = self.screenshot_preview_failed.as_ref() == Some(&path);
-        if !has_tex
-            && !is_failed
-            && self.screenshot_preview_loading.as_ref() != Some(&path)
-        {
+        if !has_tex && !is_failed && self.screenshot_preview_loading.as_ref() != Some(&path) {
             self.screenshot_preview_loading = Some(path.clone());
             let path_owned = path.clone();
             let tx = self.tx.clone();
