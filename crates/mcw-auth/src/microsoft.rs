@@ -178,8 +178,13 @@ impl MicrosoftAuthClient {
                 continue;
             };
 
-            if resp.status().is_success() {
+            let status = resp.status();
+            if status.is_success() {
                 return Ok(resp.json::<MicrosoftOAuthToken>().await?);
+            }
+            if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                poll_interval = (poll_interval + 2).min(30);
+                continue;
             }
 
             let payload: serde_json::Value = resp.json().await.unwrap_or_default();
@@ -588,55 +593,90 @@ async fn wait_for_oauth_callback(
     listener: TcpListener,
     wait_timeout: Duration,
 ) -> Result<(String, String)> {
-    let accept_res = timeout(wait_timeout, listener.accept())
-        .await
-        .map_err(|_| AuthError::TimedOut("No OAuth callback received from browser".to_string()))?;
+    let deadline = tokio::time::Instant::now() + wait_timeout;
 
-    let (mut stream, _) = accept_res?;
-    let mut buf = [0u8; 4096];
-    let n = stream.read(&mut buf).await?;
-    let request_text = String::from_utf8_lossy(&buf[..n]);
-    let request_line = request_text.lines().next().unwrap_or("");
-    let path_and_query = request_line.split_whitespace().nth(1).unwrap_or("/");
+    while tokio::time::Instant::now() < deadline {
+        let accept_res = tokio::time::timeout_at(deadline, listener.accept())
+            .await
+            .map_err(|_| AuthError::TimedOut("No OAuth callback received from browser".to_string()))?;
 
-    let parsed = Url::parse(&format!("http://localhost{path_and_query}"))
-        .map_err(|e| AuthError::OAuthCallback(e.to_string()))?;
-    let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
-
-    let (status_line, body) = if params.contains_key("code") {
-        (
-            "HTTP/1.1 200 OK",
-            "<html><head><meta charset='UTF-8'><title>MCW Launcher</title></head><body><h2>Microsoft login completed.</h2><p>You can close this tab and return to MCW Launcher.</p></body></html>",
-        )
-    } else {
-        (
-            "HTTP/1.1 400 Bad Request",
-            "<html><head><meta charset='UTF-8'><title>MCW Launcher</title></head><body><h2>Microsoft login failed.</h2><p>You can close this tab and return to MCW Launcher.</p></body></html>",
-        )
-    };
-
-    let response = format!(
-        "{status_line}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nPragma: no-cache\r\nContent-Security-Policy: default-src 'none'\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let _ = stream.write_all(response.as_bytes()).await;
-    let _ = stream.flush().await;
-
-    if let Some(err) = params.get("error") {
-        if err == "access_denied" {
-            return Err(AuthError::Cancelled);
+        let (mut stream, _) = accept_res?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
         }
-        let desc = params.get("error_description").cloned().unwrap_or_default();
-        return Err(AuthError::OAuthCallback(format!("{err}: {desc}")));
+        let read_budget = remaining.min(Duration::from_secs(5));
+        let mut buf = [0u8; 4096];
+        let Ok(read_res) = timeout(read_budget, stream.read(&mut buf)).await else {
+            continue;
+        };
+        let Ok(n) = read_res else {
+            continue;
+        };
+        if n == 0 {
+            continue;
+        }
+
+        let request_text = String::from_utf8_lossy(&buf[..n]);
+        let request_line = request_text.lines().next().unwrap_or("");
+        let path_and_query = request_line.split_whitespace().nth(1).unwrap_or("/");
+
+        let Ok(parsed) = Url::parse(&format!("http://localhost{path_and_query}")) else {
+            let _ = stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = stream.flush().await;
+            continue;
+        };
+        let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+
+        if !params.contains_key("code") && !params.contains_key("error") {
+            let _ = stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = stream.flush().await;
+            continue;
+        }
+
+        let (status_line, body) = if params.contains_key("code") {
+            (
+                "HTTP/1.1 200 OK",
+                "<html><head><meta charset='UTF-8'><title>MCW Launcher</title></head><body><h2>Microsoft login completed.</h2><p>You can close this tab and return to MCW Launcher.</p></body></html>",
+            )
+        } else {
+            (
+                "HTTP/1.1 400 Bad Request",
+                "<html><head><meta charset='UTF-8'><title>MCW Launcher</title></head><body><h2>Microsoft login failed.</h2><p>You can close this tab and return to MCW Launcher.</p></body></html>",
+            )
+        };
+
+        let response = format!(
+            "{status_line}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nPragma: no-cache\r\nContent-Security-Policy: default-src 'none'\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.flush().await;
+
+        if let Some(err) = params.get("error") {
+            if err == "access_denied" {
+                return Err(AuthError::Cancelled);
+            }
+            let desc = params.get("error_description").cloned().unwrap_or_default();
+            return Err(AuthError::OAuthCallback(format!("{err}: {desc}")));
+        }
+
+        let code = params
+            .get("code")
+            .cloned()
+            .ok_or_else(|| AuthError::OAuthCallback("Missing authorization code".to_string()))?;
+        let state = params.get("state").cloned().unwrap_or_default();
+
+        return Ok((code, state));
     }
 
-    let code = params
-        .get("code")
-        .cloned()
-        .ok_or_else(|| AuthError::OAuthCallback("Missing authorization code".to_string()))?;
-    let state = params.get("state").cloned().unwrap_or_default();
-
-    Ok((code, state))
+    Err(AuthError::TimedOut(
+        "No OAuth callback received from browser".to_string(),
+    ))
 }
 
 #[cfg(test)]
@@ -647,5 +687,38 @@ mod tests {
     fn maps_known_xsts_error_codes() {
         assert!(format_xsts_error(Some(2148916233), None).contains("Xbox profile"));
         assert!(format_xsts_error(Some(2148916238), None).contains("Microsoft family"));
+    }
+
+    #[tokio::test]
+    async fn oauth_callback_ignores_stray_requests_until_code_arrives() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client_task = tokio::spawn(async move {
+            let mut s1 = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s1.write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp1 = [0u8; 256];
+            let n = s1.read(&mut resp1).await.unwrap();
+            let resp1_str = String::from_utf8_lossy(&resp1[..n]);
+            assert!(resp1_str.starts_with("HTTP/1.1 204"));
+
+            let mut s2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s2.write_all(b"GET /?code=testcode&state=teststate HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp2 = [0u8; 512];
+            let n2 = s2.read(&mut resp2).await.unwrap();
+            let resp2_str = String::from_utf8_lossy(&resp2[..n2]);
+            assert!(resp2_str.starts_with("HTTP/1.1 200"));
+        });
+
+        let (code, state) = wait_for_oauth_callback(listener, Duration::from_secs(5))
+            .await
+            .unwrap();
+        client_task.await.unwrap();
+        assert_eq!(code, "testcode");
+        assert_eq!(state, "teststate");
     }
 }
