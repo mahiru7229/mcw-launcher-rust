@@ -228,10 +228,22 @@ impl LauncherPaths {
         use zip::{CompressionMethod, ZipWriter};
 
         const USER_SUBDIRS: [&str; 5] = ["instances", "accounts", "config", "themes", "backups"];
+        let old_canon = fs::canonicalize(old_root).unwrap_or_else(|_| old_root.to_path_buf());
         fs::create_dir_all(new_root).map_err(|source| StorageError::Io {
             path: new_root.display().to_string(),
             source,
         })?;
+        let new_canon = fs::canonicalize(new_root).unwrap_or_else(|_| new_root.to_path_buf());
+        if old_root == new_root
+            || old_canon == new_canon
+            || new_canon.starts_with(&old_canon)
+            || old_canon.starts_with(&new_canon)
+        {
+            return Err(StorageError::Backup(
+                "Target data root cannot be the same as or nested inside the current root."
+                    .to_string(),
+            ));
+        }
 
         if backup_first {
             let backups_dir = new_root.join("backups");
@@ -248,18 +260,20 @@ impl LauncherPaths {
                 path: backup_path.display().to_string(),
                 source,
             })?;
-            let mut zip = ZipWriter::new(file);
+            let mut zip = ZipWriter::new(std::io::BufWriter::with_capacity(256 * 1024, file));
             let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
             for sub in USER_SUBDIRS {
                 let src = old_root.join(sub);
                 if !src.is_dir() {
                     continue;
                 }
-                for entry in walkdir::WalkDir::new(&src)
-                    .follow_links(false)
-                    .into_iter()
-                    .flatten()
-                {
+                for entry_res in walkdir::WalkDir::new(&src).follow_links(false) {
+                    let entry = entry_res.map_err(|e| StorageError::Io {
+                        path: src.display().to_string(),
+                        source: e
+                            .into_io_error()
+                            .unwrap_or_else(|| std::io::Error::other("walk error")),
+                    })?;
                     let path = entry.path();
                     let rel = match path.strip_prefix(old_root) {
                         Ok(r) => r,
@@ -270,13 +284,26 @@ impl LauncherPaths {
                         continue;
                     }
                     if entry.file_type().is_dir() {
-                        let _ = zip.add_directory(format!("{rel_posix}/"), opts);
-                    } else if entry.file_type().is_file()
-                        && zip.start_file(&rel_posix, opts).is_ok()
-                    {
-                        if let Ok(mut f) = fs::File::open(path) {
-                            let _ = std::io::copy(&mut f, &mut zip);
-                        }
+                        zip.add_directory(format!("{rel_posix}/"), opts)
+                            .map_err(|e| {
+                                StorageError::Backup(format!(
+                                    "Failed to add directory to relocation backup: {e}"
+                                ))
+                            })?;
+                    } else if entry.file_type().is_file() {
+                        zip.start_file(&rel_posix, opts).map_err(|e| {
+                            StorageError::Backup(format!(
+                                "Failed to write file to relocation backup: {e}"
+                            ))
+                        })?;
+                        let mut f = fs::File::open(path).map_err(|source| StorageError::Io {
+                            path: path.display().to_string(),
+                            source,
+                        })?;
+                        std::io::copy(&mut f, &mut zip).map_err(|source| StorageError::Io {
+                            path: backup_path.display().to_string(),
+                            source,
+                        })?;
                     }
                 }
             }
@@ -294,11 +321,13 @@ impl LauncherPaths {
             if !src.is_dir() {
                 continue;
             }
-            for entry in walkdir::WalkDir::new(&src)
-                .follow_links(false)
-                .into_iter()
-                .flatten()
-            {
+            for entry_res in walkdir::WalkDir::new(&src).follow_links(false) {
+                let entry = entry_res.map_err(|e| StorageError::Io {
+                    path: src.display().to_string(),
+                    source: e
+                        .into_io_error()
+                        .unwrap_or_else(|| std::io::Error::other("walk error")),
+                })?;
                 let path = entry.path();
                 let rel = match path.strip_prefix(old_root) {
                     Ok(r) => r,
@@ -342,5 +371,17 @@ mod tests {
         assert!(LauncherPaths::safe_join_relative(base, "/abs/path.jar").is_err());
         assert!(LauncherPaths::safe_join_relative(base, "C:/evil.jar").is_err());
         assert!(LauncherPaths::safe_join_relative(base, "org/lwjgl/lwjgl.jar").is_ok());
+    }
+
+    #[test]
+    fn relocate_user_data_rejects_same_or_nested_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_root = dir.path().join("data");
+        fs::create_dir_all(&old_root).unwrap();
+
+        assert!(LauncherPaths::relocate_user_data(&old_root, &old_root, false).is_err());
+        assert!(
+            LauncherPaths::relocate_user_data(&old_root, &old_root.join("nested"), false).is_err()
+        );
     }
 }

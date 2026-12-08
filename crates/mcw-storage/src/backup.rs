@@ -77,62 +77,73 @@ impl<'a> BackupManager<'a> {
             path: temp_path.display().to_string(),
             source,
         })?;
-        let mut zip = ZipWriter::new(file);
-        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let note_str = note.into();
+        let write_res: Result<u64> = (|| {
+            let mut zip = ZipWriter::new(io::BufWriter::with_capacity(256 * 1024, file));
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
-        let mut file_count = 0u64;
-        for entry in WalkDir::new(&mc_dir).into_iter().filter_map(|e| e.ok()) {
-            let path = entry.path();
-            let rel = match path.strip_prefix(&mc_dir) {
-                Ok(r) if !r.as_os_str().is_empty() => r,
-                _ => continue,
+            let mut file_count = 0u64;
+            for entry in WalkDir::new(&mc_dir).into_iter().filter_map(|e| e.ok()) {
+                let path = entry.path();
+                let rel = match path.strip_prefix(&mc_dir) {
+                    Ok(r) if !r.as_os_str().is_empty() => r,
+                    _ => continue,
+                };
+                let rel_posix = format!(".minecraft/{}", rel.to_string_lossy().replace('\\', "/"));
+                if entry.file_type().is_dir() {
+                    zip.add_directory(&rel_posix, options)
+                        .map_err(|e| StorageError::Backup(e.to_string()))?;
+                } else if entry.file_type().is_file() {
+                    zip.start_file(&rel_posix, options)
+                        .map_err(|e| StorageError::Backup(e.to_string()))?;
+                    let mut f = File::open(path).map_err(|source| StorageError::Io {
+                        path: path.display().to_string(),
+                        source,
+                    })?;
+                    io::copy(&mut f, &mut zip).map_err(|source| StorageError::Io {
+                        path: temp_path.display().to_string(),
+                        source,
+                    })?;
+                    file_count += 1;
+                }
+            }
+
+            let manifest = BackupManifest {
+                schema_version: 1,
+                instance_id: instance_id.to_string(),
+                created_at_epoch: now,
+                note: note_str.clone(),
+                file_count,
             };
-            let rel_posix = format!(".minecraft/{}", rel.to_string_lossy().replace('\\', "/"));
-            if entry.file_type().is_dir() {
-                zip.add_directory(&rel_posix, options)
-                    .map_err(|e| StorageError::Backup(e.to_string()))?;
-            } else if entry.file_type().is_file() {
-                zip.start_file(&rel_posix, options)
-                    .map_err(|e| StorageError::Backup(e.to_string()))?;
-                let mut f = File::open(path).map_err(|source| StorageError::Io {
-                    path: path.display().to_string(),
+            let manifest_bytes =
+                serde_json::to_vec_pretty(&manifest).map_err(|source| StorageError::Json {
+                    path: BACKUP_MANIFEST_NAME.to_string(),
                     source,
                 })?;
-                io::copy(&mut f, &mut zip).map_err(|source| StorageError::Io {
+            zip.start_file(BACKUP_MANIFEST_NAME, options)
+                .map_err(|e| StorageError::Backup(e.to_string()))?;
+            zip.write_all(&manifest_bytes)
+                .map_err(|source| StorageError::Io {
                     path: temp_path.display().to_string(),
                     source,
                 })?;
-                file_count += 1;
-            }
+            zip.finish()
+                .map_err(|e| StorageError::Backup(e.to_string()))?;
+            Ok(file_count)
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&temp_path);
+            return Err(err);
         }
 
-        let note_str = note.into();
-        let manifest = BackupManifest {
-            schema_version: 1,
-            instance_id: instance_id.to_string(),
-            created_at_epoch: now,
-            note: note_str.clone(),
-            file_count,
-        };
-        let manifest_bytes =
-            serde_json::to_vec_pretty(&manifest).map_err(|source| StorageError::Json {
-                path: BACKUP_MANIFEST_NAME.to_string(),
+        if let Err(source) = fs::rename(&temp_path, &final_path) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(StorageError::Io {
+                path: final_path.display().to_string(),
                 source,
-            })?;
-        zip.start_file(BACKUP_MANIFEST_NAME, options)
-            .map_err(|e| StorageError::Backup(e.to_string()))?;
-        zip.write_all(&manifest_bytes)
-            .map_err(|source| StorageError::Io {
-                path: temp_path.display().to_string(),
-                source,
-            })?;
-        zip.finish()
-            .map_err(|e| StorageError::Backup(e.to_string()))?;
-
-        fs::rename(&temp_path, &final_path).map_err(|source| StorageError::Io {
-            path: final_path.display().to_string(),
-            source,
-        })?;
+            });
+        }
 
         let size_bytes = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
         Ok(BackupInfo {
@@ -191,9 +202,10 @@ impl<'a> BackupManager<'a> {
             ));
         }
 
+        let clean_id = validate_backup_id(backup_id)?;
         let backup_path = self
             .instance_backups_dir(instance_id)
-            .join(format!("{}.zip", backup_id.trim_end_matches(".zip")));
+            .join(format!("{clean_id}.zip"));
         if !backup_path.is_file() {
             return Err(StorageError::Backup(format!(
                 "Backup '{}' not found for instance '{}'",
@@ -206,9 +218,8 @@ impl<'a> BackupManager<'a> {
             return Err(StorageError::InstanceNotFound(instance_id.to_string()));
         }
 
-        let staging_root = self.paths.cache_root.join("backups").join("staging");
         let run_id = Uuid::new_v4().simple().to_string();
-        let staging_dir = staging_root.join(format!("stage-{run_id}"));
+        let staging_dir = inst_dir.join(format!(".mcw-restore-stage-{run_id}"));
         let staged_mc = staging_dir.join(".minecraft");
         fs::create_dir_all(&staged_mc).map_err(|source| StorageError::Io {
             path: staged_mc.display().to_string(),
@@ -240,12 +251,18 @@ impl<'a> BackupManager<'a> {
 
         // 3. Swap staged `.minecraft` into place. If this fails, roll back and NEVER delete rollback_dir!
         if let Err(swap_err) = move_dir_fallback(&staged_mc, &live_mc) {
-            if had_live && rollback_dir.exists() && fs::rename(&rollback_dir, &live_mc).is_err() {
-                // Lesson #6: Preserve rollback_dir untouched so user data is never lost.
-                return Err(StorageError::Backup(format!(
-                    "Restore failed ({swap_err}) and automatic rollback failed; original data is preserved at {}",
-                    rollback_dir.display()
-                )));
+            let _ = fs::remove_dir_all(&staging_dir);
+            if had_live && rollback_dir.exists() {
+                if live_mc.exists() {
+                    let _ = fs::remove_dir_all(&live_mc);
+                }
+                if fs::rename(&rollback_dir, &live_mc).is_err() {
+                    // Lesson #6: Preserve rollback_dir untouched so user data is never lost.
+                    return Err(StorageError::Backup(format!(
+                        "Restore failed ({swap_err}) and automatic rollback failed; original data is preserved at {}",
+                        rollback_dir.display()
+                    )));
+                }
             }
             return Err(StorageError::Backup(format!(
                 "Restore failed ({swap_err}); rolled back to previous state."
@@ -266,9 +283,10 @@ impl<'a> BackupManager<'a> {
     }
 
     pub fn delete_backup(&self, instance_id: &str, backup_id: &str) -> Result<()> {
+        let clean_id = validate_backup_id(backup_id)?;
         let backup_path = self
             .instance_backups_dir(instance_id)
-            .join(format!("{}.zip", backup_id.trim_end_matches(".zip")));
+            .join(format!("{clean_id}.zip"));
         if !backup_path.is_file() {
             return Err(StorageError::Backup(format!(
                 "Backup '{}' not found",
@@ -282,9 +300,22 @@ impl<'a> BackupManager<'a> {
     }
 }
 
+fn validate_backup_id(backup_id: &str) -> Result<&str> {
+    let clean = backup_id.trim().trim_end_matches(".zip");
+    if clean.is_empty()
+        || clean.contains('/')
+        || clean.contains('\\')
+        || clean.contains("..")
+        || clean.contains(':')
+    {
+        return Err(StorageError::InvalidRelativePath(backup_id.to_string()));
+    }
+    Ok(clean)
+}
+
 fn read_backup_manifest(zip_path: &Path) -> Option<BackupManifest> {
     let file = File::open(zip_path).ok()?;
-    let mut archive = ZipArchive::new(file).ok()?;
+    let mut archive = ZipArchive::new(io::BufReader::with_capacity(256 * 1024, file)).ok()?;
     let entry = archive.by_name(BACKUP_MANIFEST_NAME).ok()?;
     serde_json::from_reader(entry).ok()
 }
@@ -294,8 +325,8 @@ fn extract_backup_to_staging(zip_path: &Path, staging_dir: &Path) -> Result<u64>
         path: zip_path.display().to_string(),
         source,
     })?;
-    let mut archive =
-        ZipArchive::new(file).map_err(|e| StorageError::Backup(format!("Invalid zip: {e}")))?;
+    let mut archive = ZipArchive::new(io::BufReader::with_capacity(256 * 1024, file))
+        .map_err(|e| StorageError::Backup(format!("Invalid zip: {e}")))?;
 
     let mut count = 0u64;
     for i in 0..archive.len() {
@@ -321,11 +352,16 @@ fn extract_backup_to_staging(zip_path: &Path, staging_dir: &Path) -> Result<u64>
                 source,
             })?;
         }
-        let mut out = File::create(&target).map_err(|source| StorageError::Io {
+        let out_file = File::create(&target).map_err(|source| StorageError::Io {
             path: target.display().to_string(),
             source,
         })?;
+        let mut out = io::BufWriter::with_capacity(64 * 1024, out_file);
         io::copy(&mut entry, &mut out).map_err(|source| StorageError::Io {
+            path: target.display().to_string(),
+            source,
+        })?;
+        out.flush().map_err(|source| StorageError::Io {
             path: target.display().to_string(),
             source,
         })?;
@@ -432,5 +468,22 @@ mod tests {
             fs::read(mc_dir.join("saves").join("world1").join("level.dat")).unwrap(),
             b"v1"
         );
+    }
+
+    #[test]
+    fn rejects_path_traversal_in_backup_id() {
+        let dir = tempdir().unwrap();
+        let paths = LauncherPaths::portable(dir.path());
+        paths.initialize().unwrap();
+        let mgr = BackupManager::new(&paths);
+
+        assert!(matches!(
+            mgr.restore_backup("survival", "../outside"),
+            Err(StorageError::InvalidRelativePath(_))
+        ));
+        assert!(matches!(
+            mgr.delete_backup("survival", "..\\outside.zip"),
+            Err(StorageError::InvalidRelativePath(_))
+        ));
     }
 }

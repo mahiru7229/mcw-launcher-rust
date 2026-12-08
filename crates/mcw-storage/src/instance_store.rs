@@ -525,6 +525,9 @@ impl<'a> InstanceStore<'a> {
         if !self.paths.instance_json(source_id).is_file() {
             return Err(StorageError::InstanceNotFound(source_id.to_string()));
         }
+        if crate::InstanceRunLock::is_running(self.paths, source_id) {
+            return Err(StorageError::InstanceAlreadyRunning(source_id.to_string()));
+        }
         let new_id = Self::validate_instance_name(new_name)?;
         let source_dir = self.paths.instance_dir(source_id);
         let target_dir = self.paths.instance_dir(&new_id);
@@ -532,23 +535,29 @@ impl<'a> InstanceStore<'a> {
             return Err(StorageError::InstanceAlreadyExists(new_id));
         }
 
-        copy_instance_tree_filtered(&source_dir, &source_dir, &target_dir, include_saves).map_err(
-            |source| StorageError::Io {
-                path: target_dir.display().to_string(),
-                source,
-            },
-        )?;
+        let clone_res: Result<Instance> = (|| {
+            copy_instance_tree_filtered(&source_dir, &source_dir, &target_dir, include_saves)
+                .map_err(|source| StorageError::Io {
+                    path: target_dir.display().to_string(),
+                    source,
+                })?;
 
-        let mut cloned = self.load_instance(&new_id)?;
-        cloned.instance_id = new_id.clone();
-        cloned.name = new_id;
-        cloned.last_played.clear();
-        cloned.total_playtime_seconds = 0;
-        cloned.last_exit_code = None;
-        cloned.last_launch_crashed = false;
-        cloned.last_launch_state = "ready".to_string();
-        self.save_instance(&cloned)?;
-        Ok(cloned)
+            let mut cloned = self.load_instance(&new_id)?;
+            cloned.instance_id = new_id.clone();
+            cloned.name = new_id;
+            cloned.last_played.clear();
+            cloned.total_playtime_seconds = 0;
+            cloned.last_exit_code = None;
+            cloned.last_launch_crashed = false;
+            cloned.last_launch_state = "ready".to_string();
+            self.save_instance(&cloned)?;
+            Ok(cloned)
+        })();
+
+        if clone_res.is_err() && target_dir.exists() {
+            let _ = fs::remove_dir_all(&target_dir);
+        }
+        clone_res
     }
 }
 
