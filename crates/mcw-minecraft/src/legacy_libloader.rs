@@ -115,11 +115,16 @@ impl LegacyLibLoaderManager {
         }
         sources.sort();
 
+        let sources_for_scan = sources.clone();
         let mut dependencies: HashMap<String, LegacyLibLoaderDependency> =
-            Self::collect_dependencies(&sources)
-                .into_iter()
-                .filter(|(_, d)| Self::manageable(d))
-                .collect();
+            tokio::task::spawn_blocking(move || {
+                Self::collect_dependencies(&sources_for_scan)
+                    .into_iter()
+                    .filter(|(_, d)| Self::manageable(d))
+                    .collect()
+            })
+            .await
+            .map_err(|e| MinecraftError::InvalidMetadata(format!("LibLoader scan error: {e}")))?;
         if dependencies.is_empty() {
             return Ok(Vec::new());
         }

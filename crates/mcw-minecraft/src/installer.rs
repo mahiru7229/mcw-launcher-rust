@@ -107,7 +107,11 @@ impl<'a> VanillaLaunchPipeline<'a> {
         if loader_name == "fabric" || loader_name == "quilt" {
             let mods_dir = self.paths.minecraft_dir(&instance.instance_id).join("mods");
             if mods_dir.is_dir() {
-                required_java = required_java.max(detect_mods_required_java(&mods_dir));
+                let detected =
+                    tokio::task::spawn_blocking(move || detect_mods_required_java(&mods_dir))
+                        .await
+                        .unwrap_or(8);
+                required_java = required_java.max(detected);
             }
         }
         let allow_higher = matches!(loader_name.as_str(), "vanilla" | "fabric" | "quilt");
@@ -118,12 +122,19 @@ impl<'a> VanillaLaunchPipeline<'a> {
             current: 0,
             total: 1,
         });
-        let java = match JavaResolver::resolve(
-            required_java,
-            settings.java_path.as_deref(),
-            Some(&self.paths.runtimes_root),
-            allow_higher,
-        ) {
+        let pref_java = settings.java_path.clone();
+        let runtimes_root_owned = self.paths.runtimes_root.clone();
+        let java_res = tokio::task::spawn_blocking(move || {
+            JavaResolver::resolve(
+                required_java,
+                pref_java.as_deref(),
+                Some(&runtimes_root_owned),
+                allow_higher,
+            )
+        })
+        .await
+        .map_err(|e| MinecraftError::InvalidMetadata(format!("Java resolution task error: {e}")))?;
+        let java = match java_res {
             Ok(found) => found,
             Err(_) if settings.java_path.is_none() => {
                 let managed_major = JavaMajorPolicy::resolve(required_java)?;
@@ -209,32 +220,30 @@ impl<'a> VanillaLaunchPipeline<'a> {
         let game_dir = self.paths.minecraft_dir(&instance.instance_id);
         std::fs::create_dir_all(&game_dir)?;
 
-        // If managed Forge OptiFine mod exists, verify its SHA-256 before launching
+        // If managed Forge OptiFine mod exists, verify its integrity before launching
         if loader_name == "forge" {
-            OptiFineManager::apply_to_version(self.paths, instance, metadata.clone())?;
-            let libloader_notes =
-                LegacyLibLoaderManager::ensure(&game_dir, &loader_name, self.client).await?;
-            for note in libloader_notes {
-                progress.on_progress(ProgressEvent {
-                    stage: ProgressStage::DownloadingLibraries,
-                    message: note,
-                    current: 1,
-                    total: 1,
-                });
+            OptiFineManager::verify_forge_mod(self.paths, instance)?;
+            if is_legacy_libloader_mc_version(&base_version_id) {
+                let libloader_notes =
+                    LegacyLibLoaderManager::ensure(&game_dir, &loader_name, self.client).await?;
+                for note in libloader_notes {
+                    progress.on_progress(ProgressEvent {
+                        stage: ProgressStage::DownloadingLibraries,
+                        message: note,
+                        current: 1,
+                        total: 1,
+                    });
+                }
             }
         }
 
-        // 5. Download libraries & extract natives
+        // 5. Download libraries/extract natives & download assets concurrently
         let lib_mgr = LibraryManager::new(self.paths, self.client);
-        lib_mgr
-            .ensure_libraries(&metadata, Arc::clone(&progress))
-            .await?;
-
-        // 6. Download assets
         let asset_mgr = AssetManager::new(self.paths, self.client);
-        let asset_index_id = asset_mgr
-            .ensure_assets(&metadata, Arc::clone(&progress))
-            .await?;
+        let ((), asset_index_id) = tokio::try_join!(
+            lib_mgr.ensure_libraries(&metadata, Arc::clone(&progress)),
+            asset_mgr.ensure_assets(&metadata, Arc::clone(&progress)),
+        )?;
 
         // 6. Build classpath & launch arguments
         let libraries_dir = self.paths.libraries_dir();
@@ -414,5 +423,30 @@ fn sanitize_loader_version(loader_name: &str, raw_version: &str, game_version: &
         String::new()
     } else {
         ver
+    }
+}
+
+fn is_legacy_libloader_mc_version(game_version: &str) -> bool {
+    let trimmed = game_version.trim();
+    let Some(rest) = trimmed.strip_prefix("1.") else {
+        return false;
+    };
+    let minor_str = rest.split(['.', '-', ' ']).next().unwrap_or("");
+    minor_str.parse::<u32>().is_ok_and(|minor| minor <= 12)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_legacy_libloader_mc_version;
+
+    #[test]
+    fn gates_legacy_libloader_strictly_to_pre_1_13_forge_versions() {
+        assert!(is_legacy_libloader_mc_version("1.7.10"));
+        assert!(is_legacy_libloader_mc_version("1.8.9"));
+        assert!(is_legacy_libloader_mc_version("1.12.2"));
+        assert!(!is_legacy_libloader_mc_version("1.13"));
+        assert!(!is_legacy_libloader_mc_version("1.20.1"));
+        assert!(!is_legacy_libloader_mc_version("1.21.4"));
+        assert!(!is_legacy_libloader_mc_version("26.3"));
     }
 }

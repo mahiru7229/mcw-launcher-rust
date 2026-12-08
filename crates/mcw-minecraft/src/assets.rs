@@ -37,10 +37,17 @@ impl<'a> AssetManager<'a> {
             .with_size(index_info.size);
         self.client.download_file(&index_req).await?;
 
-        let raw = fs::read_to_string(&index_path)?;
-        let index: AssetIndex = serde_json::from_str(&raw)?;
-
-        let (cached_count, requests) = collect_missing_asset_requests(self.paths, &index)?;
+        let paths_owned = self.paths.clone();
+        let index_path_owned = index_path.clone();
+        let (cached_count, requests) = tokio::task::spawn_blocking(
+            move || -> Result<(u64, Vec<DownloadRequest>)> {
+                let raw = fs::read_to_string(&index_path_owned)?;
+                let index: AssetIndex = serde_json::from_str(&raw)?;
+                collect_missing_asset_requests(&paths_owned, &index)
+            },
+        )
+        .await
+        .map_err(|e| MinecraftError::InvalidMetadata(format!("Asset scan task error: {e}")))??;
         let missing_total = requests.len() as u64;
         let total_unique = cached_count + missing_total;
 

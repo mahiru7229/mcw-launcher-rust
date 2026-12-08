@@ -4,7 +4,6 @@ use mcw_models::minecraft::{DownloadArtifact, VersionMetadata};
 use mcw_models::progress::{ProgressEvent, ProgressSink, ProgressStage};
 use mcw_net::{DownloadClient, DownloadRequest};
 use mcw_storage::LauncherPaths;
-use sha1::{Digest, Sha1};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -57,24 +56,32 @@ impl<'a> LibraryManager<'a> {
             })
             .await?;
 
-        let natives: Vec<&PlannedLibrary> = planned.iter().filter(|p| p.is_native).collect();
-        if !natives.is_empty() {
+        let native_jobs: Vec<(PathBuf, String)> = planned
+            .iter()
+            .filter(|p| p.is_native)
+            .map(|p| (p.request.destination.clone(), p.sha1_marker.clone()))
+            .collect();
+        if !native_jobs.is_empty() {
             let natives_dir = self.paths.natives_dir(&version.id);
-            fs::create_dir_all(&natives_dir)?;
-            let total_natives = natives.len() as u64;
-            for (idx, native) in natives.iter().enumerate() {
-                Self::extract_native(
-                    &native.request.destination,
-                    &natives_dir,
-                    &native.sha1_marker,
-                )?;
-                progress.on_progress(ProgressEvent {
-                    stage: ProgressStage::ExtractingNatives,
-                    message: format!("Extracted native {}/{}", idx + 1, total_natives),
-                    current: (idx + 1) as u64,
-                    total: total_natives,
-                });
-            }
+            let prog_ext = Arc::clone(&progress);
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                fs::create_dir_all(&natives_dir)?;
+                let total_natives = native_jobs.len() as u64;
+                for (idx, (jar_path, marker)) in native_jobs.iter().enumerate() {
+                    Self::extract_native(jar_path, &natives_dir, marker)?;
+                    prog_ext.on_progress(ProgressEvent {
+                        stage: ProgressStage::ExtractingNatives,
+                        message: format!("Extracted native {}/{}", idx + 1, total_natives),
+                        current: (idx + 1) as u64,
+                        total: total_natives,
+                    });
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| {
+                MinecraftError::InvalidMetadata(format!("Native extraction task error: {e}"))
+            })??;
         }
 
         Ok(())
@@ -158,7 +165,7 @@ impl<'a> LibraryManager<'a> {
         fs::create_dir_all(&marker_dir)?;
 
         let file = File::open(native_jar)?;
-        let mut archive = ZipArchive::new(file)?;
+        let mut archive = ZipArchive::new(io::BufReader::new(file))?;
 
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i)?;
@@ -173,7 +180,7 @@ impl<'a> LibraryManager<'a> {
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let mut out = File::create(&target)?;
+            let mut out = io::BufWriter::with_capacity(64 * 1024, File::create(&target)?);
             io::copy(&mut entry, &mut out)?;
         }
 
@@ -229,17 +236,9 @@ impl<'a> LibraryManager<'a> {
             return Ok(false);
         }
         if let Some(ref expected_sha1) = artifact.sha1 {
-            let trimmed = expected_sha1.trim().to_ascii_lowercase();
+            let trimmed = expected_sha1.trim();
             if !trimmed.is_empty() {
-                let bytes = fs::read(&dest)?;
-                let mut hasher = Sha1::new();
-                hasher.update(&bytes);
-                let digest = hasher.finalize();
-                let mut hex = String::with_capacity(40);
-                for b in digest {
-                    hex.push_str(&format!("{b:02x}"));
-                }
-                return Ok(hex == trimmed);
+                return Ok(mcw_net::verify_file(&dest, Some(trimmed), artifact.size).is_ok());
             }
         }
         Ok(fs::metadata(&dest).map(|m| m.len() > 0).unwrap_or(false))

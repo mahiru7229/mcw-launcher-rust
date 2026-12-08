@@ -720,6 +720,49 @@ impl OptiFineManager {
         res
     }
 
+    /// Verifies the tracked Forge OptiFine mod file using cached SHA-1 (or streaming SHA-256 fallback).
+    pub fn verify_forge_mod(paths: &LauncherPaths, instance: &Instance) -> Result<()> {
+        let inst_dir = paths.instance_dir(&instance.instance_id);
+        let state = Self::state(&inst_dir);
+        if !state.installed {
+            return Ok(());
+        }
+        if !state.minecraft_version.is_empty() && state.minecraft_version != instance.version_id {
+            return Err(MinecraftError::InvalidMetadata(format!(
+                "Installed OptiFine targets Minecraft {}, not {}. Uninstall or reinstall OptiFine.",
+                state.minecraft_version, instance.version_id
+            )));
+        }
+        Self::verify_forge_mod_state(&state)
+    }
+
+    fn verify_forge_mod_state(state: &OptiFineState) -> Result<()> {
+        if state.mode == "forge_mod" && !state.installed_path.is_empty() {
+            let p = PathBuf::from(&state.installed_path);
+            if !p.is_file() {
+                return Err(MinecraftError::InvalidMetadata(
+                    "Managed OptiFine mod file is missing from mods/. Uninstall or reinstall OptiFine."
+                        .to_string(),
+                ));
+            }
+            if !state.sha1.is_empty() {
+                mcw_net::verify_file(&p, Some(&state.sha1), state.size).map_err(|_| {
+                    MinecraftError::InvalidMetadata(
+                        "Managed OptiFine mod failed SHA-1 integrity verification.".to_string(),
+                    )
+                })?;
+            } else if !state.sha256.is_empty() {
+                let actual = sha256_file_streaming(&p)?;
+                if actual != state.sha256 {
+                    return Err(MinecraftError::InvalidMetadata(
+                        "Managed OptiFine mod failed SHA-256 verification.".to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Applies the tracked standalone OptiFine profile on launch (or verifies managed Forge mod).
     pub fn apply_to_version(
         paths: &LauncherPaths,
@@ -748,23 +791,7 @@ impl OptiFineManager {
             let meta: VersionMetadata = serde_json::from_str(&raw)?;
             return Ok(meta);
         }
-        if state.mode == "forge_mod" && !state.installed_path.is_empty() {
-            let p = PathBuf::from(&state.installed_path);
-            if !p.is_file() {
-                return Err(MinecraftError::InvalidMetadata(
-                    "Managed OptiFine mod file is missing from mods/. Uninstall or reinstall OptiFine."
-                        .to_string(),
-                ));
-            }
-            if !state.sha256.is_empty() {
-                let actual = sha256_hex(&fs::read(&p)?);
-                if actual != state.sha256 {
-                    return Err(MinecraftError::InvalidMetadata(
-                        "Managed OptiFine mod failed SHA-256 verification.".to_string(),
-                    ));
-                }
-            }
-        }
+        Self::verify_forge_mod_state(&state)?;
         Ok(base_metadata)
     }
 
@@ -1073,6 +1100,21 @@ fn maven_coordinate_to_path(coord: &str) -> Option<PathBuf> {
     p.push(version);
     p.push(filename);
     Some(p)
+}
+
+fn sha256_file_streaming(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

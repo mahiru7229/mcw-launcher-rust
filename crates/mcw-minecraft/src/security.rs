@@ -7,6 +7,7 @@ use mcw_models::minecraft::{LibraryEntry, VersionManifestEntry, VersionMetadata}
 use mcw_net::{DownloadClient, DownloadRequest};
 use mcw_runtime::{SecurityAgentManager, SecurityAgentRuntimeState};
 use mcw_storage::{atomic_write_text, LauncherPaths};
+#[cfg(test)]
 use sha1::{Digest, Sha1};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -227,14 +228,12 @@ impl SecurityManager {
         java_major: u32,
         resolved_policy: &ResolvedSecurityPolicy,
     ) -> InstanceSecurityAssessment {
-        let client = DownloadClient::new();
         let instance_dir = paths.instance_dir(instance_id);
         let runtime_report = SecurityAgentManager::read_runtime_status(&instance_dir);
         let runtime_state = runtime_report
             .as_ref()
             .map(|r| r.state)
             .unwrap_or(SecurityAgentRuntimeState::NotLoaded);
-        let _ = client;
 
         let base_version_id = merged_metadata
             .inherits_from
@@ -628,9 +627,7 @@ impl MojangLibrarySync {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                Some(expected) => file_sha1_hex(&version_json_path)
-                    .map(|actual| actual.eq_ignore_ascii_case(expected))
-                    .unwrap_or(false),
+                Some(expected) => mcw_net::verify_file(&version_json_path, Some(expected), 0).is_ok(),
                 None => false,
             }
         } else {
@@ -897,18 +894,6 @@ fn extract_maven_version(coord: &str) -> Option<String> {
     } else {
         Some(ver.to_string())
     }
-}
-
-fn file_sha1_hex(path: &Path) -> Result<String> {
-    let bytes = fs::read(path)?;
-    let mut hasher = Sha1::new();
-    hasher.update(&bytes);
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(40);
-    for b in digest {
-        out.push_str(&format!("{b:02x}"));
-    }
-    Ok(out)
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
