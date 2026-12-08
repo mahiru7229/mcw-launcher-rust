@@ -1,12 +1,20 @@
 use crate::java::JavaMajorPolicy;
 use regex::Regex;
+use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::Read;
-use std::path::Path;
+use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 use zip::ZipArchive;
 
 const CLASS_MAGIC: u32 = 0xCAFE_BABE;
 const MAX_CLASSES_PER_JAR: usize = 12;
+
+fn jar_java_cache() -> &'static Mutex<HashMap<PathBuf, (u64, u128, u32)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (u64, u128, u32)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// Scan all `.jar` files in `mods_dir` and return the highest Java major version
 /// required by their `fabric.mod.json` / `quilt.mod.json` or `.class` bytecode headers.
@@ -33,6 +41,9 @@ pub fn detect_mods_required_java(mods_dir: &Path) -> u32 {
         let jar_major = detect_jar_required_java(&path);
         if jar_major > detected {
             detected = jar_major.min(max_supported);
+            if detected >= max_supported {
+                break;
+            }
         }
     }
 
@@ -44,10 +55,34 @@ pub fn detect_mods_required_java(mods_dir: &Path) -> u32 {
 /// 2. `quilt.mod.json` -> `quilt_loader.depends` (`id == "java"`)
 /// 3. Up to 12 `.class` files' 8-byte headers (`0xCAFEBABE`, `major - 44`)
 pub fn detect_jar_required_java(jar_path: &Path) -> u32 {
+    let meta = fs::metadata(jar_path).ok();
+    let (file_len, mtime_ns) = meta
+        .as_ref()
+        .map(|m| {
+            let ns = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (m.len(), ns)
+        })
+        .unwrap_or((0, 0));
+
+    if mtime_ns > 0 {
+        if let Ok(guard) = jar_java_cache().lock() {
+            if let Some((c_len, c_mtime, c_major)) = guard.get(jar_path) {
+                if *c_len == file_len && *c_mtime == mtime_ns {
+                    return *c_major;
+                }
+            }
+        }
+    }
+
     let Ok(file) = File::open(jar_path) else {
         return 8;
     };
-    let Ok(mut archive) = ZipArchive::new(file) else {
+    let Ok(mut archive) = ZipArchive::new(BufReader::new(file)) else {
         return 8;
     };
 
@@ -67,20 +102,23 @@ pub fn detect_jar_required_java(jar_path: &Path) -> u32 {
         }
     }
 
-    let mut inspected = 0usize;
-    for i in 0..archive.len() {
-        let Ok(mut entry) = archive.by_index(i) else {
+    let class_names: Vec<String> = archive
+        .file_names()
+        .filter(|name| {
+            if !name.ends_with(".class") {
+                return false;
+            }
+            let lower = name.to_ascii_lowercase();
+            lower != "module-info.class" && !lower.starts_with("meta-inf/versions/")
+        })
+        .take(MAX_CLASSES_PER_JAR)
+        .map(str::to_string)
+        .collect();
+
+    for name in class_names {
+        let Ok(mut entry) = archive.by_name(&name) else {
             continue;
         };
-        let name = entry.name();
-        if !name.ends_with(".class") {
-            continue;
-        }
-        let lower = name.to_ascii_lowercase();
-        if lower == "module-info.class" || lower.starts_with("meta-inf/versions/") {
-            continue;
-        }
-
         let mut header = [0u8; 8];
         if entry.read_exact(&mut header).is_ok() {
             let magic = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
@@ -89,10 +127,11 @@ pub fn detect_jar_required_java(jar_path: &Path) -> u32 {
                 detected = detected.max(major - 44);
             }
         }
+    }
 
-        inspected += 1;
-        if inspected >= MAX_CLASSES_PER_JAR {
-            break;
+    if mtime_ns > 0 {
+        if let Ok(mut guard) = jar_java_cache().lock() {
+            guard.insert(jar_path.to_path_buf(), (file_len, mtime_ns, detected));
         }
     }
 
@@ -134,7 +173,9 @@ fn extract_java_spec_major(spec: &serde_json::Value) -> u32 {
         serde_json::Value::Number(n) => n.as_u64().map(|v| (v as u32).max(8)).unwrap_or(8),
         serde_json::Value::Array(arr) => arr.iter().map(extract_java_spec_major).min().unwrap_or(8),
         serde_json::Value::String(s) => {
-            let re = Regex::new(r"(?:>=|>|=|~|\^)?\s*(?:1\.)?(\d+)").unwrap();
+            static JAVA_SPEC_RE: OnceLock<Regex> = OnceLock::new();
+            let re = JAVA_SPEC_RE
+                .get_or_init(|| Regex::new(r"(?:>=|>|=|~|\^)?\s*(?:1\.)?(\d+)").unwrap());
             re.captures_iter(s)
                 .filter_map(|c| c.get(1)?.as_str().parse::<u32>().ok())
                 .filter(|&v| v >= 8)

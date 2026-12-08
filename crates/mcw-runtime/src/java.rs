@@ -1,10 +1,12 @@
 use crate::java_diagnostics::JavaRecoveryDiagnostics;
 use crate::{Result, RuntimeError};
 use regex::Regex;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 pub struct JavaMajorPolicy;
 
@@ -20,7 +22,8 @@ impl JavaMajorPolicy {
         }
 
         let trimmed = game_version.trim();
-        let re = Regex::new(r"^1\.(\d+)(?:\.(\d+))?$").unwrap();
+        static MC_VER_RE: OnceLock<Regex> = OnceLock::new();
+        let re = MC_VER_RE.get_or_init(|| Regex::new(r"^1\.(\d+)(?:\.(\d+))?$").unwrap());
         let Some(caps) = re.captures(trimmed) else {
             return Ok(8);
         };
@@ -76,6 +79,55 @@ pub struct JavaInstallation {
 
 pub struct JavaDiscovery;
 
+type ProbeCacheEntry = (u64, u128, u32, String);
+
+fn java_probe_cache() -> &'static Mutex<HashMap<PathBuf, ProbeCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, ProbeCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn jdk_root_dir(executable: &Path) -> PathBuf {
+    match executable.parent() {
+        Some(parent)
+            if parent
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("bin")) =>
+        {
+            parent.parent().unwrap_or(parent).to_path_buf()
+        }
+        Some(parent) => parent.to_path_buf(),
+        None => executable.to_path_buf(),
+    }
+}
+
+pub(crate) fn parse_release_file_map(jdk_root: &Path) -> Option<HashMap<String, String>> {
+    let raw = std::fs::read_to_string(jdk_root.join("release")).ok()?;
+    let mut map = HashMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            let val = v.trim().trim_matches('"').trim_matches('\'');
+            if !key.is_empty() && !val.is_empty() {
+                map.insert(key.to_string(), val.to_string());
+            }
+        }
+    }
+    (!map.is_empty()).then_some(map)
+}
+
+fn probe_from_release_file(java_exe: &Path) -> Option<(u32, String)> {
+    let jdk_root = jdk_root_dir(java_exe);
+    let map = parse_release_file_map(&jdk_root)?;
+    let version_string = map.get("JAVA_VERSION")?.clone();
+    let major = parse_major_from_version_string(&version_string)?;
+    Some((major, version_string))
+}
+
 impl JavaDiscovery {
     pub fn discover(runtimes_root: Option<&Path>) -> Vec<JavaInstallation> {
         let mut candidates: Vec<PathBuf> = Vec::new();
@@ -123,6 +175,17 @@ impl JavaDiscovery {
             }
         }
 
+        Self::collect_and_probe(candidates)
+    }
+
+    pub fn discover_in_dir(root: &Path) -> Vec<JavaInstallation> {
+        let mut candidates = Vec::new();
+        let exe_name = if cfg!(windows) { "java.exe" } else { "java" };
+        Self::scan_jdk_parent(root, exe_name, &mut candidates);
+        Self::collect_and_probe(candidates)
+    }
+
+    fn collect_and_probe(candidates: Vec<PathBuf>) -> Vec<JavaInstallation> {
         let mut seen = HashSet::new();
         let mut found = Vec::new();
 
@@ -159,21 +222,60 @@ impl JavaDiscovery {
     }
 
     pub fn probe(java_exe: &Path) -> Option<JavaInstallation> {
-        let mut cmd = Command::new(java_exe);
-        cmd.arg("-version");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
+        let meta = std::fs::metadata(java_exe).ok()?;
+        if !meta.is_file() {
+            return None;
         }
-        let output = cmd.output().ok()?;
-        let combined = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let (major, version_string) = parse_java_version_output(&combined)?;
+        let file_len = meta.len();
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let cache_key =
+            strip_verbatim_prefix(std::fs::canonicalize(java_exe).unwrap_or_else(|_| java_exe.to_path_buf()));
+
+        if mtime_ns > 0 {
+            if let Ok(guard) = java_probe_cache().lock() {
+                if let Some((c_len, c_mtime, major, version_string)) = guard.get(&cache_key) {
+                    if *c_len == file_len && *c_mtime == mtime_ns {
+                        return Some(JavaInstallation {
+                            path: java_exe.to_path_buf(),
+                            major: *major,
+                            version_string: version_string.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        let (major, version_string) = if let Some(parsed) = probe_from_release_file(java_exe) {
+            parsed
+        } else {
+            let mut cmd = Command::new(java_exe);
+            cmd.arg("-version");
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let output = cmd.output().ok()?;
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            parse_java_version_output(&combined)?
+        };
+
+        if mtime_ns > 0 {
+            if let Ok(mut guard) = java_probe_cache().lock() {
+                guard.insert(cache_key, (file_len, mtime_ns, major, version_string.clone()));
+            }
+        }
+
         Some(JavaInstallation {
             path: java_exe.to_path_buf(),
             major,
@@ -200,7 +302,8 @@ pub fn prefer_javaw_on_windows(java_exe: &Path) -> PathBuf {
 }
 
 pub fn parse_java_version_output(output: &str) -> Option<(u32, String)> {
-    let re = Regex::new(r#"version\s+"([^"]+)""#).ok()?;
+    static VER_RE: OnceLock<Regex> = OnceLock::new();
+    let re = VER_RE.get_or_init(|| Regex::new(r#"version\s+"([^"]+)""#).unwrap());
     let version_str = re.captures(output)?.get(1)?.as_str().to_string();
     let major = parse_major_from_version_string(&version_str)?;
     Some((major, version_str))
@@ -276,39 +379,22 @@ impl JavaResolver {
             return Ok(info);
         }
 
-        let discovered = JavaDiscovery::discover(runtimes_root);
         let accepted = JavaMajorPolicy::accepted_majors(required_major, allow_higher)?;
 
-        // 1. Prefer exact match in accepted order (required, managed, then higher).
-        for target_major in &accepted {
-            if let Some(found) = discovered.iter().find(|j| j.major == *target_major) {
-                JavaRecoveryDiagnostics::record(
-                    "java.resolve.discovered",
-                    format!(
-                        "Selected Java {} (required {}+) at {}",
-                        found.major,
-                        required_major,
-                        found.path.display()
-                    ),
-                );
-                return Ok(found.clone());
+        if let Some(root) = runtimes_root {
+            let managed_found = JavaDiscovery::discover_in_dir(root);
+            if let Some(found) =
+                pick_matching_installation(&managed_found, required_major, &accepted, allow_higher)
+            {
+                return Ok(found);
             }
         }
 
-        // 2. If allow_higher, also accept any installed Java >= required_major (e.g. Java 22/23/24/25).
-        if allow_higher {
-            if let Some(found) = discovered.iter().find(|j| j.major >= required_major) {
-                JavaRecoveryDiagnostics::record(
-                    "java.resolve.higher",
-                    format!(
-                        "Selected higher Java {} (required {}+) at {}",
-                        found.major,
-                        required_major,
-                        found.path.display()
-                    ),
-                );
-                return Ok(found.clone());
-            }
+        let discovered = JavaDiscovery::discover(runtimes_root);
+        if let Some(found) =
+            pick_matching_installation(&discovered, required_major, &accepted, allow_higher)
+        {
+            return Ok(found);
         }
 
         JavaRecoveryDiagnostics::record(
@@ -320,6 +406,47 @@ impl JavaResolver {
             managed,
         })
     }
+}
+
+fn pick_matching_installation(
+    discovered: &[JavaInstallation],
+    required_major: u32,
+    accepted: &[u32],
+    allow_higher: bool,
+) -> Option<JavaInstallation> {
+    // 1. Prefer exact match in accepted order (required, managed, then higher).
+    for target_major in accepted {
+        if let Some(found) = discovered.iter().find(|j| j.major == *target_major) {
+            JavaRecoveryDiagnostics::record(
+                "java.resolve.discovered",
+                format!(
+                    "Selected Java {} (required {}+) at {}",
+                    found.major,
+                    required_major,
+                    found.path.display()
+                ),
+            );
+            return Some(found.clone());
+        }
+    }
+
+    // 2. If allow_higher, also accept any installed Java >= required_major (e.g. Java 22/23/24/25).
+    if allow_higher {
+        if let Some(found) = discovered.iter().find(|j| j.major >= required_major) {
+            JavaRecoveryDiagnostics::record(
+                "java.resolve.higher",
+                format!(
+                    "Selected higher Java {} (required {}+) at {}",
+                    found.major,
+                    required_major,
+                    found.path.display()
+                ),
+            );
+            return Some(found.clone());
+        }
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -388,6 +515,30 @@ mod tests {
         assert_eq!(prefer_javaw_on_windows(&java_exe), javaw_exe);
         #[cfg(not(target_os = "windows"))]
         assert_eq!(prefer_javaw_on_windows(&java_exe), java_exe);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_reads_jdk_release_file_without_spawning_jvm() {
+        let dir = std::env::temp_dir().join(format!("mcw_java_release_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let exe_name = if cfg!(windows) { "java.exe" } else { "java" };
+        let java_exe = bin_dir.join(exe_name);
+        // Write a dummy non-executable file: only succeeds if `release` fast-path avoids spawning JVM.
+        std::fs::write(&java_exe, b"not-a-real-binary").unwrap();
+        std::fs::write(
+            dir.join("release"),
+            "IMPLEMENTOR=\"Eclipse Adoptium\"\nJAVA_VERSION=\"21.0.5\"\nOS_ARCH=\"amd64\"\n",
+        )
+        .unwrap();
+
+        let info = JavaDiscovery::probe(&java_exe).expect("should resolve from release file");
+        assert_eq!(info.major, 21);
+        assert_eq!(info.version_string, "21.0.5");
+        assert_eq!(info.path, java_exe);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

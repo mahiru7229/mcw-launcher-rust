@@ -1,4 +1,4 @@
-use crate::java::{JavaDiscovery, JavaInstallation};
+use crate::java::{jdk_root_dir, parse_release_file_map, JavaDiscovery, JavaInstallation};
 use crate::{Result, RuntimeError};
 use regex::Regex;
 use std::collections::{HashMap, VecDeque};
@@ -86,7 +86,10 @@ pub struct JavaDiagnosticsManager;
 impl JavaDiagnosticsManager {
     /// Parses JVM `-XshowSettings:properties` output into key -> value pairs.
     pub fn parse_properties(output: &str) -> HashMap<String, String> {
-        let re = Regex::new(r"^\s*([^=]+?)\s*=\s*(.*?)\s*$").expect("valid property regex");
+        static PROP_RE: OnceLock<Regex> = OnceLock::new();
+        let re = PROP_RE.get_or_init(|| {
+            Regex::new(r"^\s*([^=]+?)\s*=\s*(.*?)\s*$").expect("valid property regex")
+        });
         let mut properties = HashMap::new();
         for line in output.lines() {
             if let Some(caps) = re.captures(line) {
@@ -103,10 +106,20 @@ impl JavaDiagnosticsManager {
     /// Probes all discovered Java installations with vendor, arch, bitness, and source metadata.
     pub fn scan(runtimes_root: Option<&Path>) -> Vec<JavaDiagnostic> {
         let installs = JavaDiscovery::discover(runtimes_root);
-        let mut diagnostics: Vec<JavaDiagnostic> = installs
-            .iter()
-            .map(|j| Self::inspect(j, runtimes_root))
-            .collect();
+        let mut diagnostics: Vec<JavaDiagnostic> = if installs.len() <= 1 {
+            installs
+                .iter()
+                .map(|j| Self::inspect(j, runtimes_root))
+                .collect()
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = installs
+                    .iter()
+                    .map(|j| scope.spawn(move || Self::inspect(j, runtimes_root)))
+                    .collect();
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            })
+        };
         diagnostics.sort_by(|a, b| {
             a.major_version
                 .cmp(&b.major_version)
@@ -125,9 +138,16 @@ impl JavaDiagnosticsManager {
         diagnostics
     }
 
-    /// Inspects a single `JavaInstallation` for full properties (`java -XshowSettings:properties -version`).
+    /// Inspects a single `JavaInstallation` for full properties (`release` fast-path with
+    /// `java -XshowSettings:properties -version` fallback).
     pub fn inspect(java: &JavaInstallation, runtimes_root: Option<&Path>) -> JavaDiagnostic {
-        let props = Self::read_properties(&java.path);
+        let props = Self::read_release_properties(&java.path)
+            .filter(|p| {
+                p.get("java.version").is_some_and(|s| !s.is_empty())
+                    && p.get("java.vendor").is_some_and(|s| !s.is_empty())
+                    && p.get("os.arch").is_some_and(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| Self::read_properties(&java.path));
         let version_string = props
             .get("java.version")
             .cloned()
@@ -170,6 +190,23 @@ impl JavaDiagnosticsManager {
         }
     }
 
+    fn read_release_properties(executable: &Path) -> Option<HashMap<String, String>> {
+        let root = Self::java_root_dir(executable);
+        let release = parse_release_file_map(&root)?;
+        let mut props = HashMap::new();
+        props.insert("java.home".to_string(), root.to_string_lossy().to_string());
+        if let Some(ver) = release.get("JAVA_VERSION") {
+            props.insert("java.version".to_string(), ver.clone());
+        }
+        if let Some(vendor) = release.get("IMPLEMENTOR") {
+            props.insert("java.vendor".to_string(), vendor.clone());
+        }
+        if let Some(arch) = release.get("OS_ARCH") {
+            props.insert("os.arch".to_string(), arch.clone());
+        }
+        Some(props)
+    }
+
     fn read_properties(executable: &Path) -> HashMap<String, String> {
         let console_exe = console_java_executable(executable);
         let mut cmd = Command::new(&console_exe);
@@ -193,18 +230,7 @@ impl JavaDiagnosticsManager {
 
     /// Returns the JDK root directory containing `executable` (parent of `bin/`).
     pub fn java_root_dir(executable: &Path) -> PathBuf {
-        match executable.parent() {
-            Some(parent)
-                if parent
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|s| s.eq_ignore_ascii_case("bin")) =>
-            {
-                parent.parent().unwrap_or(parent).to_path_buf()
-            }
-            Some(parent) => parent.to_path_buf(),
-            None => executable.to_path_buf(),
-        }
+        jdk_root_dir(executable)
     }
 
     /// Safely uninstalls a launcher-managed Java runtime under `runtimes_root`.
