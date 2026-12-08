@@ -2,14 +2,14 @@ use crate::launcher::LaunchSpec;
 use crate::Result;
 use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter as AsyncBufWriter};
 use tokio::process::{Child, Command};
+use tokio::sync::{mpsc, Notify};
 use tracing::info;
 
 const LOG_TAIL_CAPACITY: usize = 200;
@@ -133,6 +133,7 @@ impl Drop for Win32JobGuard {
 #[derive(Clone)]
 pub struct ProcessControl {
     stop_requested: Arc<AtomicBool>,
+    stop_notify: Arc<Notify>,
     #[cfg(windows)]
     job: Arc<Mutex<Option<Win32JobGuard>>>,
 }
@@ -149,6 +150,7 @@ impl ProcessControl {
                 }
             }
         }
+        self.stop_notify.notify_waiters();
     }
 
     pub fn is_stop_requested(&self) -> bool {
@@ -164,6 +166,7 @@ pub struct SupervisedProcess {
     tail: Arc<Mutex<VecDeque<String>>>,
     stdout_task: Option<tokio::task::JoinHandle<()>>,
     stderr_task: Option<tokio::task::JoinHandle<()>>,
+    log_writer_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl SupervisedProcess {
@@ -234,25 +237,30 @@ impl SupervisedProcess {
             None
         };
 
-        let log_writer: Option<Arc<Mutex<BufWriter<File>>>> = log_file_path.and_then(|p| {
+        let (log_tx, log_writer_task) = match log_file_path.and_then(|p| {
             if let Some(parent) = p.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            File::create(p)
-                .ok()
-                .map(|f| Arc::new(Mutex::new(BufWriter::new(f))))
-        });
+            File::create(p).ok()
+        }) {
+            Some(file) => {
+                let (tx, rx) = mpsc::unbounded_channel::<String>();
+                let handle = tokio::spawn(run_log_writer(file, rx));
+                (Some(tx), Some(handle))
+            }
+            None => (None, None),
+        };
 
         let tail = Arc::new(Mutex::new(VecDeque::with_capacity(LOG_TAIL_CAPACITY)));
 
         let stdout_task = child.stdout.take().map(|stdout| {
             let sink = Arc::clone(&sink);
             let tail = Arc::clone(&tail);
-            let writer = log_writer.clone();
+            let writer_tx = log_tx.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    record_log_line(&tail, &writer, &line);
+                    record_log_line(&tail, writer_tx.as_ref(), &line);
                     sink.on_log(LogLine {
                         stream: LogStream::Stdout,
                         text: line,
@@ -264,11 +272,11 @@ impl SupervisedProcess {
         let stderr_task = child.stderr.take().map(|stderr| {
             let sink = Arc::clone(&sink);
             let tail = Arc::clone(&tail);
-            let writer = log_writer.clone();
+            let writer_tx = log_tx.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    record_log_line(&tail, &writer, &line);
+                    record_log_line(&tail, writer_tx.as_ref(), &line);
                     sink.on_log(LogLine {
                         stream: LogStream::Stderr,
                         text: line,
@@ -276,9 +284,11 @@ impl SupervisedProcess {
                 }
             })
         });
+        drop(log_tx);
 
         let control = ProcessControl {
             stop_requested: Arc::new(AtomicBool::new(false)),
+            stop_notify: Arc::new(Notify::new()),
             #[cfg(windows)]
             job: Arc::new(Mutex::new(job_guard)),
         };
@@ -291,6 +301,7 @@ impl SupervisedProcess {
             tail,
             stdout_task,
             stderr_task,
+            log_writer_task,
         })
     }
 
@@ -303,13 +314,31 @@ impl SupervisedProcess {
     }
 
     pub async fn wait(mut self) -> Result<ProcessExitReport> {
-        let status = self.child.wait().await?;
+        let stop_notified = self.control.stop_notify.notified();
+        tokio::pin!(stop_notified);
+        stop_notified.as_mut().enable();
+
+        let status = if self.control.is_stop_requested() {
+            let _ = self.child.start_kill();
+            self.child.wait().await?
+        } else {
+            tokio::select! {
+                res = self.child.wait() => res?,
+                _ = &mut stop_notified => {
+                    let _ = self.child.start_kill();
+                    self.child.wait().await?
+                }
+            }
+        };
         let duration_secs = self.started_at.elapsed().as_secs();
 
         if let Some(t) = self.stdout_task.take() {
             let _ = t.await;
         }
         if let Some(t) = self.stderr_task.take() {
+            let _ = t.await;
+        }
+        if let Some(t) = self.log_writer_task.take() {
             let _ = t.await;
         }
 
@@ -340,9 +369,53 @@ impl SupervisedProcess {
     }
 }
 
+async fn run_log_writer(file: File, mut rx: mpsc::UnboundedReceiver<String>) {
+    let mut bw = AsyncBufWriter::with_capacity(64 * 1024, tokio::fs::File::from_std(file));
+    let mut dirty = false;
+    let mut flush_tick = tokio::time::interval(Duration::from_millis(250));
+    flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            maybe_line = rx.recv() => {
+                let Some(line) = maybe_line else {
+                    break;
+                };
+                let _ = bw.write_all(line.as_bytes()).await;
+                let _ = bw.write_all(b"\n").await;
+                dirty = true;
+                for _ in 0..512 {
+                    match rx.try_recv() {
+                        Ok(next_line) => {
+                            let _ = bw.write_all(next_line.as_bytes()).await;
+                            let _ = bw.write_all(b"\n").await;
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => {
+                            if dirty {
+                                let _ = bw.flush().await;
+                                dirty = false;
+                            }
+                            break;
+                        }
+                        Err(mpsc::error::TryRecvError::Disconnected) => break,
+                    }
+                }
+            }
+            _ = flush_tick.tick(), if dirty => {
+                let _ = bw.flush().await;
+                dirty = false;
+            }
+        }
+    }
+
+    if dirty {
+        let _ = bw.flush().await;
+    }
+}
+
 fn record_log_line(
     tail: &Arc<Mutex<VecDeque<String>>>,
-    writer: &Option<Arc<Mutex<BufWriter<File>>>>,
+    writer_tx: Option<&mpsc::UnboundedSender<String>>,
     line: &str,
 ) {
     if let Ok(mut q) = tail.lock() {
@@ -351,11 +424,8 @@ fn record_log_line(
         }
         q.push_back(line.to_string());
     }
-    if let Some(ref w) = writer {
-        if let Ok(mut bw) = w.lock() {
-            let _ = writeln!(bw, "{line}");
-            let _ = bw.flush();
-        }
+    if let Some(tx) = writer_tx {
+        let _ = tx.send(line.to_string());
     }
 }
 
