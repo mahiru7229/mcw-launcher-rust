@@ -43,11 +43,14 @@ impl DownloadJournal {
         }
         let json = serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string());
         let part = path.with_extension(format!("json.{}.part", std::process::id()));
-        fs::write(&part, format!("{json}\n"))?;
-        if path.exists() {
-            let _ = fs::remove_file(&path);
+        if let Err(err) = fs::write(&part, format!("{json}\n")) {
+            let _ = fs::remove_file(&part);
+            return Err(err);
         }
-        fs::rename(&part, &path)?;
+        if let Err(err) = fs::rename(&part, &path) {
+            let _ = fs::remove_file(&part);
+            return Err(err);
+        }
         Ok(())
     }
 

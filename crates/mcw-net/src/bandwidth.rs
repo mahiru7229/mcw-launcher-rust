@@ -1,8 +1,11 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const BYTES_PER_MEGABYTE: f64 = 1024.0 * 1024.0;
 pub const MAX_LIMIT_MBPS: f64 = 1024.0;
+
+static LIMIT_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug)]
 struct LimiterState {
@@ -38,6 +41,7 @@ pub fn set_global_bandwidth_limit_mbps(mbps: f64) -> f64 {
             guard.next_available_at = Instant::now();
         }
     }
+    LIMIT_ACTIVE.store(new_bps > 0.0, Ordering::Relaxed);
     normalized
 }
 
@@ -70,7 +74,7 @@ fn compute_throttle_delay(
 
 /// Pace async downloads to honor the configured `download_limit_mbps` without holding locks across `.await`.
 pub async fn throttle_bytes(byte_count: usize) {
-    if byte_count == 0 {
+    if byte_count == 0 || !LIMIT_ACTIVE.load(Ordering::Relaxed) {
         return;
     }
     let delay = {
