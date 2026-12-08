@@ -23,6 +23,7 @@ impl McwApp {
         let store = InstanceStore::new(&self.paths);
         self.instances = store.list_instances().unwrap_or_default();
         self.security_assessments.clear();
+        self.clear_all_instance_ui_caches();
         if let Some(ref sel) = self.selected_instance_id {
             if !self.instances.iter().any(|i| &i.instance_id == sel) {
                 self.selected_instance_id = None;
@@ -33,6 +34,116 @@ impl McwApp {
         }
         self.refresh_pending_manual_counts();
         self.sync_selected_from_cache();
+    }
+
+    pub(crate) fn clear_all_instance_ui_caches(&mut self) {
+        self.instance_pack_cache.clear();
+        self.instance_modpack_flag_cache.clear();
+        self.instance_provenance_cache.clear();
+        self.instance_optifine_cache.clear();
+        self.instance_export_origin_cache.clear();
+        self.instance_log_status_cache.clear();
+        self.security_agent_exists_cache = None;
+    }
+
+    pub(crate) fn invalidate_instance_ui_caches(&mut self, inst_id: &str) {
+        self.instance_pack_cache.remove(inst_id);
+        self.instance_modpack_flag_cache.remove(inst_id);
+        self.instance_provenance_cache.remove(inst_id);
+        self.instance_optifine_cache.remove(inst_id);
+        self.instance_export_origin_cache.remove(inst_id);
+        self.instance_log_status_cache.remove(inst_id);
+    }
+
+    pub(crate) fn cached_installed_pack(&mut self, inst_id: &str) -> Option<InstalledPackOrigin> {
+        if let Some(hit) = self.instance_pack_cache.get(inst_id) {
+            return hit.clone();
+        }
+        let detected = detect_installed_pack(&self.paths.instance_dir(inst_id));
+        self.instance_pack_cache
+            .insert(inst_id.to_string(), detected.clone());
+        detected
+    }
+
+    pub(crate) fn cached_is_modpack(&mut self, inst: &Instance) -> bool {
+        if let Some(&hit) = self.instance_modpack_flag_cache.get(&inst.instance_id) {
+            return hit;
+        }
+        let flag = is_verified_or_imported_modpack(
+            &self.paths.instance_dir(&inst.instance_id),
+            &inst.icon_origin,
+        );
+        self.instance_modpack_flag_cache
+            .insert(inst.instance_id.clone(), flag);
+        flag
+    }
+
+    pub(crate) fn ensure_provenance_cached(&mut self, inst_id: &str) {
+        if !self.instance_provenance_cache.contains_key(inst_id) {
+            let loaded = ModProvenanceRegistry::load(&self.paths.instance_dir(inst_id));
+            self.instance_provenance_cache
+                .insert(inst_id.to_string(), loaded);
+        }
+    }
+
+    pub(crate) fn cached_optifine_state(&mut self, inst_id: &str) -> OptiFineState {
+        if let Some(hit) = self.instance_optifine_cache.get(inst_id) {
+            return hit.clone();
+        }
+        let state = OptiFineManager::state(&self.paths.instance_dir(inst_id));
+        self.instance_optifine_cache
+            .insert(inst_id.to_string(), state.clone());
+        state
+    }
+
+    pub(crate) fn cached_export_origin(&mut self, inst: &Instance) -> InstanceExportOrigin {
+        if let Some(&hit) = self.instance_export_origin_cache.get(&inst.instance_id) {
+            return hit;
+        }
+        let origin = detect_export_origin(
+            &self.paths.instance_dir(&inst.instance_id),
+            &inst.icon_origin,
+        );
+        self.instance_export_origin_cache
+            .insert(inst.instance_id.clone(), origin);
+        origin
+    }
+
+    pub(crate) fn cached_log_status(&mut self, inst_id: &str) -> (bool, Option<PathBuf>) {
+        if let Some((log_exists, crash_path, checked_at)) =
+            self.instance_log_status_cache.get(inst_id)
+        {
+            if checked_at.elapsed() < Duration::from_secs(2) {
+                return (*log_exists, crash_path.clone());
+            }
+        }
+        let log_exists = self
+            .paths
+            .logs_root
+            .join(format!("{inst_id}-latest.log"))
+            .is_file();
+        let crash_path = find_latest_crash_report(&self.paths.minecraft_dir(inst_id));
+        self.instance_log_status_cache.insert(
+            inst_id.to_string(),
+            (log_exists, crash_path.clone(), Instant::now()),
+        );
+        (log_exists, crash_path)
+    }
+
+    pub(crate) fn cached_security_agent_exists(&mut self) -> bool {
+        if let Some((exists, checked_at)) = self.security_agent_exists_cache {
+            if checked_at.elapsed() < Duration::from_secs(3) {
+                return exists;
+            }
+        }
+        let exists = self
+            .paths
+            .cache_root
+            .join("security_agent")
+            .join(mcw_runtime::security_agent::SECURITY_AGENT_FILENAME)
+            .is_file();
+        self.security_agent_exists_cache = Some((exists, Instant::now()));
+        exists
     }
 
     pub(crate) fn assess_instance_security(
@@ -966,8 +1077,7 @@ impl McwApp {
         let mitigate_minecraft2shell = self.prefs.mitigate_minecraft2shell;
         let warn_auto_accept_server_rp = self.prefs.warn_auto_accept_server_resource_packs;
         let forge_policy_str = self.prefs.forge_preflight_failure_policy.clone();
-        let is_official_pack =
-            detect_installed_pack(&self.paths.instance_dir(&inst.instance_id)).is_some();
+        let is_official_pack = self.cached_installed_pack(&inst.instance_id).is_some();
         let launch_check_disabled = settings.is_launch_checking_disabled(is_official_pack);
         let always_allow_preflight =
             bypass_preflight || settings.forge_preflight_always_allow || launch_check_disabled;
@@ -2316,11 +2426,8 @@ impl McwApp {
         self.start_direct_mod_file_install_for(choice, inst, ctx);
     }
 
-    pub(crate) fn is_instance_modpack_protected(&self, inst: &Instance) -> bool {
-        let is_modpack = is_verified_or_imported_modpack(
-            &self.paths.instance_dir(&inst.instance_id),
-            &inst.icon_origin,
-        );
+    pub(crate) fn is_instance_modpack_protected(&mut self, inst: &Instance) -> bool {
+        let is_modpack = self.cached_is_modpack(inst);
         let settings = self
             .selected_settings
             .as_ref()
@@ -3315,6 +3422,7 @@ impl McwApp {
                     match result {
                         Ok(file_name) => {
                             self.mods_cache.remove(&instance_id);
+                            self.invalidate_instance_ui_caches(&instance_id);
                             if self.selected_instance_id.as_deref() == Some(instance_id.as_str())
                                 && (self.active_tab == DetailTab::Mods
                                     || (self.revealed_tab_counts_instance.as_deref()
@@ -3362,6 +3470,7 @@ impl McwApp {
                     match result {
                         Ok(count) => {
                             self.mods_cache.remove(&instance_id);
+                            self.invalidate_instance_ui_caches(&instance_id);
                             self.mod_update_candidates.clear();
                             if self.selected_instance_id.as_deref() == Some(instance_id.as_str()) {
                                 self.load_mods_async(&instance_id, ctx, true);
@@ -3669,6 +3778,7 @@ impl McwApp {
                     control,
                 } => {
                     self.last_launch_log_msg.remove(&instance_id);
+                    self.invalidate_instance_ui_caches(&instance_id);
                     if let Some(tid) = self.launch_task_ids.remove(&instance_id) {
                         self.finish_task(tid);
                     }
@@ -3710,6 +3820,7 @@ impl McwApp {
                     report,
                 } => {
                     self.last_launch_log_msg.remove(&instance_id);
+                    self.invalidate_instance_ui_caches(&instance_id);
                     if let Some(tid) = self.launch_task_ids.remove(&instance_id) {
                         self.finish_task(tid);
                     }
@@ -4252,6 +4363,7 @@ impl McwApp {
                     match result {
                         Ok(state) => {
                             self.mods_cache.remove(&instance_id);
+                            self.invalidate_instance_ui_caches(&instance_id);
                             self.optifine_jar_input.clear();
                             self.notice_banner = Some((
                                 format!(
@@ -4548,6 +4660,7 @@ impl McwApp {
                     issues,
                 } => {
                     self.last_launch_log_msg.remove(&instance_id);
+                    self.invalidate_instance_ui_caches(&instance_id);
                     if let Some(tid) = self.launch_task_ids.remove(&instance_id) {
                         self.finish_task(tid);
                     }
@@ -4572,6 +4685,7 @@ impl McwApp {
                     assessment_description,
                 } => {
                     self.last_launch_log_msg.remove(&instance_id);
+                    self.invalidate_instance_ui_caches(&instance_id);
                     if let Some(tid) = self.launch_task_ids.remove(&instance_id) {
                         self.finish_task(tid);
                     }
@@ -4748,6 +4862,7 @@ impl McwApp {
                     }
                 }
                 AppEvent::WatchedFolderChanged(inst_id) => {
+                    self.invalidate_instance_ui_caches(&inst_id);
                     if self.selected_instance_id.as_deref() == Some(inst_id.as_str()) {
                         match self.active_tab {
                             DetailTab::Mods => self.load_mods_async(&inst_id, ctx, true),
@@ -4865,6 +4980,7 @@ impl McwApp {
                 } => {
                     self.finish_task(task_id);
                     self.mods_cache.remove(&instance_id);
+                    self.invalidate_instance_ui_caches(&instance_id);
                     if self.selected_instance_id.as_deref() == Some(instance_id.as_str()) {
                         self.load_mods_async(&instance_id, ctx, true);
                     }
@@ -7540,6 +7656,21 @@ impl McwApp {
     }
 
     pub(crate) fn sync_active_folder_watcher(&mut self, ctx: &egui::Context) {
+        let key = (
+            self.active_page,
+            self.selected_instance_id.clone(),
+            self.active_tab,
+            self.instance_inline_browser.is_some(),
+        );
+        if self.watched_folder_key.as_ref() == Some(&key)
+            && (self.watched_folder_path.is_some()
+                || self.watched_folder_last_check.elapsed() < Duration::from_secs(2))
+        {
+            return;
+        }
+        self.watched_folder_key = Some(key);
+        self.watched_folder_last_check = Instant::now();
+
         let target: Option<(String, std::path::PathBuf)> =
             if self.active_page == AppPage::Home && self.instance_inline_browser.is_none() {
                 self.selected_instance_id.as_ref().and_then(|id| {

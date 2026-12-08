@@ -59,8 +59,9 @@ use mcw_providers::{
     FtbPackSummary, InstanceExportOrigin, ManualDownloadItem, ModProvenanceRegistry,
     ModUpdateCandidate, ModUpdateManager, ModpackExportMode, ModpackExportOptions,
     ModpackInstallOptions, ModpackInstaller, ModpackOptionalFile, ModpackProgressCallback,
-    ModpackUpdateCheck, ModpackUpdateService, ModrinthClient, ModrinthPackRegistry,
-    ModrinthSearchHit, ModrinthSearchParams, TechnicClient, TechnicModpackSummary, TrackedModEntry,
+    ModpackUpdateCheck, ModpackUpdateService, ModProvenanceFile, ModrinthClient,
+    ModrinthPackRegistry, ModrinthSearchHit, ModrinthSearchParams, InstalledPackOrigin,
+    TechnicClient, TechnicModpackSummary, TrackedModEntry,
 };
 use mcw_runtime::{
     analyze_crash_cause, detect_preset, detect_total_memory_mb, find_latest_crash_report,
@@ -705,6 +706,15 @@ pub struct McwApp {
     junk_cleaning: bool,
     folder_watcher: Option<RecommendedWatcher>,
     watched_folder_path: Option<PathBuf>,
+    watched_folder_key: Option<(AppPage, Option<String>, DetailTab, bool)>,
+    watched_folder_last_check: Instant,
+    instance_pack_cache: HashMap<String, Option<InstalledPackOrigin>>,
+    instance_modpack_flag_cache: HashMap<String, bool>,
+    instance_provenance_cache: HashMap<String, ModProvenanceFile>,
+    instance_optifine_cache: HashMap<String, OptiFineState>,
+    instance_export_origin_cache: HashMap<String, InstanceExportOrigin>,
+    instance_log_status_cache: HashMap<String, (bool, Option<PathBuf>, Instant)>,
+    security_agent_exists_cache: Option<(bool, Instant)>,
 }
 
 impl McwApp {
@@ -1222,6 +1232,15 @@ impl McwApp {
             junk_cleaning: false,
             folder_watcher: None,
             watched_folder_path: None,
+            watched_folder_key: None,
+            watched_folder_last_check: Instant::now() - Duration::from_secs(10),
+            instance_pack_cache: HashMap::new(),
+            instance_modpack_flag_cache: HashMap::new(),
+            instance_provenance_cache: HashMap::new(),
+            instance_optifine_cache: HashMap::new(),
+            instance_export_origin_cache: HashMap::new(),
+            instance_log_status_cache: HashMap::new(),
+            security_agent_exists_cache: None,
         };
 
         app.content_store_stats = Some(ContentStore::stats(&app.paths));

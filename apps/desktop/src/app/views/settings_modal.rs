@@ -1791,9 +1791,7 @@ impl McwApp {
                 render_settings_search_badge(ui, p, &cat_title);
             }
             let agent_cache_dir = self.paths.cache_root.join("security_agent");
-            let agent_installed = agent_cache_dir
-                .join(mcw_runtime::security_agent::SECURITY_AGENT_FILENAME)
-                .is_file();
+            let agent_installed = self.cached_security_agent_exists();
             Frame::new()
                 .fill(p.surface)
                 .stroke(Stroke::new(
@@ -1827,6 +1825,7 @@ impl McwApp {
                         if agent_installed && ui.button("Uninstall Local Agent Cache").clicked() {
                             match SecurityAgentManager::uninstall(&agent_cache_dir) {
                                 Ok(true) => {
+                                    self.security_agent_exists_cache = None;
                                     self.notice_banner = Some((
                                         "Removed local MCW Security Agent cache; re-extracts automatically if needed.".to_string(),
                                         false,

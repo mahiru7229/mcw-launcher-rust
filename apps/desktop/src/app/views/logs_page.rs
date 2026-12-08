@@ -182,10 +182,12 @@ impl McwApp {
                             .paths
                             .logs_root
                             .join(format!("{}-latest.log", inst.instance_id));
-                        if log_file.is_file() && ui.button("Open Log File").clicked() {
+                        let (log_file_exists, latest_crash) =
+                            self.cached_log_status(&inst.instance_id);
+                        if log_file_exists && ui.button("Open Log File").clicked() {
                             open_external(&log_file.display().to_string());
                         }
-                        if let Some(crash) = find_latest_crash_report(&mc_dir) {
+                        if let Some(crash) = latest_crash {
                             if ui
                                 .button(
                                     RichText::new("Latest Crash Report")

@@ -554,8 +554,7 @@ impl McwApp {
         let busy = self.is_instance_busy(&inst.instance_id);
         let has_account = self.active_account().is_some();
         let mc_dir = self.paths.minecraft_dir(&inst.instance_id);
-        let inst_dir = self.paths.instance_dir(&inst.instance_id);
-        let tracked_pack = detect_installed_pack(&inst_dir);
+        let tracked_pack = self.cached_installed_pack(&inst.instance_id);
         let pending_manual_count = self
             .pending_manual_counts
             .get(&inst.instance_id)

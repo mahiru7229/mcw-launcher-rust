@@ -136,9 +136,9 @@ impl McwApp {
         let p = self.palette;
         let mods_dir = self.paths.minecraft_dir(&inst.instance_id).join("mods");
         let inst_dir = self.paths.instance_dir(&inst.instance_id);
-        let provenance = ModProvenanceRegistry::load(&inst_dir);
+        self.ensure_provenance_cached(&inst.instance_id);
         let modpack_protected = self.is_instance_modpack_protected(inst);
-        let has_official_pack = detect_installed_pack(&inst_dir).is_some();
+        let has_official_pack = self.cached_installed_pack(&inst.instance_id).is_some();
         let unlocked_updates = self
             .mod_update_candidates
             .iter()
@@ -481,6 +481,7 @@ impl McwApp {
         let mut toggle_action: Option<(String, bool)> = None;
         let mut delete_action: Option<String> = None;
         let mut lock_toggle_action: Option<(String, bool)> = None;
+        let provenance = self.instance_provenance_cache.get(&inst.instance_id);
 
         ScrollArea::vertical()
             .id_salt("local_mods_scroll")
@@ -547,13 +548,17 @@ impl McwApp {
                                             {
                                                 if cand.update_available {
                                                     let is_locked = cand.locked
-                                                        || provenance.mods.values().any(|e| {
-                                                            e.locked
-                                                                && e.file_name
-                                                                    .trim_end_matches(".disabled")
-                                                                    .eq_ignore_ascii_case(
-                                                                        clean_fname,
-                                                                    )
+                                                        || provenance.is_some_and(|prov| {
+                                                            prov.mods.values().any(|e| {
+                                                                e.locked
+                                                                    && e.file_name
+                                                                        .trim_end_matches(
+                                                                            ".disabled",
+                                                                        )
+                                                                        .eq_ignore_ascii_case(
+                                                                            clean_fname,
+                                                                        )
+                                                            })
                                                         });
                                                     let (badge_text, badge_color) = if is_locked {
                                                         (
@@ -597,10 +602,12 @@ impl McwApp {
                                     }
                                     if !modpack_protected {
                                         let clean_fname = m.file_name.trim_end_matches(".disabled");
-                                        if let Some(tracked) = provenance.mods.values().find(|e| {
-                                            e.file_name
-                                                .trim_end_matches(".disabled")
-                                                .eq_ignore_ascii_case(clean_fname)
+                                        if let Some(tracked) = provenance.and_then(|prov| {
+                                            prov.mods.values().find(|e| {
+                                                e.file_name
+                                                    .trim_end_matches(".disabled")
+                                                    .eq_ignore_ascii_case(clean_fname)
+                                            })
                                         }) {
                                             let lock_lbl =
                                                 if tracked.locked { "Locked" } else { "Lock" };
@@ -692,6 +699,9 @@ impl McwApp {
                         }
                     }
                     let verb = if new_locked { "Locked" } else { "Unlocked" };
+                    if changed > 0 {
+                        self.invalidate_instance_ui_caches(&inst.instance_id);
+                    }
                     self.notice_banner = Some((format!("{verb} {changed} tracked mod(s)."), false));
                 }
                 BulkModAction::Remove => {
@@ -711,6 +721,7 @@ impl McwApp {
                         errors > 0,
                     ));
                     self.mods_cache.remove(&inst.instance_id);
+                    self.invalidate_instance_ui_caches(&inst.instance_id);
                     self.load_mods_async(&inst.instance_id, ctx, true);
                 }
             }
@@ -721,6 +732,7 @@ impl McwApp {
         if let Some((file_name, new_locked)) = lock_toggle_action {
             let _ =
                 ModProvenanceRegistry::set_locked_by_filename(&inst_dir, &file_name, new_locked);
+            self.invalidate_instance_ui_caches(&inst.instance_id);
             let clean = file_name.trim_end_matches(".disabled");
             for c in &mut self.mod_update_candidates {
                 if c.current_file_name
@@ -736,6 +748,7 @@ impl McwApp {
                 self.notice_banner = Some((format!("Failed to toggle mod: {e}"), true));
             }
             self.mods_cache.remove(&inst.instance_id);
+            self.invalidate_instance_ui_caches(&inst.instance_id);
             self.load_mods_async(&inst.instance_id, ctx, true);
         }
         if let Some(file_name) = delete_action {
@@ -743,6 +756,7 @@ impl McwApp {
                 self.notice_banner = Some((format!("Failed to delete mod: {e}"), true));
             }
             self.mods_cache.remove(&inst.instance_id);
+            self.invalidate_instance_ui_caches(&inst.instance_id);
             self.load_mods_async(&inst.instance_id, ctx, true);
         }
     }
@@ -1677,11 +1691,11 @@ impl McwApp {
     ) {
         let p = self.palette;
         let mc_dir = self.paths.minecraft_dir(&inst.instance_id);
-        let latest_crash = find_latest_crash_report(&mc_dir);
         let log_file = self
             .paths
             .logs_root
             .join(format!("{}-latest.log", inst.instance_id));
+        let (log_file_exists, latest_crash) = self.cached_log_status(&inst.instance_id);
 
         ui.horizontal_wrapped(|ui| {
             let lvl_lbl = match self.logs_level_filter.as_str() {
@@ -1723,7 +1737,7 @@ impl McwApp {
                 self.instance_logs
                     .insert(inst.instance_id.clone(), Vec::new());
             }
-            if log_file.is_file() && ui.button("Open Log File").clicked() {
+            if log_file_exists && ui.button("Open Log File").clicked() {
                 open_external(&log_file.display().to_string());
             }
             if let Some(ref crash_path) = latest_crash {
@@ -1970,10 +1984,9 @@ impl McwApp {
             ),
         ];
 
-        let inst_dir = self.paths.instance_dir(&inst.instance_id);
         let mc_dir = self.paths.minecraft_dir(&inst.instance_id);
-        let tracked_pack = detect_installed_pack(&inst_dir);
-        let optifine_state = OptiFineManager::state(&inst_dir);
+        let tracked_pack = self.cached_installed_pack(&inst.instance_id);
+        let optifine_state = self.cached_optifine_state(&inst.instance_id);
         let browse_lbl = self.t("instance_defaults.java.browse").to_string();
         let optifine_title_lbl = self.t("optifine.title").to_string();
         let optifine_choose_lbl = self.t("optifine.file.choose_title").to_string();
@@ -2026,6 +2039,8 @@ impl McwApp {
             ui.add_space(6.0);
         }
 
+        let is_pack_default = self.cached_is_modpack(inst);
+        let is_official_for_check = tracked_pack.is_some();
         let settings_before = self.selected_settings.clone();
         let jvm_before = self.edit_jvm_args_text.clone();
         let game_before = self.edit_game_args_text.clone();
@@ -2160,10 +2175,6 @@ impl McwApp {
                             }
                         });
                         ui.add_space(6.0);
-                        let is_pack_default = is_verified_or_imported_modpack(
-                            &self.paths.instance_dir(&inst.instance_id),
-                            &inst.icon_origin,
-                        );
                         let mut disable_prot =
                             settings.is_mod_repair_and_update_disabled(is_pack_default);
                         if ui
@@ -2179,9 +2190,6 @@ impl McwApp {
                             settings.disable_mod_repair_and_updates = Some(disable_prot);
                         }
 
-                        let is_official_for_check =
-                            detect_installed_pack(&self.paths.instance_dir(&inst.instance_id))
-                                .is_some();
                         let mut disable_launch_chk =
                             settings.is_launch_checking_disabled(is_official_for_check);
                         if ui
@@ -2519,6 +2527,7 @@ impl McwApp {
             match OptiFineManager::uninstall(&self.paths, inst) {
                 Ok(true) => {
                     self.mods_cache.remove(&inst.instance_id);
+                    self.invalidate_instance_ui_caches(&inst.instance_id);
                     self.notice_banner = Some((
                         "Uninstalled MCW-managed OptiFine successfully.".to_string(),
                         false,
@@ -2535,6 +2544,7 @@ impl McwApp {
             match OptiFineManager::install_managed_forge_mod(&self.paths, inst, &jar_path) {
                 Ok(state) => {
                     self.mods_cache.remove(&inst.instance_id);
+                    self.invalidate_instance_ui_caches(&inst.instance_id);
                     self.optifine_jar_input.clear();
                     self.notice_banner = Some((
                         format!("Installed managed OptiFine {} to mods/.", state.file_name),

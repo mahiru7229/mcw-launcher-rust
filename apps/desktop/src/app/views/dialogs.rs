@@ -589,10 +589,7 @@ impl McwApp {
                                 );
                                 ui.add_space(10.0);
 
-                                let origin = detect_export_origin(
-                                    &self.paths.instance_dir(&inst.instance_id),
-                                    &inst.icon_origin,
-                                );
+                                let origin = self.cached_export_origin(&inst);
                                 let allow_mrpack = origin == InstanceExportOrigin::Modrinth;
                                 let allow_provider = matches!(
                                     origin,
@@ -2116,10 +2113,7 @@ impl McwApp {
             self.refresh_skin_preview_texture(ctx);
             let mut open = self.show_skin_manager_modal;
             let notice = self.modal_notice_for("mcw_modal_skin_manager");
-            let active_account = AccountStore::new(&self.paths)
-                .active_account()
-                .ok()
-                .flatten();
+            let active_account = self.active_account().cloned();
             let active_is_msa = active_account
                 .as_ref()
                 .is_some_and(|a| a.account_type == AccountSource::Microsoft);
