@@ -55,11 +55,7 @@ pub struct JunkScanReport {
     pub total_files: usize,
 }
 
-fn entry_age_days(path: &Path, now: SystemTime) -> u32 {
-    let meta = match fs::metadata(path) {
-        Ok(m) => m,
-        Err(_) => return 0,
-    };
+fn meta_age_days(meta: &fs::Metadata, now: SystemTime) -> u32 {
     let mtime = meta.modified().unwrap_or(UNIX_EPOCH_FALLBACK);
     let age_secs = now
         .duration_since(mtime)
@@ -92,8 +88,8 @@ fn collect_aged_files_in_dir(
                 continue;
             }
         }
-        if entry_age_days(path, now) >= min_age_days {
-            if let Ok(meta) = entry.metadata() {
+        if let Ok(meta) = entry.metadata() {
+            if meta_age_days(&meta, now) >= min_age_days {
                 summary.file_count += 1;
                 summary.total_bytes = summary.total_bytes.saturating_add(meta.len());
                 summary.paths.push(path.to_path_buf());
@@ -165,8 +161,12 @@ impl StorageCleanupService {
                 .ok()
                 .and_then(|m| m.modified().ok())
                 .unwrap_or(UNIX_EPOCH_FALLBACK);
+            let mut size_bytes = 0u64;
             for sub in WalkDir::new(&path).into_iter().filter_map(|e| e.ok()) {
                 if let Ok(meta) = sub.metadata() {
+                    if sub.file_type().is_file() {
+                        size_bytes = size_bytes.saturating_add(meta.len());
+                    }
                     if let Ok(mtime) = meta.modified() {
                         if mtime > newest {
                             newest = mtime;
@@ -181,7 +181,6 @@ impl StorageCleanupService {
                 .as_secs();
             let age_days = (age_secs / 86_400) as u32;
             if age_days >= retention_days {
-                let size_bytes = Self::dir_size(&path);
                 out.push(UnusedVersionCandidate {
                     version_id,
                     path,
@@ -312,8 +311,24 @@ impl StorageCleanupService {
             );
         }
         if paths.cache_root.is_dir() {
-            for entry in WalkDir::new(&paths.cache_root)
+            let mut seen_temp: HashSet<PathBuf> =
+                report.temp_staging.paths.iter().cloned().collect();
+            let skip_covered_temp_dirs = retention_days <= part_age;
+            let cache_root = &paths.cache_root;
+            for entry in WalkDir::new(cache_root)
                 .into_iter()
+                .filter_entry(|e| {
+                    if !skip_covered_temp_dirs || !e.file_type().is_dir() {
+                        return true;
+                    }
+                    let Ok(rel) = e.path().strip_prefix(cache_root) else {
+                        return true;
+                    };
+                    !matches!(
+                        rel.to_str(),
+                        Some("updates" | "forge-staging" | "tmp")
+                    )
+                })
                 .filter_map(|e| e.ok())
             {
                 if !entry.file_type().is_file() {
@@ -326,14 +341,15 @@ impl StorageCleanupService {
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 let is_fragment = fname.ends_with(".part") || fname.contains(".part.seg.");
-                if is_fragment && entry_age_days(path, now) >= part_age {
-                    let in_tracked_temp = report.temp_staging.paths.iter().any(|p| p == path);
-                    if !in_tracked_temp {
-                        if let Ok(meta) = entry.metadata() {
+                if is_fragment && !seen_temp.contains(path) {
+                    if let Ok(meta) = entry.metadata() {
+                        if meta_age_days(&meta, now) >= part_age {
                             report.temp_staging.file_count += 1;
                             report.temp_staging.total_bytes =
                                 report.temp_staging.total_bytes.saturating_add(meta.len());
-                            report.temp_staging.paths.push(path.to_path_buf());
+                            let owned = path.to_path_buf();
+                            seen_temp.insert(owned.clone());
+                            report.temp_staging.paths.push(owned);
                         }
                     }
                 }
@@ -408,10 +424,13 @@ impl StorageCleanupService {
         let mut out = StorageCleanupReport::default();
         let mut delete_files = |paths: &[PathBuf]| {
             for path in paths {
-                if !path.is_file() {
+                let Ok(meta) = fs::metadata(path) else {
+                    continue;
+                };
+                if !meta.is_file() {
                     continue;
                 }
-                let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                let size = meta.len();
                 match fs::remove_file(path) {
                     Ok(()) => {
                         out.removed_count += 1;
