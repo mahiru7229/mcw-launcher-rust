@@ -8,6 +8,7 @@ pub mod modpack_update;
 pub mod modrinth;
 pub mod pack_registry;
 pub mod technic;
+pub mod tournament;
 
 pub use atlauncher::{AtLauncherClient, AtLauncherPack};
 pub use cache::ApiCache;
@@ -47,6 +48,14 @@ pub use technic::{
     detect_loader_from_modpack_jar, SolderBuildInfo, SolderModEntry, SolderPackInfo, TechnicClient,
     TechnicModpackDetail, TechnicModpackSummary,
 };
+pub use tournament::{
+    LoadedTournamentManifest, MccHudConfig, TournamentClientHints, TournamentContentEntry,
+    TournamentDefaultConfig, TournamentLocalStatus, TournamentManifest, TournamentManifestSource,
+    TournamentServerConfig, TournamentService, TournamentSyncOptions, TournamentSyncReport,
+    DEFAULT_TOURNAMENT_FALLBACK_URL, DEFAULT_TOURNAMENT_INSTANCE_ID,
+    DEFAULT_TOURNAMENT_INSTANCE_NAME, DEFAULT_TOURNAMENT_MANIFEST_URL, TOURNAMENT_SCHEMA_VERSION,
+    TOURNAMENT_TAG, VANILLA_FALLBACK_TAG,
+};
 
 use thiserror::Error;
 
@@ -77,6 +86,8 @@ pub enum ProviderError {
     Sqlite(#[from] rusqlite::Error),
     #[error("Network error: {0}")]
     Net(#[from] mcw_net::NetError),
+    #[error("Tournament error: {0}")]
+    Tournament(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
