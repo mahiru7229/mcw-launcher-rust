@@ -13,6 +13,7 @@
     "navigation.instance_settings": "Cài đặt instance",
     "navigation.launcher_settings": "Cài đặt launcher",
     "navigation.logs": "Nhật ký",
+    "navigation.tournament": "Tournament",
     "navigation.about": "Giới thiệu",
     "home.subtitle": "Bảng điều khiển khởi chạy: tài khoản hiện tại, instance đang chọn và trạng thái core trong cùng một nơi.",
     "accounts.subtitle": "Quản lý tài khoản Offline. Luồng đăng nhập Microsoft đã được chuẩn bị nhưng vẫn bị khóa cho đến khi ứng dụng được chấp thuận.",

@@ -83,6 +83,33 @@
     "warn_auto_accept_server_resource_packs": {
       "type": "boolean",
       "description": "Warn before launch if servers.dat contains entries with acceptTextures enabled (auto-accept server resource packs)."
+    },
+    "tournament_manifest_mode": {
+      "type": "string",
+      "enum": ["official", "custom_url", "local_file"],
+      "description": "Source mode for the Tournament tab manifest (official Cloudflare + GitHub fallback, custom HTTPS URL, or local JSON file)."
+    },
+    "tournament_manifest_url": {
+      "type": "string",
+      "description": "Primary HTTPS manifest URL when tournament_manifest_mode is custom_url."
+    },
+    "tournament_manifest_fallback_url": {
+      "type": "string",
+      "description": "Optional fallback HTTPS manifest URL when tournament_manifest_mode is custom_url."
+    },
+    "tournament_manifest_local_path": {
+      "type": "string",
+      "description": "Path to a local mcc-client-manifest.json file when tournament_manifest_mode is local_file."
+    },
+    "tournament_enabled_optional_mods": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "IDs of optional tournament mods opted in by the user."
+    },
+    "tournament_enabled_optional_packs": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "IDs of optional tournament resource packs opted in by the user."
     }
   }
 }
