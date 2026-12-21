@@ -23,24 +23,31 @@ impl JavaMajorPolicy {
 
         let trimmed = game_version.trim();
         static MC_VER_RE: OnceLock<Regex> = OnceLock::new();
-        let re = MC_VER_RE.get_or_init(|| Regex::new(r"^1\.(\d+)(?:\.(\d+))?$").unwrap());
+        let re = MC_VER_RE.get_or_init(|| Regex::new(r"^(\d+)\.(\d+)(?:\.(\d+))?$").unwrap());
         let Some(caps) = re.captures(trimmed) else {
             return Ok(8);
         };
-        let minor: u32 = caps.get(1).unwrap().as_str().parse().unwrap_or(0);
+        let major: u32 = caps.get(1).unwrap().as_str().parse().unwrap_or(0);
+        let minor: u32 = caps.get(2).unwrap().as_str().parse().unwrap_or(0);
         let patch: u32 = caps
-            .get(2)
+            .get(3)
             .and_then(|m| m.as_str().parse().ok())
             .unwrap_or(0);
 
-        if minor <= 16 {
-            Ok(8)
-        } else if minor == 17 {
-            Ok(16)
-        } else if minor < 20 || (minor == 20 && patch <= 4) {
-            Ok(17)
+        if major >= 26 {
+            Ok(25)
+        } else if major == 1 {
+            if minor <= 16 {
+                Ok(8)
+            } else if minor == 17 {
+                Ok(16)
+            } else if minor < 20 || (minor == 20 && patch <= 4) {
+                Ok(17)
+            } else {
+                Ok(21)
+            }
         } else {
-            Ok(21)
+            Ok(8)
         }
     }
 
@@ -498,6 +505,18 @@ mod tests {
         assert_eq!(
             JavaMajorPolicy::required_for_minecraft("1.21.4", Some(21)).unwrap(),
             21
+        );
+        assert_eq!(
+            JavaMajorPolicy::required_for_minecraft("26.1", None).unwrap(),
+            25
+        );
+        assert_eq!(
+            JavaMajorPolicy::required_for_minecraft("26.4.1", None).unwrap(),
+            25
+        );
+        assert_eq!(
+            JavaMajorPolicy::required_for_minecraft("26.4.1", Some(25)).unwrap(),
+            25
         );
     }
 
