@@ -9,8 +9,9 @@ use mcw_mods::{ContentKind, ContentPackInfo, InstalledContentItem, ModInfo};
 use mcw_net::{ConnectivityStatus, TaskControl};
 use mcw_providers::{
     AtLauncherPack, ContentPackUpdateCandidate, CurseForgeMod, ExportTreeEntry, FtbPackSummary,
-    ManualDownloadItem, ModUpdateCandidate, ModpackInstallReport, ModpackOptionalFile,
-    ModpackUpdateCheck, ModpackUpdateReport, ModrinthSearchHit, TechnicModpackSummary,
+    LoadedTournamentManifest, ManualDownloadItem, MccHudConfig, ModUpdateCandidate,
+    ModpackInstallReport, ModpackOptionalFile, ModpackUpdateCheck, ModpackUpdateReport,
+    ModrinthSearchHit, TechnicModpackSummary, TournamentLocalStatus, TournamentSyncReport,
 };
 use mcw_runtime::{
     FirstRunRecommendation, JavaDiagnostic, JavaInstallation, LogLine, LogSink, McLogsUploadResult,
@@ -583,6 +584,18 @@ pub enum AppEvent {
         key: (String, String, bool),
         entries: Vec<ExportTreeEntry>,
     },
+    TournamentManifestLoaded(Result<LoadedTournamentManifest, String>),
+    TournamentLocalStatusRefreshed {
+        status: TournamentLocalStatus,
+        hud_config: Option<MccHudConfig>,
+        ram_mb: Option<u32>,
+    },
+    TournamentSyncFinished {
+        task_id: u64,
+        launch_after: bool,
+        result: Result<TournamentSyncReport, String>,
+    },
+    TournamentVanillaPrepared(Result<String, String>),
 }
 
 #[derive(Debug, Clone)]

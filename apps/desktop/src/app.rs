@@ -57,12 +57,15 @@ use mcw_providers::{
     load_curseforge_api_key, load_custom_curseforge_api_key, save_custom_curseforge_api_key,
     ApiCache, AtLauncherClient, AtLauncherPack, ContentPackUpdateCandidate, CurseForgeClient,
     CurseForgeMod, CurseForgePackRegistry, CurseForgeSearchParams, ExportTreeEntry, FtbClient,
-    FtbPackSummary, InstalledPackOrigin, InstanceExportOrigin, ManualDownloadItem,
-    ModProvenanceFile, ModProvenanceRegistry, ModUpdateCandidate, ModUpdateManager,
-    ModpackExportMode, ModpackExportOptions, ModpackInstallOptions, ModpackInstaller,
-    ModpackOptionalFile, ModpackProgressCallback, ModpackUpdateCheck, ModpackUpdateService,
-    ModrinthClient, ModrinthPackRegistry, ModrinthSearchHit, ModrinthSearchParams, TechnicClient,
-    TechnicModpackSummary, TrackedModEntry,
+    FtbPackSummary, InstalledPackOrigin, InstanceExportOrigin, LoadedTournamentManifest,
+    ManualDownloadItem, MccHudConfig, ModProvenanceFile, ModProvenanceRegistry, ModUpdateCandidate,
+    ModUpdateManager, ModpackExportMode, ModpackExportOptions, ModpackInstallOptions,
+    ModpackInstaller, ModpackOptionalFile, ModpackProgressCallback, ModpackUpdateCheck,
+    ModpackUpdateService, ModrinthClient, ModrinthPackRegistry, ModrinthSearchHit,
+    ModrinthSearchParams, TechnicClient, TechnicModpackSummary, TournamentContentEntry,
+    TournamentLocalStatus, TournamentManifestSource, TournamentService, TournamentSyncOptions,
+    TrackedModEntry, DEFAULT_TOURNAMENT_FALLBACK_URL, DEFAULT_TOURNAMENT_MANIFEST_URL,
+    TOURNAMENT_TAG,
 };
 use mcw_runtime::{
     analyze_crash_cause, detect_preset, detect_total_memory_mb, find_latest_crash_report,
@@ -114,6 +117,7 @@ pub(crate) enum AppPage {
     Home,
     Modpacks,
     Versions,
+    Tournament,
     Logs,
     Changelog,
 }
@@ -723,6 +727,20 @@ pub struct McwApp {
     instance_export_origin_cache: HashMap<String, InstanceExportOrigin>,
     instance_log_status_cache: HashMap<String, (bool, Option<PathBuf>, Instant)>,
     security_agent_exists_cache: Option<(bool, Instant)>,
+    tournament_manifest: Option<LoadedTournamentManifest>,
+    tournament_manifest_loading: bool,
+    tournament_manifest_error: Option<String>,
+    tournament_local_status: Option<TournamentLocalStatus>,
+    tournament_syncing: bool,
+    tournament_hud_config: MccHudConfig,
+    tournament_ram_mb: u32,
+    tournament_optionals_seeded: HashSet<String>,
+    show_tournament_source_modal: bool,
+    tournament_mode_draft: String,
+    tournament_url_draft: String,
+    tournament_fallback_url_draft: String,
+    tournament_local_path_draft: String,
+    tournament_source_error: Option<String>,
 }
 
 impl McwApp {
@@ -1256,6 +1274,20 @@ impl McwApp {
             instance_export_origin_cache: HashMap::new(),
             instance_log_status_cache: HashMap::new(),
             security_agent_exists_cache: None,
+            tournament_manifest: None,
+            tournament_manifest_loading: false,
+            tournament_manifest_error: None,
+            tournament_local_status: None,
+            tournament_syncing: false,
+            tournament_hud_config: MccHudConfig::default(),
+            tournament_ram_mb: 4096,
+            tournament_optionals_seeded: HashSet::new(),
+            show_tournament_source_modal: false,
+            tournament_mode_draft: "official".to_string(),
+            tournament_url_draft: String::new(),
+            tournament_fallback_url_draft: String::new(),
+            tournament_local_path_draft: String::new(),
+            tournament_source_error: None,
         };
 
         app.content_store_stats = Some(ContentStore::stats(&app.paths));
@@ -1394,6 +1426,7 @@ impl McwApp {
             || self.show_universal_import_modal
             || self.show_color_picker_modal
             || self.gallery_preview_url.is_some()
+            || self.show_tournament_source_modal
             || (self.show_junk_cleanup_modal && self.junk_scan_report.is_some())
     }
 
@@ -1451,6 +1484,8 @@ impl McwApp {
             Some("mcw_modal_universal_import")
         } else if self.show_color_picker_modal {
             Some("mcw_modal_color_picker")
+        } else if self.show_tournament_source_modal {
+            Some("mcw_modal_tournament_source")
         } else if self.show_junk_cleanup_modal && self.junk_scan_report.is_some() {
             Some("mcw_modal_junk_cleanup")
         } else if self.show_first_run_wizard {

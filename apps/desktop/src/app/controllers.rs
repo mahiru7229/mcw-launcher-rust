@@ -5320,6 +5320,348 @@ impl McwApp {
                     self.export_tree_entries = entries;
                     self.export_tree_key = Some(key);
                 }
+                AppEvent::TournamentManifestLoaded(res) => {
+                    self.tournament_manifest_loading = false;
+                    match res {
+                        Ok(loaded) => {
+                            let mut changed_prefs = false;
+                            for entry in &loaded.manifest.mods {
+                                if !entry.required
+                                    && entry.default_enabled
+                                    && self
+                                        .tournament_optionals_seeded
+                                        .insert(format!("mod:{}", entry.id))
+                                    && !self
+                                        .prefs
+                                        .tournament_enabled_optional_mods
+                                        .contains(&entry.id)
+                                {
+                                    self.prefs
+                                        .tournament_enabled_optional_mods
+                                        .push(entry.id.clone());
+                                    changed_prefs = true;
+                                }
+                            }
+                            for entry in &loaded.manifest.resource_packs {
+                                if !entry.required
+                                    && entry.default_enabled
+                                    && self
+                                        .tournament_optionals_seeded
+                                        .insert(format!("pack:{}", entry.id))
+                                    && !self
+                                        .prefs
+                                        .tournament_enabled_optional_packs
+                                        .contains(&entry.id)
+                                {
+                                    self.prefs
+                                        .tournament_enabled_optional_packs
+                                        .push(entry.id.clone());
+                                    changed_prefs = true;
+                                }
+                            }
+                            if changed_prefs {
+                                self.save_prefs();
+                            }
+                            self.tournament_ram_mb = loaded.manifest.recommended_ram_mb.max(2048);
+                            self.tournament_manifest = Some(loaded);
+                            self.tournament_manifest_error = None;
+                            self.refresh_tournament_local_status_async(ctx);
+                        }
+                        Err(err) => {
+                            self.tournament_manifest_error = Some(err.clone());
+                            self.push_global_log(format!(
+                                "[WARN] Tournament manifest refresh failed: {err}"
+                            ));
+                        }
+                    }
+                }
+                AppEvent::TournamentLocalStatusRefreshed {
+                    status,
+                    hud_config,
+                    ram_mb,
+                } => {
+                    self.tournament_local_status = Some(status);
+                    if let Some(cfg) = hud_config {
+                        self.tournament_hud_config = cfg;
+                    }
+                    if let Some(mb) = ram_mb {
+                        self.tournament_ram_mb = mb.clamp(2048, 16384);
+                    }
+                }
+                AppEvent::TournamentSyncFinished {
+                    task_id,
+                    launch_after,
+                    result,
+                } => {
+                    self.finish_task(task_id);
+                    self.tournament_syncing = false;
+                    match result {
+                        Ok(report) => {
+                            self.reload_instances();
+                            self.refresh_tournament_local_status_async(ctx);
+                            let msg = format!(
+                                "Tournament v{} synced ({} downloaded, {} verified, {} cleaned).",
+                                report.pack_version,
+                                report.downloaded,
+                                report.verified,
+                                report.pruned
+                            );
+                            self.notice_banner = Some((msg, false));
+                            if launch_after
+                                && self
+                                    .instances
+                                    .iter()
+                                    .any(|i| i.instance_id == report.instance_id)
+                            {
+                                self.selected_instance_id = Some(report.instance_id);
+                                self.sync_selected_from_cache();
+                                self.start_launch_for_instance(None, None, true, ctx);
+                            }
+                        }
+                        Err(err) => {
+                            self.notice_banner =
+                                Some((format!("Tournament sync failed: {err}"), true));
+                        }
+                    }
+                }
+                AppEvent::TournamentVanillaPrepared(res) => match res {
+                    Ok(van_id) => {
+                        self.reload_instances();
+                        if self.instances.iter().any(|i| i.instance_id == van_id) {
+                            self.selected_instance_id = Some(van_id);
+                            self.sync_selected_from_cache();
+                            self.start_launch_for_instance(None, None, true, ctx);
+                        }
+                    }
+                    Err(err) => {
+                        self.notice_banner =
+                            Some((format!("Vanilla fallback failed: {err}"), true));
+                    }
+                },
+            }
+        }
+    }
+
+    pub(crate) fn open_tournament_source_modal(&mut self) {
+        self.tournament_mode_draft = self.prefs.tournament_manifest_mode.clone();
+        self.tournament_url_draft = self.prefs.tournament_manifest_url.clone();
+        self.tournament_fallback_url_draft = self.prefs.tournament_manifest_fallback_url.clone();
+        self.tournament_local_path_draft = self.prefs.tournament_manifest_local_path.clone();
+        self.tournament_source_error = None;
+        self.show_tournament_source_modal = true;
+    }
+
+    pub(crate) fn active_tournament_source(&self) -> Result<TournamentManifestSource, String> {
+        match self.prefs.tournament_manifest_mode.as_str() {
+            "custom_url" => {
+                let mut urls = Vec::new();
+                let primary = self.prefs.tournament_manifest_url.trim();
+                if primary.is_empty() {
+                    return Err("Custom tournament manifest URL is empty.".to_string());
+                }
+                urls.push(primary.to_string());
+                let fallback = self.prefs.tournament_manifest_fallback_url.trim();
+                if !fallback.is_empty() {
+                    urls.push(fallback.to_string());
+                }
+                Ok(TournamentManifestSource::RemoteUrls { urls })
+            }
+            "local_file" => {
+                let p = self.prefs.tournament_manifest_local_path.trim();
+                if p.is_empty() {
+                    return Err("Local tournament manifest path is empty.".to_string());
+                }
+                Ok(TournamentManifestSource::LocalFile(PathBuf::from(p)))
+            }
+            _ => Ok(TournamentManifestSource::official_default()),
+        }
+    }
+
+    pub(crate) fn tournament_sync_options(&self) -> TournamentSyncOptions {
+        TournamentSyncOptions {
+            enabled_optional_mods: self
+                .prefs
+                .tournament_enabled_optional_mods
+                .iter()
+                .cloned()
+                .collect(),
+            enabled_optional_packs: self
+                .prefs
+                .tournament_enabled_optional_packs
+                .iter()
+                .cloned()
+                .collect(),
+        }
+    }
+
+    pub(crate) fn start_tournament_manifest_refresh(&mut self, ctx: &egui::Context, force: bool) {
+        if self.tournament_manifest_loading {
+            return;
+        }
+        if !force && self.tournament_manifest.is_some() {
+            return;
+        }
+        let source = match self.active_tournament_source() {
+            Ok(src) => src,
+            Err(err) => {
+                self.tournament_manifest_error = Some(err);
+                return;
+            }
+        };
+        self.tournament_manifest_loading = true;
+        self.tournament_manifest_error = None;
+        let paths = self.paths.clone();
+        let client = self.download_client.clone();
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+
+        self.runtime.spawn(async move {
+            let res = TournamentService::load_manifest(&paths, &client, &source)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::TournamentManifestLoaded(res));
+            ctx_c.request_repaint();
+        });
+    }
+
+    pub(crate) fn refresh_tournament_local_status_async(&mut self, ctx: &egui::Context) {
+        let Some(loaded) = self.tournament_manifest.clone() else {
+            return;
+        };
+        let opts = self.tournament_sync_options();
+        let paths = self.paths.clone();
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+        self.runtime.spawn_blocking(move || {
+            let status = TournamentService::inspect_local_status(&paths, &loaded.manifest, &opts);
+            let mc_dir = paths.minecraft_dir(&status.instance_id);
+            let hud_config = (status.instance_exists && loaded.manifest.has_mcc_hud_mod())
+                .then(|| MccHudConfig::load(&mc_dir));
+            let ram_mb = status
+                .instance_exists
+                .then(|| {
+                    InstanceStore::new(&paths)
+                        .load_settings(&status.instance_id)
+                        .ok()
+                        .map(|s| s.max_memory)
+                })
+                .flatten();
+            let _ = tx.send(AppEvent::TournamentLocalStatusRefreshed {
+                status,
+                hud_config,
+                ram_mb,
+            });
+            ctx_c.request_repaint();
+        });
+    }
+
+    pub(crate) fn start_tournament_sync(&mut self, launch_after: bool, ctx: &egui::Context) {
+        if self.tournament_syncing {
+            return;
+        }
+        let Some(loaded) = self.tournament_manifest.clone() else {
+            self.notice_banner = Some(("Load a tournament manifest first.".to_string(), true));
+            return;
+        };
+        if launch_after && self.active_account().is_none() {
+            self.notice_banner = Some((self.t("accounts.auth_required_notice").to_string(), true));
+            self.open_accounts_window(ctx);
+            return;
+        }
+        self.tournament_syncing = true;
+        let opts = self.tournament_sync_options();
+        let (task_id, task_ctrl) = self.begin_task_with_control(
+            format!("Tournament v{}", loaded.manifest.pack_version),
+            "Preparing tournament sync...",
+        );
+        let paths = self.paths.clone();
+        let client = self.download_client.with_task_control(task_ctrl);
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+
+        self.runtime.spawn(async move {
+            let tx_p = tx.clone();
+            let ctx_p = ctx_c.clone();
+            let progress_cb = move |message: String, current: u64, total: u64| {
+                let _ = tx_p.send(AppEvent::TaskProgress {
+                    task_id,
+                    message,
+                    current,
+                    total,
+                });
+                ctx_p.request_repaint();
+            };
+            let result =
+                TournamentService::sync_instance(&paths, &client, &loaded, &opts, &progress_cb)
+                    .await
+                    .map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::TournamentSyncFinished {
+                task_id,
+                launch_after,
+                result,
+            });
+            ctx_c.request_repaint();
+        });
+    }
+
+    pub(crate) fn start_tournament_vanilla_launch(&mut self, ctx: &egui::Context) {
+        let Some(loaded) = self.tournament_manifest.clone() else {
+            return;
+        };
+        if self.active_account().is_none() {
+            self.notice_banner = Some((self.t("accounts.auth_required_notice").to_string(), true));
+            self.open_accounts_window(ctx);
+            return;
+        }
+        let paths = self.paths.clone();
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+        self.runtime.spawn_blocking(move || {
+            let res = TournamentService::ensure_vanilla_fallback_instance(&paths, &loaded.manifest)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::TournamentVanillaPrepared(res));
+            ctx_c.request_repaint();
+        });
+    }
+
+    pub(crate) fn save_tournament_hud_config(&mut self) {
+        let Some(ref loaded) = self.tournament_manifest else {
+            return;
+        };
+        let inst_id = loaded.manifest.effective_instance_id();
+        let mc_dir = self.paths.minecraft_dir(&inst_id);
+        if let Err(err) = self.tournament_hud_config.save(&mc_dir) {
+            self.notice_banner = Some((format!("Failed to save MCC HUD config: {err}"), true));
+        }
+    }
+
+    pub(crate) fn save_tournament_ram_mb(&mut self, ram_mb: u32) {
+        let clamped = ram_mb.clamp(2048, 16384);
+        self.tournament_ram_mb = clamped;
+        let Some(ref loaded) = self.tournament_manifest else {
+            return;
+        };
+        let inst_id = loaded.manifest.effective_instance_id();
+        if !self.paths.instance_json(&inst_id).is_file() {
+            return;
+        }
+        let store = InstanceStore::new(&self.paths);
+        if let Ok(mut settings) = store.load_settings(&inst_id) {
+            settings.max_memory = clamped;
+            if settings.min_memory > clamped {
+                settings.min_memory = clamped.min(2048);
+            }
+            match store.save_settings(&inst_id, &settings) {
+                Ok(()) => {
+                    self.settings_cache
+                        .insert(inst_id.clone(), settings.clone());
+                    if self.selected_instance_id.as_deref() == Some(inst_id.as_str()) {
+                        self.selected_settings = Some(settings);
+                    }
+                }
+                Err(err) => {
+                    self.notice_banner = Some((format!("Failed to save RAM: {err}"), true));
+                }
             }
         }
     }

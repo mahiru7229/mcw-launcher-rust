@@ -2908,6 +2908,7 @@ impl McwApp {
         self.render_universal_import_modal(ctx);
         self.render_color_picker_modal(ctx);
         self.render_gallery_preview_modal(ctx);
+        self.render_tournament_source_modal(ctx);
     }
 
     pub(crate) fn render_color_picker_modal(&mut self, ctx: &egui::Context) {

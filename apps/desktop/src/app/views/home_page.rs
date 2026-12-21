@@ -96,6 +96,7 @@ impl McwApp {
                     AppPage::Home => self.render_home_page(ui, ctx),
                     AppPage::Modpacks => self.render_modpacks_page(ui, ctx),
                     AppPage::Versions => self.render_versions_page(ui, ctx),
+                    AppPage::Tournament => self.render_tournament_page(ui, ctx),
                     AppPage::Logs => self.render_logs_page(ui, ctx),
                     AppPage::Changelog => self.render_changelog_page(ui, ctx),
                 }
@@ -300,6 +301,25 @@ impl McwApp {
                                                     .size(11.0)
                                                     .color(p.text_muted),
                                                 );
+                                                if inst
+                                                    .tags
+                                                    .iter()
+                                                    .any(|t| t.eq_ignore_ascii_case(TOURNAMENT_TAG))
+                                                {
+                                                    Frame::new()
+                                                        .fill(with_alpha(p.accent, 36))
+                                                        .stroke(Stroke::new(1.0_f32, p.accent))
+                                                        .corner_radius(CornerRadius::same(6))
+                                                        .inner_margin(Margin::symmetric(5, 1))
+                                                        .show(ui, |ui| {
+                                                            ui.label(
+                                                                RichText::new("TOURNAMENT")
+                                                                    .size(9.5)
+                                                                    .strong()
+                                                                    .color(p.accent),
+                                                            );
+                                                        });
+                                                }
                                             });
                                             ui.add_space(8.0);
                                             ui.horizontal_wrapped(|ui| {

@@ -14,6 +14,7 @@ enum NavTarget {
     Home,
     Mods,
     Versions,
+    Tournament,
     Logs,
     Changelog,
 }
@@ -173,6 +174,10 @@ impl McwApp {
             (NavTarget::Home, home_lbl),
             (NavTarget::Mods, mods_lbl),
             (NavTarget::Versions, self.t("Versions").to_string()),
+            (
+                NavTarget::Tournament,
+                self.t("navigation.tournament").to_string(),
+            ),
             (NavTarget::Logs, logs_lbl),
             (NavTarget::Changelog, "Changelog".to_string()),
         ];
@@ -260,6 +265,9 @@ impl McwApp {
                                         NavTarget::Mods => self.active_page == AppPage::Modpacks,
                                         NavTarget::Versions => {
                                             self.active_page == AppPage::Versions
+                                        }
+                                        NavTarget::Tournament => {
+                                            self.active_page == AppPage::Tournament
                                         }
                                         NavTarget::Logs => self.active_page == AppPage::Logs,
                                         NavTarget::Changelog => {
@@ -491,6 +499,9 @@ impl McwApp {
                 }
                 NavTarget::Versions => {
                     self.navigate_to_page(AppPage::Versions, ctx);
+                }
+                NavTarget::Tournament => {
+                    self.navigate_to_page(AppPage::Tournament, ctx);
                 }
                 NavTarget::Logs => {
                     self.navigate_to_page(AppPage::Logs, ctx);

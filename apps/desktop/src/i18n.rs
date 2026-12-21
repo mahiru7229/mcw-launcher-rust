@@ -358,6 +358,22 @@ pub struct LauncherPrefs {
     pub mitigate_minecraft2shell: bool,
     #[serde(default = "default_true")]
     pub warn_auto_accept_server_resource_packs: bool,
+    #[serde(default = "default_tournament_manifest_mode")]
+    pub tournament_manifest_mode: String,
+    #[serde(default)]
+    pub tournament_manifest_url: String,
+    #[serde(default)]
+    pub tournament_manifest_fallback_url: String,
+    #[serde(default)]
+    pub tournament_manifest_local_path: String,
+    #[serde(default)]
+    pub tournament_enabled_optional_mods: Vec<String>,
+    #[serde(default)]
+    pub tournament_enabled_optional_packs: Vec<String>,
+}
+
+fn default_tournament_manifest_mode() -> String {
+    "official".to_string()
 }
 
 fn default_proxy_mode() -> String {
@@ -530,6 +546,12 @@ impl Default for LauncherPrefs {
             auto_open_logs_on_crash: true,
             mitigate_minecraft2shell: true,
             warn_auto_accept_server_resource_packs: true,
+            tournament_manifest_mode: default_tournament_manifest_mode(),
+            tournament_manifest_url: String::new(),
+            tournament_manifest_fallback_url: String::new(),
+            tournament_manifest_local_path: String::new(),
+            tournament_enabled_optional_mods: Vec::new(),
+            tournament_enabled_optional_packs: Vec::new(),
         }
     }
 }

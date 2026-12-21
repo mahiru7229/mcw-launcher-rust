@@ -450,6 +450,18 @@ impl McwApp {
                 self.clear_remote_thumbs_if_idle();
                 self.record_nav_location();
             }
+            AppPage::Tournament => {
+                self.active_page = AppPage::Tournament;
+                self.instance_inline_browser = None;
+                self.browser_global_mode = false;
+                self.clear_remote_thumbs_if_idle();
+                if self.tournament_manifest.is_none() && !self.tournament_manifest_loading {
+                    self.start_tournament_manifest_refresh(ctx, false);
+                } else {
+                    self.refresh_tournament_local_status_async(ctx);
+                }
+                self.record_nav_location();
+            }
             AppPage::Logs => {
                 self.active_page = AppPage::Logs;
                 self.instance_inline_browser = None;
@@ -530,6 +542,17 @@ impl McwApp {
                     self.load_cached_versions_async(ctx);
                 }
                 self.clear_remote_thumbs_if_idle();
+            }
+            AppPage::Tournament => {
+                self.active_page = AppPage::Tournament;
+                self.instance_inline_browser = None;
+                self.browser_global_mode = false;
+                self.clear_remote_thumbs_if_idle();
+                if self.tournament_manifest.is_none() && !self.tournament_manifest_loading {
+                    self.start_tournament_manifest_refresh(ctx, false);
+                } else {
+                    self.refresh_tournament_local_status_async(ctx);
+                }
             }
             AppPage::Logs => {
                 self.active_page = AppPage::Logs;
@@ -623,5 +646,14 @@ mod nav_history_tests {
         assert_eq!(hist.len(), 3);
         assert_eq!(idx, 2);
         assert_eq!(hist[2].page, AppPage::Logs);
+
+        push_nav_location(
+            &mut hist,
+            &mut idx,
+            loc(AppPage::Tournament, Some("a"), DetailTab::Mods),
+        );
+        assert_eq!(hist.len(), 4);
+        assert_eq!(idx, 3);
+        assert_eq!(hist[3].page, AppPage::Tournament);
     }
 }

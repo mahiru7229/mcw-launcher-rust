@@ -11,5 +11,6 @@ pub mod stage3_dialogs;
 pub mod stage4_dialogs;
 pub mod stage5_dialogs;
 pub mod stage6_dialogs;
+pub mod tournament_page;
 pub mod versions_page;
 pub mod workspace;
