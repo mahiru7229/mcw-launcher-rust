@@ -2,6 +2,24 @@
 
 All notable changes to **MCW Launcher: Rust Edition** are documented in this file.
 
+## [1.3.5] - 2026-12-21
+
+### Added
+- **Dedicated `Tournament` Tab & Automated Client Sync (`mcw-providers`, `mcw-desktop`)**:
+  - Added a dedicated top-level **`Tournament`** navigation tab (`AppPage::Tournament`) with full Back/Forward navigation history and `TOURNAMENT` badges on managed tournament instances in the Home library grid.
+  - Added `mcw_providers::tournament` (`TournamentService`, `TournamentManifest` v1) implementing 3-tier manifest and asset distribution: **Cloudflare Pages** primary (`https://mcw-download.pages.dev/tournament/manifest.json`), **GitHub Raw** fallback (`https://raw.githubusercontent.com/mahiru7229/mcw-download/main/public/tournament/manifest.json`), and **Offline Cache** (`cache/tournament/manifest-cache.json`), plus **Custom HTTPS URL** and **Local Manifest File** testing modes configurable in an In-App Centered Modal (`Configure Source...`).
+  - Added automated isolated Fabric instance synchronization (`mcc-championship` by default) with strict SHA-256 + byte-size verification, atomic `.tmp` replacement, obsolete/removed mod & resource pack pruning (`managedPrefix`, `removedMods`, `removedResourcePacks`), optional `modrinthProject` dependency resolution (e.g. `fabric-api`, `sodium`, `lithium`), non-destructive `defaultConfigs` seeding, and an isolated **`Play Vanilla <mc>`** fallback instance (`<id>-vanilla`).
+  - Added inline **MCC HUD Mod Config** controls (`MccHudConfig` synced directly with `<instance>/minecraft/config/mcc_hud.json` matching `mc-championship-hud` mod's 7 toggles) and quick RAM preset/slider controls inside the `Tournament` tab.
+
+### Fixed
+- **Java 25 Inference for Minecraft `26.x` (`mcw-runtime`)**:
+  - Updated `JavaMajorPolicy::required_for_minecraft` to infer Java `25` for modern year-based Minecraft versions (`26.1`, `26.4.1`, etc.) when version metadata omits `javaVersion.majorVersion`, instead of falling back to Java `8`.
+
+### Security
+- Enforced `https://`-only URLs for remote tournament manifests, mod/resource-pack downloads, and mirrors, and validated all `fileName`, `instanceId`, and `defaultConfigs[].path` fields against path traversal.
+
+---
+
 ## [1.3.4] - 2026-12-08
 
 ### Performance
