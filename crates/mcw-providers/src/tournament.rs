@@ -1,5 +1,5 @@
 use crate::{ModrinthClient, ProviderError, Result};
-use mcw_models::instance::{InstanceSettings, ModLoader};
+use mcw_models::instance::ModLoader;
 use mcw_net::{DownloadClient, DownloadRequest};
 use mcw_storage::{atomic_write_text, InstanceStore, LauncherPaths};
 use serde::{Deserialize, Serialize};
@@ -344,7 +344,6 @@ struct ResolvedContentTarget {
     entry_id: String,
     name: String,
     file_name: String,
-    managed_prefix: String,
     required: bool,
     expected_size: u64,
     expected_sha256: Option<String>,
@@ -478,25 +477,23 @@ impl TournamentService {
                         .await;
                     match resp {
                         Ok(r) if r.status().is_success() => match r.text().await {
-                            Ok(body) => {
-                                match serde_json::from_str::<TournamentManifest>(&body) {
-                                    Ok(manifest) => {
-                                        if let Err(err) = Self::validate_manifest(&manifest, true) {
-                                            errors.push(format!("{url}: {err}"));
-                                            continue;
-                                        }
-                                        let _ = atomic_write_text(&cache_path, &body);
-                                        return Ok(LoadedTournamentManifest {
-                                            manifest,
-                                            source_label: Self::classify_remote_source_label(url),
-                                            resolved_url: Some(url.clone()),
-                                            from_offline_cache: false,
-                                            local_base_dir: None,
-                                        });
+                            Ok(body) => match serde_json::from_str::<TournamentManifest>(&body) {
+                                Ok(manifest) => {
+                                    if let Err(err) = Self::validate_manifest(&manifest, true) {
+                                        errors.push(format!("{url}: {err}"));
+                                        continue;
                                     }
-                                    Err(e) => errors.push(format!("{url}: invalid JSON ({e})")),
+                                    let _ = atomic_write_text(&cache_path, &body);
+                                    return Ok(LoadedTournamentManifest {
+                                        manifest,
+                                        source_label: Self::classify_remote_source_label(url),
+                                        resolved_url: Some(url.clone()),
+                                        from_offline_cache: false,
+                                        local_base_dir: None,
+                                    });
                                 }
-                            }
+                                Err(e) => errors.push(format!("{url}: invalid JSON ({e})")),
+                            },
                             Err(e) => errors.push(format!("{url}: failed reading body ({e})")),
                         },
                         Ok(r) => errors.push(format!("{url}: HTTP {}", r.status())),
@@ -729,10 +726,7 @@ impl TournamentService {
             if cfg.overwrite || !dest.exists() {
                 let raw = serde_json::to_string_pretty(&cfg.content)?;
                 atomic_write_text(&dest, &raw).map_err(|e| {
-                    ProviderError::Tournament(format!(
-                        "Failed writing config '{}': {e}",
-                        cfg.path
-                    ))
+                    ProviderError::Tournament(format!("Failed writing config '{}': {e}", cfg.path))
                 })?;
                 configs_written += 1;
             }
@@ -787,9 +781,9 @@ impl TournamentService {
                 inst.tags.push(tag.to_string());
             }
         }
-        store
-            .save_instance(&inst)
-            .map_err(|e| ProviderError::Tournament(format!("Failed to save vanilla instance: {e}")))?;
+        store.save_instance(&inst).map_err(|e| {
+            ProviderError::Tournament(format!("Failed to save vanilla instance: {e}"))
+        })?;
 
         if !was_existing {
             let rec_ram = manifest.recommended_ram_mb.max(2048);
@@ -884,7 +878,6 @@ async fn resolve_section_targets(
                 entry_id: entry.id.clone(),
                 name: entry.name.clone(),
                 file_name: entry.file_name.trim().to_string(),
-                managed_prefix: entry.managed_prefix.clone(),
                 required: entry.required,
                 expected_size: entry.size,
                 expected_sha256: sha256,
@@ -966,7 +959,6 @@ async fn resolve_section_targets(
                 entry_id: entry.id.clone(),
                 name: entry.name.clone(),
                 file_name,
-                managed_prefix: entry.managed_prefix.clone(),
                 required: entry.required,
                 expected_size: if entry.size > 0 {
                     entry.size
@@ -1053,7 +1045,10 @@ async fn sync_single_file(
 
     replace_file_atomic(&tmp_path, &dest_path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
-        ProviderError::Tournament(format!("Failed moving '{}' into place: {e}", target.file_name))
+        ProviderError::Tournament(format!(
+            "Failed moving '{}' into place: {e}",
+            target.file_name
+        ))
     })?;
     Ok(true)
 }
