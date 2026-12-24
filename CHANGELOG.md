@@ -2,6 +2,20 @@
 
 All notable changes to **MCW Launcher: Rust Edition** are documented in this file.
 
+## [1.3.6] - 2026-12-24
+
+### Fixed
+- **CurseForge Modpack ZIP `HTTP 404 Not Found` During Segmented Downloads (`mcw-net`)**:
+  - Updated `probe_range_length` to preserve the final redirected URL (`resp.url()`, e.g. `mediafilez.forgecdn.net` after `302 Found` from `edge.forgecdn.net`) and route segmented `Range` downloads directly to the resolved target instead of re-sending `Range` headers to redirector origins that reject them with `404 Not Found`.
+  - Changed `download_segment_part` to fall back cleanly to single-stream download (`FallbackSingleStream`) when a `Range` segment returns `4xx`/`501` after `HEAD` succeeded, rather than aborting the URL as permanent.
+  - Updated single-stream resume (`download_once_with_progress`) to clear partial `.part` files and retry once without a `Range` header whenever a resumed `Range` request receives a non-success status (such as `404` or `416`).
+
+### Improved
+- **Diagnostics Bundle Launcher Logs (`mcw-runtime`, `mcw-desktop`)**:
+  - Added `DiagnosticsExporter::export_bundle_with_global_logs` and attached sanitized `logs/launcher-global.log` to exported `*-diagnostics.zip` bundles so launcher-level errors (such as modpack/provider download failures) are captured alongside instance logs.
+
+---
+
 ## [1.3.5] - 2026-12-21
 
 ### Added
