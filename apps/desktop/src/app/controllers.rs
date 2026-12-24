@@ -8300,12 +8300,13 @@ impl McwApp {
             .get(&inst.instance_id)
             .map(|v| v.iter().map(|l| l.line.text.clone()).collect())
             .unwrap_or_default();
+        let global_lines: Vec<String> = self.global_logs.iter().cloned().collect();
         let tx = self.tx.clone();
         let ctx_c = ctx.clone();
 
         self.notice_banner = Some(("Exporting diagnostic bundle...".to_string(), false));
         self.runtime.spawn_blocking(move || {
-            let res = DiagnosticsExporter::export_bundle(
+            let res = DiagnosticsExporter::export_bundle_with_global_logs(
                 &mc_dir,
                 &inst_name,
                 &version_id,
@@ -8313,6 +8314,7 @@ impl McwApp {
                 pc_ram_mb,
                 &java_installations,
                 &live_lines,
+                &global_lines,
                 &out_zip,
             )
             .map_err(|e| e.to_string());

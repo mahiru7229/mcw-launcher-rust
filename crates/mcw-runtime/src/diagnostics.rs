@@ -183,6 +183,31 @@ impl DiagnosticsExporter {
         live_logs: &[String],
         output_zip: &Path,
     ) -> std::io::Result<PathBuf> {
+        Self::export_bundle_with_global_logs(
+            mc_dir,
+            instance_name,
+            version_id,
+            loader_name,
+            pc_ram_mb,
+            java_list,
+            live_logs,
+            &[],
+            output_zip,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_bundle_with_global_logs(
+        mc_dir: &Path,
+        instance_name: &str,
+        version_id: &str,
+        loader_name: &str,
+        pc_ram_mb: u32,
+        java_list: &[JavaInstallation],
+        live_logs: &[String],
+        global_logs: &[String],
+        output_zip: &Path,
+    ) -> std::io::Result<PathBuf> {
         if let Some(parent) = output_zip.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -282,7 +307,7 @@ impl DiagnosticsExporter {
             ),
             (
                 "diagnostic-summary.json",
-                serde_json::json!({ "schema_version": "2.1", "healthy": latest_crash.is_none(), "java_count": java_list.len() }),
+                serde_json::json!({ "schema_version": "2.1", "healthy": latest_crash.is_none(), "java_count": java_list.len(), "global_log_lines": global_logs.len() }),
             ),
             (
                 "collector-errors.json",
@@ -301,6 +326,13 @@ impl DiagnosticsExporter {
         if !live_logs.is_empty() {
             let joined = sanitize_log_text(&live_logs.join("\n"));
             zip.start_file("logs/live-session.log", opts)
+                .map_err(std::io::Error::other)?;
+            zip.write_all(joined.as_bytes())?;
+        }
+
+        if !global_logs.is_empty() {
+            let joined = sanitize_log_text(&global_logs.join("\n"));
+            zip.start_file("logs/launcher-global.log", opts)
                 .map_err(std::io::Error::other)?;
             zip.write_all(joined.as_bytes())?;
         }
@@ -623,7 +655,7 @@ mod tests {
         assert_eq!(found, crash_file);
 
         let bundle_zip = dir.join("diag.zip");
-        DiagnosticsExporter::export_bundle(
+        DiagnosticsExporter::export_bundle_with_global_logs(
             &dir,
             "TestInst",
             "1.21.4",
@@ -631,10 +663,17 @@ mod tests {
             16384,
             &[],
             &["[INFO] Starting".to_string()],
+            &["[ERROR] Modpack install failed: AccessToken: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456".to_string()],
             &bundle_zip,
         )
         .unwrap();
         assert!(bundle_zip.is_file());
+        let mut archive = zip::ZipArchive::new(File::open(&bundle_zip).unwrap()).unwrap();
+        let mut global_entry = archive.by_name("logs/launcher-global.log").unwrap();
+        let mut global_txt = String::new();
+        global_entry.read_to_string(&mut global_txt).unwrap();
+        assert!(global_txt.contains("Modpack install failed"));
+        assert!(!global_txt.contains("eyJhbGciOiJIUzI1NiJ9"));
 
         let _ = fs::remove_dir_all(&dir);
     }
