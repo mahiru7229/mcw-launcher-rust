@@ -473,13 +473,15 @@ impl DownloadClient {
             let mut allow_segmented = seg_count >= 2 && req.expected_size >= SEGMENT_MIN_BYTES;
 
             if allow_segmented {
-                if let Some(total_len) = self.probe_range_length(url, req.expected_size).await {
+                if let Some((total_len, resolved_url)) =
+                    self.probe_range_length(url, req.expected_size).await
+                {
                     if total_len >= SEGMENT_MIN_BYTES {
                         for attempt in 0..=self.max_retries {
                             self.check_control().await?;
                             match self
                                 .download_segmented(
-                                    url,
+                                    &resolved_url,
                                     &part_path,
                                     total_len,
                                     seg_count,
@@ -668,7 +670,7 @@ impl DownloadClient {
         })
     }
 
-    async fn probe_range_length(&self, url: &str, expected_size: u64) -> Option<u64> {
+    async fn probe_range_length(&self, url: &str, expected_size: u64) -> Option<(u64, String)> {
         let resp = self
             .http
             .head(url)
@@ -679,6 +681,7 @@ impl DownloadClient {
         if !resp.status().is_success() {
             return None;
         }
+        let final_url = resp.url().as_str().to_string();
         let accepts_ranges = resp
             .headers()
             .get(ACCEPT_RANGES)
@@ -701,7 +704,7 @@ impl DownloadClient {
         } else {
             head_len
         };
-        (total >= SEGMENT_MIN_BYTES).then_some(total)
+        (total >= SEGMENT_MIN_BYTES).then_some((total, final_url))
     }
 
     async fn download_segmented(
@@ -814,6 +817,19 @@ impl DownloadClient {
                 "Server returned HTTP 200 instead of 206 Partial Content".to_string(),
             ));
         }
+        if matches!(
+            status,
+            StatusCode::BAD_REQUEST
+                | StatusCode::FORBIDDEN
+                | StatusCode::NOT_FOUND
+                | StatusCode::METHOD_NOT_ALLOWED
+                | StatusCode::RANGE_NOT_SATISFIABLE
+                | StatusCode::NOT_IMPLEMENTED
+        ) {
+            return Err(SegmentAttemptError::FallbackSingleStream(format!(
+                "Server returned HTTP {status} for Range segment"
+            )));
+        }
         if status != StatusCode::PARTIAL_CONTENT {
             let msg = format!("HTTP {status}");
             return if is_retryable_status(status) {
@@ -916,6 +932,13 @@ impl DownloadClient {
             return Err(NetError::DownloadFailed {
                 url: url.to_string(),
                 reason: "HTTP 416 Range Not Satisfiable (resetting partial file)".to_string(),
+            });
+        }
+        if resume_from > 0 && !status.is_success() {
+            let _ = tokio::fs::remove_file(part_path).await;
+            return Err(NetError::DownloadFailed {
+                url: url.to_string(),
+                reason: format!("HTTP {status} on resumed Range request (resetting partial file)"),
             });
         }
         if !status.is_success() {
@@ -1523,5 +1546,210 @@ mod tests {
         if let Ok(guard) = verification_cache().lock() {
             assert!(!guard.contains_key(&part));
         }
+    }
+
+    async fn read_http_request(
+        socket: &mut tokio::net::TcpStream,
+    ) -> Option<(String, String, Option<String>)> {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::with_capacity(1024);
+        let mut tmp = [0u8; 1024];
+        loop {
+            let n = socket.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 16 * 1024 {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let mut lines = text.lines();
+        let req_line = lines.next()?;
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next()?.to_string();
+        let path = parts.next()?.to_string();
+        let mut range = None;
+        for line in lines {
+            if line.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("range") {
+                    range = Some(v.trim().to_string());
+                }
+            }
+        }
+        Some((method, path, range))
+    }
+
+    #[tokio::test]
+    async fn segmented_download_uses_redirected_url_when_origin_rejects_range_with_404() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let payload_len = 4_200_000usize;
+        let payload = Arc::new(
+            (0..payload_len)
+                .map(|i| (i % 251) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let expected_sha1 = {
+            let mut h = Sha1::new();
+            h.update(&*payload);
+            format!("{:x}", h.finalize())
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_payload = Arc::clone(&payload);
+        let edge_range_404 = Arc::new(AtomicUsize::new(0));
+        let edge_range_404_srv = Arc::clone(&edge_range_404);
+        let media_range_206 = Arc::new(AtomicUsize::new(0));
+        let media_range_206_srv = Arc::clone(&media_range_206);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = Arc::clone(&server_payload);
+                let edge_hits = Arc::clone(&edge_range_404_srv);
+                let media_hits = Arc::clone(&media_range_206_srv);
+                tokio::spawn(async move {
+                    let Some((method, path, range)) = read_http_request(&mut sock).await else {
+                        return;
+                    };
+                    if path == "/edge/pack.zip" {
+                        if method == "GET" && range.is_some() {
+                            edge_hits.fetch_add(1, Ordering::Relaxed);
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                        } else {
+                            let hdr = format!(
+                                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/media/pack.zip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                        }
+                    } else if path == "/media/pack.zip" {
+                        if method == "HEAD" {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                        } else if let Some(r) = range {
+                            media_hits.fetch_add(1, Ordering::Relaxed);
+                            let spec = r.trim_start_matches("bytes=");
+                            let (s, e) = spec.split_once('-').unwrap();
+                            let start: usize = s.parse().unwrap();
+                            let end: usize = e.parse().unwrap();
+                            let slice = &data[start..=end];
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                data.len(),
+                                slice.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(slice).await;
+                        } else {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&data).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let dest = dir.path().join("pack.zip");
+        let client = DownloadClient::new().unwrap();
+        let req = DownloadRequest::new(format!("http://127.0.0.1:{port}/edge/pack.zip"), &dest)
+            .with_size(payload_len as u64)
+            .with_sha1(Some(expected_sha1));
+        let out = client.download_file(&req).await.unwrap();
+        srv.abort();
+
+        assert_eq!(out.bytes_written, payload_len as u64);
+        assert_eq!(
+            edge_range_404.load(Ordering::Relaxed),
+            0,
+            "segmented Range requests must go to the redirected target URL"
+        );
+        assert!(media_range_206.load(Ordering::Relaxed) >= 2);
+        assert_eq!(fs::read(&dest).unwrap().len(), payload_len);
+    }
+
+    #[tokio::test]
+    async fn single_stream_resume_resets_part_file_when_range_returns_404() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let payload = Arc::new(b"complete-payload-after-range-404-reset".to_vec());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_payload = Arc::clone(&payload);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = Arc::clone(&server_payload);
+                tokio::spawn(async move {
+                    let Some((_method, _path, range)) = read_http_request(&mut sock).await else {
+                        return;
+                    };
+                    if range.is_some() {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&data).await;
+                    }
+                });
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let dest = dir.path().join("mod.jar");
+        let part = dir.path().join("mod.jar.part");
+        fs::write(&part, b"0123456789abcdef").unwrap();
+
+        let client = DownloadClient::new().unwrap();
+        let url = format!("http://127.0.0.1:{port}/edge/mod.jar");
+        let req = DownloadRequest::new(&url, &dest).with_size(payload.len() as u64);
+        let noop: Arc<dyn Fn(u64, u64) + Send + Sync> = Arc::new(|_, _| {});
+
+        let err = client
+            .download_once_with_progress(&url, &part, &req, Arc::clone(&noop))
+            .await
+            .unwrap_err();
+        assert!(!is_permanent_download_error(&err));
+        assert!(!part.exists());
+
+        let (written, _) = client
+            .download_once_with_progress(&url, &part, &req, noop)
+            .await
+            .unwrap();
+        srv.abort();
+
+        assert_eq!(written, payload.len() as u64);
+        assert_eq!(fs::read(&part).unwrap(), *payload);
     }
 }
