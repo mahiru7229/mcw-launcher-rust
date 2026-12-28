@@ -65,7 +65,7 @@ impl McwApp {
             .show(ctx, |ui| {
                 ui.set_opacity(0.35 + 0.65 * fade);
 
-                if self.topmost_notice_modal().is_none() {
+                if self.notice_banner_scope.is_none() && self.topmost_notice_modal().is_none() {
                     if let Some((msg, is_err)) = self.notice_banner.clone() {
                         let (dismiss, report) =
                             super::dialogs::render_notice_banner_with_report(ui, p, &msg, is_err);

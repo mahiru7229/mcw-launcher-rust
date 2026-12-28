@@ -310,6 +310,7 @@ pub struct McwApp {
     active_page: AppPage,
     active_tab: DetailTab,
     notice_banner: Option<(String, bool)>, // (message, is_error)
+    notice_banner_scope: Option<&'static str>,
     backup_busy: bool,
     backup_note_input: String,
     pending_restore_backup_id: Option<String>,
@@ -542,6 +543,7 @@ pub struct McwApp {
     // Auto-dismiss notification tracking (default 8s, configurable in Launcher Settings)
     notice_banner_last_text: Option<String>,
     notice_banner_since: Option<Instant>,
+    hovered_drop_cache: Option<(PathBuf, String, String, bool)>,
 
     // Group & Tags centered OS window
     show_group_tags_modal: bool,
@@ -925,6 +927,7 @@ impl McwApp {
             active_page: AppPage::Home,
             active_tab: DetailTab::Mods,
             notice_banner: None,
+            notice_banner_scope: None,
             backup_busy: false,
             backup_note_input: String::new(),
             pending_restore_backup_id: None,
@@ -1122,6 +1125,7 @@ impl McwApp {
             checking_mod_updates: false,
             notice_banner_last_text: None,
             notice_banner_since: None,
+            hovered_drop_cache: None,
             show_group_tags_modal: false,
             account_avatars: HashMap::new(),
             account_avatars_loading: HashSet::new(),
@@ -1565,8 +1569,72 @@ impl McwApp {
         }
     }
 
+    fn is_notice_modal_open(&self, modal_id: &str) -> bool {
+        let has_inst = self.selected_instance().is_some();
+        let has_update_release = self
+            .last_update_check
+            .as_ref()
+            .and_then(|c| c.latest.as_ref())
+            .is_some();
+        match modal_id {
+            "mcw_modal_storage_relocated" => self.relocated_storage_prompt.is_some(),
+            "mcw_modal_duplicate_mod" => !self.pending_duplicate_mod_prompts.is_empty(),
+            "mcw_modal_install_target" => self.install_target_open,
+            "mcw_modal_mod_cart" => self.show_mod_cart_modal,
+            "mcw_modal_version_picker" => self.version_picker_open,
+            "mcw_modal_modpack_install" => self.modpack_dialog.open,
+            "mcw_modal_unsaved_changes" => self.show_unsaved_changes_window,
+            "mcw_modal_preflight_confirm" => self.preflight_confirm_instance_id.is_some(),
+            "mcw_modal_security_rp_confirm" => self.security_rp_confirm_instance_id.is_some(),
+            "mcw_modal_delete_instance" => self.show_delete_modal && has_inst,
+            "mcw_modal_restore_backup" => self.pending_restore_backup_id.is_some(),
+            "mcw_modal_delete_world" => self.pending_delete_world.is_some(),
+            "mcw_modal_screenshot_preview" => self.screenshot_preview_path.is_some(),
+            "mcw_modal_gallery_preview" => self.gallery_preview_url.is_some(),
+            "mcw_modal_rename_instance" => self.show_rename_modal && has_inst,
+            "mcw_modal_edit_group_tags" => self.show_group_tags_modal && has_inst,
+            "mcw_modal_clone_instance" => self.show_clone_modal && has_inst,
+            "mcw_modal_manual_downloads" => !self.open_manual_modals.is_empty(),
+            "mcw_all_tasks_modal" => self.show_all_tasks_modal && self.active_tasks.len() > 2,
+            "mcw_modal_update_dialog" => self.show_update_dialog && has_update_release,
+            "mcw_modal_python_import" => self.show_python_import_window,
+            "mcw_modal_universal_import" => self.show_universal_import_modal,
+            "mcw_modal_color_picker" => self.show_color_picker_modal,
+            "mcw_modal_tournament_source" => self.show_tournament_source_modal,
+            "mcw_modal_tournament_retired_confirm" => {
+                self.tournament_retired_delete_confirm.is_some()
+            }
+            "mcw_modal_tournament_retired" => {
+                self.startup_splash_done
+                    && self
+                        .tournament_retired_pending
+                        .iter()
+                        .any(|r| !self.tournament_retired_modal_seen.contains(&r.instance_id))
+            }
+            "mcw_modal_junk_cleanup" => {
+                self.show_junk_cleanup_modal && self.junk_scan_report.is_some()
+            }
+            "mcw_modal_first_run_setup" => self.show_first_run_wizard,
+            "mcw_modal_repair_center" => self.show_repair_center_window && has_inst,
+            "mcw_modal_java_manager" => self.show_java_manager_window,
+            "mcw_modal_content_library" => self.show_content_library_window,
+            "mcw_modal_modpack_update" => self.show_modpack_update_window,
+            "mcw_modal_issue_report" => self.show_issue_report_window,
+            "mcw_modal_theme_issues" => self.show_theme_issues_window,
+            "mcw_modal_export_modpack" => self.show_export_modal && has_inst,
+            "mcw_modal_skin_manager" => self.show_skin_manager_modal,
+            "mcw_modal_accounts" => self.show_account_modal,
+            "mcw_modal_create_instance" => self.show_create_modal,
+            "mcw_modal_about" => self.show_about_window,
+            "mcw_modal_launcher_settings" => self.show_launcher_settings,
+            _ => false,
+        }
+    }
+
     pub(crate) fn modal_notice_for(&self, modal_id: &str) -> Option<(String, bool)> {
-        if self.topmost_notice_modal() == Some(modal_id) {
+        if self.notice_banner_scope == Some(modal_id)
+            && self.topmost_notice_modal() == Some(modal_id)
+        {
             self.notice_banner.clone()
         } else {
             None
@@ -1610,14 +1678,30 @@ impl eframe::App for McwApp {
         self.handle_dropped_files(ctx);
 
         // Auto-dismiss notice_banner after `notification_timeout_secs` (default 8s; 0 = disabled)
+        // and keep notices strictly scoped to the modal that was open when they appeared.
         let current_notice_msg = self.notice_banner.as_ref().map(|(m, _)| m.clone());
+        let topmost_now = self.topmost_notice_modal();
+        let next_scope = reconcile_notice_scope(
+            current_notice_msg.as_deref(),
+            self.notice_banner_last_text.as_deref(),
+            self.notice_banner_scope,
+            topmost_now,
+            |id| self.is_notice_modal_open(id),
+        );
         if current_notice_msg != self.notice_banner_last_text {
             self.notice_banner_last_text = current_notice_msg.clone();
             self.notice_banner_since = current_notice_msg.as_ref().map(|_| Instant::now());
+            self.notice_banner_scope = next_scope;
             if let Some((ref msg, is_err)) = self.notice_banner {
                 let tag = if is_err { "ERROR" } else { "NOTICE" };
                 self.push_global_log(format!("[{tag}] {msg}"));
             }
+        } else if self.notice_banner_scope.is_some() && next_scope.is_none() {
+            // Originating modal closed — drop its scoped notice so it never leaks onto the main launcher.
+            self.notice_banner = None;
+            self.notice_banner_scope = None;
+            self.notice_banner_last_text = None;
+            self.notice_banner_since = None;
         }
         let timeout_secs = self.prefs.notification_timeout_secs;
         if timeout_secs > 0 {
@@ -1626,6 +1710,7 @@ impl eframe::App for McwApp {
                 let elapsed = since.elapsed();
                 if elapsed >= limit {
                     self.notice_banner = None;
+                    self.notice_banner_scope = None;
                     self.notice_banner_last_text = None;
                     self.notice_banner_since = None;
                 } else {
@@ -1700,64 +1785,6 @@ impl eframe::App for McwApp {
         if !self.startup_splash_done {
             self.render_startup_splash(ctx);
         }
-
-        let hovered_files = ctx.input(|i| i.raw.hovered_files.clone());
-        if !hovered_files.is_empty() {
-            let p = self.palette;
-            egui::Area::new(egui::Id::new("mcw_drag_drop_overlay"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(egui::pos2(0.0, 0.0))
-                .show(ctx, |ui| {
-                    let screen = ctx.screen_rect();
-                    ui.set_min_size(screen.size());
-                    ui.painter().rect_filled(
-                        screen,
-                        0.0,
-                        Color32::from_rgba_unmultiplied(10, 14, 22, 196),
-                    );
-                    egui::Area::new(egui::Id::new("mcw_drag_drop_card"))
-                        .order(egui::Order::Foreground)
-                        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                        .show(ctx, |ui| {
-                            Frame::new()
-                                .fill(p.surface)
-                                .stroke(Stroke::new(2.0_f32, p.accent))
-                                .corner_radius(CornerRadius::same(16))
-                                .inner_margin(egui::Margin::same(24))
-                                .show(ui, |ui| {
-                                    ui.set_max_width(440.0);
-                                    ui.vertical_centered(|ui| {
-                                        ui.label(
-                                            RichText::new("Drop Files to Import")
-                                                .size(20.0)
-                                                .strong()
-                                                .color(p.text),
-                                        );
-                                        ui.add_space(6.0);
-                                        let inst_hint = self
-                                            .selected_instance()
-                                            .map(|i| format!("Target instance: {}", i.name))
-                                            .unwrap_or_else(|| {
-                                                "No instance selected (.mrpack & skins still work)"
-                                                    .to_string()
-                                            });
-                                        ui.label(RichText::new(inst_hint).color(p.accent).strong());
-                                        ui.add_space(8.0);
-                                        ui.label(
-                                            RichText::new(
-                                                "• .mrpack / .mcwpack -> Modpack Importer\n\
-                                                 • .jar -> Instance mods/\n\
-                                                 • .zip -> World / Data Pack / Resource Pack / Shader\n\
-                                                 • .png (64x64 or 64x32) -> Skins Library",
-                                            )
-                                            .size(12.0)
-                                            .color(p.text_muted),
-                                        );
-                                    });
-                                });
-                        });
-                });
-        }
     }
 }
 
@@ -1767,4 +1794,60 @@ fn load_app_logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     let size = [img.width() as usize, img.height() as usize];
     let color_img = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
     Some(ctx.load_texture("mcw_app_logo_main", color_img, egui::TextureOptions::LINEAR))
+}
+
+fn reconcile_notice_scope(
+    current_msg: Option<&str>,
+    last_msg: Option<&str>,
+    current_scope: Option<&'static str>,
+    topmost_open: Option<&'static str>,
+    is_open: impl Fn(&str) -> bool,
+) -> Option<&'static str> {
+    current_msg?;
+    if current_msg != last_msg {
+        return topmost_open;
+    }
+    current_scope.filter(|id| is_open(id))
+}
+
+#[cfg(test)]
+mod notice_scope_tests {
+    use super::reconcile_notice_scope;
+
+    #[test]
+    fn scopes_modal_errors_and_clears_when_modal_closes() {
+        // 1. Error triggered while Accounts modal is open gets scoped to it.
+        let s1 = reconcile_notice_scope(
+            Some("Invalid username"),
+            None,
+            None,
+            Some("mcw_modal_accounts"),
+            |id| id == "mcw_modal_accounts",
+        );
+        assert_eq!(s1, Some("mcw_modal_accounts"));
+
+        // 2. While Accounts modal stays open, scope remains intact.
+        let s2 = reconcile_notice_scope(
+            Some("Invalid username"),
+            Some("Invalid username"),
+            s1,
+            Some("mcw_modal_accounts"),
+            |id| id == "mcw_modal_accounts",
+        );
+        assert_eq!(s2, Some("mcw_modal_accounts"));
+
+        // 3. When Accounts modal closes, scope becomes None (signaling caller to clear banner).
+        let s3 = reconcile_notice_scope(
+            Some("Invalid username"),
+            Some("Invalid username"),
+            s2,
+            None,
+            |_| false,
+        );
+        assert_eq!(s3, None);
+
+        // 4. Notice emitted on the same frame a modal closes (e.g. Delete Instance) gets None scope.
+        let s4 = reconcile_notice_scope(Some("Deleted instance"), None, None, None, |_| false);
+        assert_eq!(s4, None);
+    }
 }

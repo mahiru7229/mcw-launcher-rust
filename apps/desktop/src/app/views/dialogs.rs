@@ -2302,6 +2302,10 @@ impl McwApp {
                 if self.ms_login_in_progress {
                     self.cancel_microsoft_login();
                 }
+                if self.notice_banner_scope == Some("mcw_modal_accounts") {
+                    self.notice_banner = None;
+                    self.notice_banner_scope = None;
+                }
                 self.pending_remove_account_uuid = None;
                 self.show_account_modal = false;
             }
