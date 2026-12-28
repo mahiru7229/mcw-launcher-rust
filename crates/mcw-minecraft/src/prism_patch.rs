@@ -948,12 +948,13 @@ fn sha256_file(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-fn safe_jar_entry_name(raw: &str) -> Option<String> {
+fn safe_jar_entry_name(raw: &str, strip_all_meta_inf: bool) -> Option<(String, bool)> {
     let normalized = raw.replace('\\', "/");
     let trimmed = normalized.trim();
-    if trimmed.is_empty() || trimmed.ends_with('/') {
+    if trimmed.is_empty() {
         return None;
     }
+    let is_dir = trimmed.ends_with('/');
     let mut parts = Vec::new();
     for comp in Path::new(trimmed).components() {
         match comp {
@@ -967,15 +968,35 @@ fn safe_jar_entry_name(raw: &str) -> Option<String> {
             _ => return None,
         }
     }
-    if parts.is_empty() || parts[0].eq_ignore_ascii_case("META-INF") {
+    if parts.is_empty() {
         return None;
     }
-    Some(parts.join("/"))
+    if parts[0].eq_ignore_ascii_case("META-INF") {
+        if strip_all_meta_inf {
+            return None;
+        }
+        if !is_dir && parts.len() == 2 {
+            let upper = parts[1].to_ascii_uppercase();
+            if upper.starts_with("SIG-")
+                || upper.ends_with(".SF")
+                || upper.ends_with(".DSA")
+                || upper.ends_with(".RSA")
+                || upper.ends_with(".EC")
+            {
+                return None;
+            }
+        }
+    }
+    let joined = parts.join("/");
+    let clean = if is_dir { format!("{joined}/") } else { joined };
+    Some((clean, is_dir))
 }
 
-/// Deterministically merges ordered `jarmods` over `base_client_jar`, stripping `META-INF/*`.
+/// Deterministically merges ordered `jarmods` over `base_client_jar`, preserving directory
+/// entries (needed by BTA resource scanners), stripping all `META-INF/*` from `base_client_jar`
+/// (matching Prism `MMCZip::createModdedJar`), and stripping only signature files from jarmods.
 /// Later entries in `jarmods` override earlier ones; all override `base_client_jar`.
-/// Cached inside `cache_dir` keyed by SHA-256 of `(base_client_jar, ordered jarmods[])`.
+/// Cached inside `cache_dir` keyed by SHA-256 of `(format version, base_client_jar, ordered jarmods[])`.
 pub fn merge_jarmods(
     base_client_jar: &Path,
     jarmods: &[PathBuf],
@@ -987,6 +1008,7 @@ pub fn merge_jarmods(
     }
 
     let mut key_hasher = Sha256::new();
+    key_hasher.update(b"jarmod-merge-v2\0");
     key_hasher.update(sha256_file(base_client_jar)?.as_bytes());
     for jm in &active {
         let name = jm.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -1028,27 +1050,33 @@ pub fn merge_jarmods(
     let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     let mut seen: HashSet<String> = HashSet::new();
 
-    // Write highest priority first: reversed jarmods, then base client JAR last.
-    let sources: Vec<&Path> = active
+    // Write highest priority first: reversed jarmods (keep manifest/services, strip sigs),
+    // then base client JAR last (strip all META-INF/*).
+    let sources: Vec<(&Path, bool)> = active
         .iter()
         .rev()
-        .map(|p| p.as_path())
-        .chain(std::iter::once(base_client_jar))
+        .map(|p| (p.as_path(), false))
+        .chain(std::iter::once((base_client_jar, true)))
         .collect();
 
-    for src_path in sources {
+    for (src_path, strip_all_meta_inf) in sources {
         let src_file = File::open(src_path)?;
         let mut archive = ZipArchive::new(io::BufReader::new(src_file))?;
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i)?;
-            let Some(clean_name) = safe_jar_entry_name(entry.name()) else {
+            let Some((clean_name, is_dir)) = safe_jar_entry_name(entry.name(), strip_all_meta_inf)
+            else {
                 continue;
             };
             if !seen.insert(clean_name.clone()) {
                 continue;
             }
-            writer.start_file(&clean_name, opts)?;
-            io::copy(&mut entry, &mut writer)?;
+            if is_dir {
+                writer.add_directory(&clean_name, opts)?;
+            } else {
+                writer.start_file(&clean_name, opts)?;
+                io::copy(&mut entry, &mut writer)?;
+            }
         }
     }
     writer.finish()?;
@@ -1178,15 +1206,27 @@ mod tests {
         write_zip(
             &base,
             &[
-                ("META-INF/MANIFEST.MF", b"sig"),
+                ("META-INF/MANIFEST.MF", b"base-manifest"),
+                ("META-INF/MOJANG_C.DSA", b"sig"),
                 ("a.class", b"base"),
                 ("b.class", b"base"),
             ],
         );
-        write_zip(&jm1, &[("a.class", b"mod1"), ("c.class", b"mod1")]);
+        write_zip(
+            &jm1,
+            &[
+                ("assets/minecraft/textures/block/", b""),
+                ("a.class", b"mod1"),
+                ("c.class", b"mod1"),
+            ],
+        );
         write_zip(
             &jm2,
-            &[("META-INF/MOJANG_C.DSA", b"sig"), ("a.class", b"mod2")],
+            &[
+                ("META-INF/MANIFEST.MF", b"mod-manifest"),
+                ("META-INF/MOJANG_C.DSA", b"sig"),
+                ("a.class", b"mod2"),
+            ],
         );
 
         let merged1 = merge_jarmods(&base, &[jm1.clone(), jm2.clone()], &cache).unwrap();
@@ -1196,13 +1236,20 @@ mod tests {
         let names: Vec<String> = (0..archive.len())
             .map(|i| archive.by_index(i).unwrap().name().to_string())
             .collect();
-        assert!(!names.iter().any(|n| n.starts_with("META-INF/")));
+        assert!(names
+            .iter()
+            .any(|n| n == "assets/minecraft/textures/block/"));
+        assert!(!names.iter().any(|n| n.ends_with(".DSA")));
 
         let read_entry = |arc: &mut ZipArchive<File>, name: &str| {
             let mut s = Vec::new();
             arc.by_name(name).unwrap().read_to_end(&mut s).unwrap();
             s
         };
+        assert_eq!(
+            read_entry(&mut archive, "META-INF/MANIFEST.MF"),
+            b"mod-manifest"
+        );
         assert_eq!(read_entry(&mut archive, "a.class"), b"mod2");
         assert_eq!(read_entry(&mut archive, "b.class"), b"base");
         assert_eq!(read_entry(&mut archive, "c.class"), b"mod1");

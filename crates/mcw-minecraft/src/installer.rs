@@ -166,10 +166,11 @@ impl<'a> VanillaLaunchPipeline<'a> {
                 required_java = required_java.max(detected);
             }
         }
-        let allow_higher = matches!(
-            loader_name.as_str(),
-            "vanilla" | "fabric" | "quilt" | "babric" | "ornithe" | "legacyfabric"
-        );
+        let allow_higher = patch_set.compatible_java_majors.is_empty()
+            && matches!(
+                loader_name.as_str(),
+                "vanilla" | "fabric" | "quilt" | "babric" | "ornithe" | "legacyfabric"
+            );
 
         progress.on_progress(ProgressEvent {
             stage: ProgressStage::SelectingJava,
