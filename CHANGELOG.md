@@ -2,6 +2,32 @@
 
 All notable changes to **MCW Launcher: Rust Edition** are documented in this file.
 
+## [1.4.0-beta.2] - 2026-12-28
+
+### Added
+- **Legacy Fabric-Family Modloaders (`mcw-minecraft`, `mcw-mods`, `mcw-providers`, `mcw-desktop`)**:
+  - Extended `LoaderKind` and `ModLoaderService` with **Babric** (`meta.babric.glass-launcher.net/v2`), **OrnitheMC** (`meta.ornithemc.net/v3`, `fabric-loader` segment), and **Legacy Fabric** (`meta.legacyfabric.net/v2`).
+  - Preserved LWJGL `natives` and `downloads.classifiers` from `MavenProfileLibrary`, synthesized missing legacy JVM/game args for Ornithe-style hybrid profiles, and updated `normalize_modloader` and `is_loader_compatible` so Fabric-format mods work on legacy Fabric-family loaders.
+- **Prism `OneSixPatch` Layering Engine & Deterministic `JarModMerger` (`mcw-minecraft`)**:
+  - Added `crates/mcw-minecraft/src/prism_patch.rs` parsing `mmc-pack.json` and `patches/*.json` (`mainJar`, `mainClass`, `appletClass` launchwrapper fallback, `libraries` vs `+libraries`, `MMC-hint: local`, `MMC-absoluteUrl`, `+tweakers`, `+jvmArgs`, `+agents`, `traits` / `+traits`, `compatibleJavaMajors`, `jarMods`, and `assetIndex` restricted to `net.minecraft`).
+  - Added deterministic SHA-256 cached `merge_jarmods` (`jarmod-merge-v2`) merging ordered `jarmods/*.jar` / `.zip` onto the base client JAR while preserving directory entries and jarmod manifests/services, stripping base `META-INF/*` and signature files (`.SF`/`.DSA`/`.RSA`/`.EC`/`SIG-*`).
+  - Extended `LibraryManager` (`ensure_libraries_with_local_dirs`) and `ClasspathBuilder` (`build_with_extra_dirs`) for instance-local libraries.
+- **Legacy Asset Virtualization (`mcw-models`, `mcw-minecraft`)**:
+  - Parsed `virtual` and `map_to_resources` on `AssetIndex`; added `materialize_legacy_assets` and `ensure_assets_for_instance` to materialize `assets/virtual/<index_id>/` and `<game_dir>/resources/` idempotently, and populated `${game_assets}` and `${auth_session}` launch placeholders.
+- **Upgraded Prism / MultiMC ZIP Import (`mcw-providers`)**:
+  - Updated `install_prism_zip` to detect Babric/OrnitheMC/Legacy Fabric UIDs (keeping `vanilla` when local `patches/<loader_uid>.json` is bundled), preserve `mmc-pack.json`, `patches/`, `jarmods/`, and `libraries/`, import custom instance icons referenced by `instance.cfg`'s `iconKey`, and disable mod repair/launch checks automatically when patches or jarmods are extracted.
+- **Desktop Legacy Loader Pickers & JarMods UI (`mcw-desktop`)**:
+  - Added **Babric**, **OrnitheMC**, and **Legacy Fabric** to Create Instance and Instance Settings `ComboBox`es, plus a collapsible **Patches & JarMods** card inside the **Mods** tab with Add (`.jar`/`.zip`), reorder (`↑`/`↓`), 2-step inline Remove confirmation, and `Open jarmods/ Folder`.
+
+### Fixed
+- **Better than Adventure! 8.0.1 / Legacy Launch Compatibility (`mcw-minecraft`, `mcw-desktop`)**:
+  - Replaced base Mojang libraries when `patches/net.minecraft.json` declares `"libraries"` (preventing LWJGL 2 / LWJGL 3.3.3 classpath conflicts), resolved `mainClass` from jarmod `META-INF/MANIFEST.MF` or `noapplet`/`legacyLaunch` traits, and added `FirstThreadOnMacOS` handling on macOS.
+  - Added Prism OS-arch rule matching (`windows-arm64`, `osx-arm64`, `linux-arm64`, `linux-arm32`, etc.) in `LibraryRules`.
+  - Enforced `compatibleJavaMajors` strictly (`allow_higher = false` when declared) so Java 17 packs do not pick incompatible newer runtimes.
+  - Reordered legacy `minecraftArguments` ahead of `--width`/`--height` (and omitted dimension flags for positional Beta 1.7.3 arguments).
+  - Handled missing `assetIndex` gracefully when patched packs bundle their own resources.
+  - Enabled the `Show Snapshots / Beta` toggle for **Babric**, **OrnitheMC**, and **Legacy Fabric** in Instance Settings.
+
 ## [1.4.0-beta.1] - 2026-12-28
 
 ### Added
