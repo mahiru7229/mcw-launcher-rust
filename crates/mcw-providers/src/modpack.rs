@@ -641,13 +641,20 @@ impl ModpackInstaller {
             );
         }
 
-        let (pack_json, pack_raw, patch_uids, cfg_parsed, icon_bytes): (
-            Option<serde_json::Value>,
-            Option<Vec<u8>>,
-            HashSet<String>,
-            PrismInstanceCfg,
-            Option<Vec<u8>>,
-        ) = {
+        struct PrismZipMetadata {
+            pack_json: Option<serde_json::Value>,
+            pack_raw: Option<Vec<u8>>,
+            patch_uids: HashSet<String>,
+            cfg_parsed: PrismInstanceCfg,
+            icon_bytes: Option<Vec<u8>>,
+        }
+        let PrismZipMetadata {
+            pack_json,
+            pack_raw,
+            patch_uids,
+            cfg_parsed,
+            icon_bytes,
+        } = {
             let file = File::open(archive_path)?;
             let mut archive = ZipArchive::new(file)
                 .map_err(|e| ProviderError::Io(io::Error::other(e.to_string())))?;
@@ -702,7 +709,13 @@ impl ModpackInstaller {
                 }
             }
 
-            (pack_json, pack_raw, patch_uids, cfg_parsed, icon_bytes)
+            PrismZipMetadata {
+                pack_json,
+                pack_raw,
+                patch_uids,
+                cfg_parsed,
+                icon_bytes,
+            }
         };
 
         let mut game_version = cfg_parsed

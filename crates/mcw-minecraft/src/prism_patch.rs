@@ -707,7 +707,7 @@ fn extract_jarmod_filename(lib: &PrismLibrary) -> Option<String> {
             return Some(s);
         }
     }
-    if let Some(ref art) = lib.downloads.as_ref().and_then(|d| d.artifact.as_ref()) {
+    if let Some(art) = lib.downloads.as_ref().and_then(|d| d.artifact.as_ref()) {
         if let Some(ref p) = art.path {
             if let Some(s) = sanitize_filename(p) {
                 return Some(s);

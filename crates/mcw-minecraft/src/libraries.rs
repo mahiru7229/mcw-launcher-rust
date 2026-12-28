@@ -12,6 +12,11 @@ use zip::ZipArchive;
 
 const DEFAULT_CONCURRENCY: usize = 20;
 
+struct CollectedLibraries {
+    requests: Vec<DownloadRequest>,
+    native_jobs: Vec<(PathBuf, String)>,
+}
+
 struct PlannedLibrary {
     dest: PathBuf,
     request: Option<DownloadRequest>,
@@ -43,7 +48,9 @@ impl<'a> LibraryManager<'a> {
         extra_local_dirs: &[PathBuf],
         progress: Arc<dyn ProgressSink>,
     ) -> Result<()> {
-        let (requests, native_jobs) = self.collect_libraries(version, extra_local_dirs)?;
+        let collected = self.collect_libraries(version, extra_local_dirs)?;
+        let requests = collected.requests;
+        let native_jobs = collected.native_jobs;
         let total = requests.len() as u64;
 
         progress.on_progress(ProgressEvent {
@@ -95,7 +102,7 @@ impl<'a> LibraryManager<'a> {
         &self,
         version: &VersionMetadata,
         extra_local_dirs: &[PathBuf],
-    ) -> Result<(Vec<DownloadRequest>, Vec<(PathBuf, String)>)> {
+    ) -> Result<CollectedLibraries> {
         let libs_dir = self.paths.libraries_dir();
         let current_os = LibraryRules::current_os();
         let arch_bits = LibraryRules::current_arch_bits();
@@ -142,7 +149,10 @@ impl<'a> LibraryManager<'a> {
             }
         }
 
-        Ok((requests, native_jobs))
+        Ok(CollectedLibraries {
+            requests,
+            native_jobs,
+        })
     }
 
     fn plan_artifact(
