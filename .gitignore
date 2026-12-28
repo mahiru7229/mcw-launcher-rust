@@ -27,6 +27,7 @@ Cargo.lock
 *.tmp
 *.part
 *.crdownload
+lang/.*.review.json
 
 # Release packaging artifacts
 /dist
