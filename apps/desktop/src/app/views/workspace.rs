@@ -1082,7 +1082,8 @@ impl McwApp {
                                         .on_hover_text("Toggle this pack Enabled / Disabled")
                                         .clicked()
                                     {
-                                        toggle_action = Some((pack.file_name.clone(), !pack.enabled));
+                                        toggle_action =
+                                            Some((pack.file_name.clone(), !pack.enabled));
                                     }
                                 });
                             });

@@ -692,7 +692,12 @@ impl McwApp {
         if sec.status != SecurityStatus::Protected {
             let (sec_bg, sec_fg) = match sec.status {
                 SecurityStatus::PartiallyProtected => (
-                    Color32::from_rgba_unmultiplied(p.warning.r(), p.warning.g(), p.warning.b(), 28),
+                    Color32::from_rgba_unmultiplied(
+                        p.warning.r(),
+                        p.warning.g(),
+                        p.warning.b(),
+                        28,
+                    ),
                     p.warning,
                 ),
                 SecurityStatus::Unprotected => (
@@ -1286,10 +1291,7 @@ impl McwApp {
                     tab_lbl(self.t("Backups").to_string(), DetailTab::Backups),
                 ));
                 tabs.push((DetailTab::Logs, self.t("navigation.logs").to_string()));
-                tabs.push((
-                    DetailTab::Servers,
-                    self.t("tab.servers_lan").to_string(),
-                ));
+                tabs.push((DetailTab::Servers, self.t("tab.servers_lan").to_string()));
                 tabs.push((DetailTab::Settings, self.t("tab.settings").to_string()));
 
                 ui.horizontal_wrapped(|ui| {

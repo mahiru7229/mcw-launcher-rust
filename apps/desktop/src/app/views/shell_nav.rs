@@ -614,7 +614,11 @@ impl McwApp {
                                         RichText::new(mcw_models::APP_VERSION)
                                             .monospace()
                                             .size(8.5)
-                                            .color(if has_update { p.accent } else { p.text_muted }),
+                                            .color(if has_update {
+                                                p.accent
+                                            } else {
+                                                p.text_muted
+                                            }),
                                     )
                                     .sense(Sense::click()),
                                 )
@@ -673,8 +677,7 @@ impl McwApp {
                             ui.add_space(4.0);
                             ui.separator();
                             ui.with_layout(Layout::top_down(Align::Center), |ui| {
-                                let (lib_resp, lib_rect) =
-                                    self.round_button(ui, 44.0, grid_active);
+                                let (lib_resp, lib_rect) = self.round_button(ui, 44.0, grid_active);
                                 let c = lib_rect.center();
                                 let col = if grid_active { p.accent } else { p.text_muted };
                                 for (dx, dy) in [(-6.0, -6.0), (1.0, -6.0), (-6.0, 1.0), (1.0, 1.0)]
@@ -688,7 +691,9 @@ impl McwApp {
                                         col,
                                     );
                                 }
-                                if lib_resp.on_hover_text("All Instances (Library Grid)").clicked()
+                                if lib_resp
+                                    .on_hover_text("All Instances (Library Grid)")
+                                    .clicked()
                                 {
                                     open_library_grid = true;
                                 }

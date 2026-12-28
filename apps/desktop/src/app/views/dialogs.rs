@@ -186,44 +186,42 @@ impl McwApp {
                                 .inner_margin(egui::Margin::symmetric(10, 8)),
                         )
                         .show_inside(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                match active_tab {
-                                    CreateInstanceTab::Custom => {
-                                        let create_btn = Button::new(
-                                            RichText::new(self.t("instance.create.title"))
-                                                .color(p.accent_text)
-                                                .strong(),
-                                        )
-                                        .fill(p.accent);
-                                        if ui.add(create_btn).clicked() {
-                                            do_create_custom = true;
-                                        }
-                                        if ui.button(self.t("common.cancel")).clicked() {
-                                            open = false;
-                                        }
-                                    }
-                                    CreateInstanceTab::Modpacks => {
-                                        if ui.button(self.t("common.close")).clicked() {
-                                            open = false;
-                                        }
-                                    }
-                                    CreateInstanceTab::ImportArchive => {
-                                        let import_btn = Button::new(
-                                            RichText::new(if self.installing_archive_count > 0 {
-                                                "Import Another Modpack"
-                                            } else {
-                                                "Import Archive"
-                                            })
+                            ui.horizontal_wrapped(|ui| match active_tab {
+                                CreateInstanceTab::Custom => {
+                                    let create_btn = Button::new(
+                                        RichText::new(self.t("instance.create.title"))
                                             .color(p.accent_text)
                                             .strong(),
-                                        )
-                                        .fill(p.accent);
-                                        if ui.add(import_btn).clicked() {
-                                            do_import_archive = true;
-                                        }
-                                        if ui.button(self.t("common.close")).clicked() {
-                                            open = false;
-                                        }
+                                    )
+                                    .fill(p.accent);
+                                    if ui.add(create_btn).clicked() {
+                                        do_create_custom = true;
+                                    }
+                                    if ui.button(self.t("common.cancel")).clicked() {
+                                        open = false;
+                                    }
+                                }
+                                CreateInstanceTab::Modpacks => {
+                                    if ui.button(self.t("common.close")).clicked() {
+                                        open = false;
+                                    }
+                                }
+                                CreateInstanceTab::ImportArchive => {
+                                    let import_btn = Button::new(
+                                        RichText::new(if self.installing_archive_count > 0 {
+                                            "Import Another Modpack"
+                                        } else {
+                                            "Import Archive"
+                                        })
+                                        .color(p.accent_text)
+                                        .strong(),
+                                    )
+                                    .fill(p.accent);
+                                    if ui.add(import_btn).clicked() {
+                                        do_import_archive = true;
+                                    }
+                                    if ui.button(self.t("common.close")).clicked() {
+                                        open = false;
                                     }
                                 }
                             });

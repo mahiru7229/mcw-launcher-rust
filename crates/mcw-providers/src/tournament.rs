@@ -927,8 +927,7 @@ impl TournamentService {
             ProviderError::Tournament(format!("Failed loading instance '{instance_id}': {e}"))
         })?;
         inst.tags.retain(|t| {
-            !t.eq_ignore_ascii_case(TOURNAMENT_TAG)
-                && !t.eq_ignore_ascii_case(VANILLA_FALLBACK_TAG)
+            !t.eq_ignore_ascii_case(TOURNAMENT_TAG) && !t.eq_ignore_ascii_case(VANILLA_FALLBACK_TAG)
         });
         if inst.group.trim().eq_ignore_ascii_case("Tournament") {
             inst.group.clear();
@@ -1791,7 +1790,10 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"original");
     }
 
-    fn loaded_manifest_for_test(instance_id: &str, from_offline_cache: bool) -> LoadedTournamentManifest {
+    fn loaded_manifest_for_test(
+        instance_id: &str,
+        from_offline_cache: bool,
+    ) -> LoadedTournamentManifest {
         LoadedTournamentManifest {
             manifest: TournamentManifest {
                 schema_version: 1,
@@ -1855,11 +1857,18 @@ mod tests {
         let new_manifest = loaded_manifest_for_test("mcc-new", false);
         let t0 = 1_700_000_000u64;
 
-        let r1 =
-            TournamentService::reconcile_retired_instances(&paths, &new_manifest, &HashSet::new(), t0)
-                .unwrap();
+        let r1 = TournamentService::reconcile_retired_instances(
+            &paths,
+            &new_manifest,
+            &HashSet::new(),
+            t0,
+        )
+        .unwrap();
         assert_eq!(r1.pending.len(), 1);
-        assert_eq!(r1.pending[0].remaining_secs, TOURNAMENT_RETIREMENT_GRACE_SECS);
+        assert_eq!(
+            r1.pending[0].remaining_secs,
+            TOURNAMENT_RETIREMENT_GRACE_SECS
+        );
         assert!(r1.auto_deleted.is_empty());
 
         // Re-appearing in a live manifest cancels retirement.
@@ -1929,7 +1938,9 @@ mod tests {
         .unwrap();
         TournamentService::keep_retired_instance(&paths, "mcc-keep").unwrap();
 
-        let inst = InstanceStore::new(&paths).load_instance("mcc-keep").unwrap();
+        let inst = InstanceStore::new(&paths)
+            .load_instance("mcc-keep")
+            .unwrap();
         assert!(!inst.tags.iter().any(|t| t == TOURNAMENT_TAG));
         assert!(inst.group.is_empty());
         assert!(!mc_dir.join(SYNC_STATE_FILE).exists());

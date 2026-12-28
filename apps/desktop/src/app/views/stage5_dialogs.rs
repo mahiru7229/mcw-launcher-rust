@@ -269,11 +269,10 @@ impl McwApp {
                                 if sel_major != latest_major {
                                     let l_busy =
                                         self.installing_java_majors.contains(&latest_major);
-                                    let l_managed = self
-                                        .java_diagnostics
-                                        .iter()
-                                        .any(|d| d.is_managed && d.major_version == latest_major)
-                                        || self.java_installations.iter().any(|j| {
+                                    let l_managed =
+                                        self.java_diagnostics.iter().any(|d| {
+                                            d.is_managed && d.major_version == latest_major
+                                        }) || self.java_installations.iter().any(|j| {
                                             j.major == latest_major
                                                 && j.path.starts_with(&runtimes_root)
                                         });

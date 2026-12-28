@@ -1021,7 +1021,9 @@ impl McwApp {
                         if submitted_on_enter(
                             &ui.add(
                                 TextEdit::singleline(&mut self.tournament_fallback_url_draft)
-                                    .hint_text("https://raw.githubusercontent.com/.../manifest.json")
+                                    .hint_text(
+                                        "https://raw.githubusercontent.com/.../manifest.json",
+                                    )
                                     .desired_width(f32::INFINITY),
                             ),
                         ) {
@@ -1246,9 +1248,12 @@ impl McwApp {
             notice.as_ref(),
             |ui| {
                 ui.label(
-                    RichText::new(format!("'{}' is no longer in the tournament manifest", item.instance_name))
-                        .strong()
-                        .color(p.warning),
+                    RichText::new(format!(
+                        "'{}' is no longer in the tournament manifest",
+                        item.instance_name
+                    ))
+                    .strong()
+                    .color(p.warning),
                 );
                 ui.add_space(4.0);
                 let msg = if item.remaining_secs == 0 {
@@ -1270,9 +1275,10 @@ impl McwApp {
                     if ui.add(keep_btn).clicked() {
                         keep_clicked = true;
                     }
-                    let del_btn =
-                        Button::new(RichText::new(self.t("tournament.retired.delete_now")).color(p.danger))
-                            .stroke(Stroke::new(1.0_f32, p.danger));
+                    let del_btn = Button::new(
+                        RichText::new(self.t("tournament.retired.delete_now")).color(p.danger),
+                    )
+                    .stroke(Stroke::new(1.0_f32, p.danger));
                     if ui
                         .add_enabled(!busy, del_btn)
                         .on_disabled_hover_text("Stop the instance before deleting")
@@ -1296,8 +1302,7 @@ impl McwApp {
         } else if delete_clicked {
             self.tournament_retired_modal_seen
                 .insert(item.instance_id.clone());
-            self.tournament_retired_delete_confirm =
-                Some((item.instance_id, item.instance_name));
+            self.tournament_retired_delete_confirm = Some((item.instance_id, item.instance_name));
         } else if !keep_open || later_clicked {
             self.tournament_retired_modal_seen.insert(item.instance_id);
         }
@@ -1351,12 +1356,9 @@ pub(crate) fn render_retired_tournament_warning_card(
                     {
                         action = Some(false);
                     }
-                    let keep_btn = Button::new(
-                        RichText::new(keep_lbl)
-                            .color(p.accent_text)
-                            .strong(),
-                    )
-                    .fill(p.accent);
+                    let keep_btn =
+                        Button::new(RichText::new(keep_lbl).color(p.accent_text).strong())
+                            .fill(p.accent);
                     if ui.add(keep_btn).clicked() {
                         action = Some(true);
                     }
