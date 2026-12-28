@@ -49,12 +49,14 @@ pub use technic::{
     TechnicModpackDetail, TechnicModpackSummary,
 };
 pub use tournament::{
-    LoadedTournamentManifest, MccHudConfig, TournamentClientHints, TournamentContentEntry,
+    format_retirement_remaining, LoadedTournamentManifest, MccHudConfig,
+    RetiredTournamentInstance, TournamentClientHints, TournamentContentEntry,
     TournamentDefaultConfig, TournamentLocalStatus, TournamentManifest, TournamentManifestSource,
-    TournamentServerConfig, TournamentService, TournamentSyncOptions, TournamentSyncReport,
-    DEFAULT_TOURNAMENT_FALLBACK_URL, DEFAULT_TOURNAMENT_INSTANCE_ID,
-    DEFAULT_TOURNAMENT_INSTANCE_NAME, DEFAULT_TOURNAMENT_MANIFEST_URL, TOURNAMENT_SCHEMA_VERSION,
-    TOURNAMENT_TAG, VANILLA_FALLBACK_TAG,
+    TournamentRetirementReport, TournamentServerConfig, TournamentService, TournamentSyncOptions,
+    TournamentSyncReport, DEFAULT_TOURNAMENT_FALLBACK_URL, DEFAULT_TOURNAMENT_INSTANCE_ID,
+    DEFAULT_TOURNAMENT_INSTANCE_NAME, DEFAULT_TOURNAMENT_MANIFEST_URL,
+    TOURNAMENT_RETIREMENT_GRACE_SECS, TOURNAMENT_SCHEMA_VERSION, TOURNAMENT_TAG,
+    VANILLA_FALLBACK_TAG,
 };
 
 use thiserror::Error;

@@ -4,7 +4,7 @@ use mcw_net::{DownloadClient, DownloadRequest};
 use mcw_storage::{atomic_write_text, InstanceStore, LauncherPaths};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -15,6 +15,7 @@ pub const DEFAULT_TOURNAMENT_INSTANCE_ID: &str = "mcc-championship";
 pub const DEFAULT_TOURNAMENT_INSTANCE_NAME: &str = "The MCW '26: MC Championship";
 pub const TOURNAMENT_TAG: &str = "tournament";
 pub const VANILLA_FALLBACK_TAG: &str = "vanilla-fallback";
+pub const TOURNAMENT_RETIREMENT_GRACE_SECS: u64 = 3 * 24 * 60 * 60;
 pub const DEFAULT_TOURNAMENT_MANIFEST_URL: &str =
     "https://mcw-download.pages.dev/tournament/manifest.json";
 pub const DEFAULT_TOURNAMENT_FALLBACK_URL: &str =
@@ -22,6 +23,7 @@ pub const DEFAULT_TOURNAMENT_FALLBACK_URL: &str =
 
 const SYNC_STATE_FILE: &str = ".mcc-sync-state.json";
 const MANIFEST_CACHE_REL: &str = "tournament/manifest-cache.json";
+const RETIREMENT_STATE_REL: &str = "tournament/retirement-state.json";
 const HASH_BUF_BYTES: usize = 256 * 1024;
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -278,6 +280,38 @@ pub struct TournamentSyncReport {
     pub verified: usize,
     pub pruned: usize,
     pub configs_written: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetiredTournamentInstance {
+    pub instance_id: String,
+    pub instance_name: String,
+    pub retired_since_unix: u64,
+    pub delete_at_unix: u64,
+    pub remaining_secs: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TournamentRetirementReport {
+    pub pending: Vec<RetiredTournamentInstance>,
+    pub auto_deleted: Vec<String>,
+    pub deferred_busy: Vec<String>,
+}
+
+pub fn format_retirement_remaining(secs: u64) -> String {
+    if secs < 60 {
+        return "< 1m".to_string();
+    }
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let mins = (secs % 3_600) / 60;
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else {
+        format!("{mins}m")
+    }
 }
 
 /// Exact mirror of `io.mcchampionship.client.state.MccHudConfig` (`config/mcc_hud.json`).
@@ -795,6 +829,133 @@ impl TournamentService {
         }
 
         Ok(van_id)
+    }
+
+    pub fn reconcile_retired_instances(
+        paths: &LauncherPaths,
+        loaded: &LoadedTournamentManifest,
+        busy_instance_ids: &HashSet<String>,
+        now_unix: u64,
+    ) -> Result<TournamentRetirementReport> {
+        // Offline cache must never start, expire, or cancel retirement countdowns.
+        if loaded.from_offline_cache {
+            return Ok(TournamentRetirementReport::default());
+        }
+
+        let store = InstanceStore::new(paths);
+        let active_ids: HashSet<String> = [
+            loaded.manifest.effective_instance_id(),
+            loaded.manifest.vanilla_fallback_instance_id(),
+        ]
+        .into_iter()
+        .collect();
+
+        let state_path = paths.cache_root.join(RETIREMENT_STATE_REL);
+        let mut state: BTreeMap<String, u64> = fs::read_to_string(&state_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let initial_state = state.clone();
+
+        let tournament_instances: Vec<_> = store
+            .list_instances()
+            .map_err(|e| ProviderError::Tournament(format!("Failed listing instances: {e}")))?
+            .into_iter()
+            .filter(|inst| {
+                inst.tags
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case(TOURNAMENT_TAG))
+            })
+            .collect();
+        let present_ids: HashSet<&str> = tournament_instances
+            .iter()
+            .map(|i| i.instance_id.as_str())
+            .collect();
+        state.retain(|id, _| present_ids.contains(id.as_str()));
+
+        let mut report = TournamentRetirementReport::default();
+        for inst in tournament_instances {
+            if active_ids.contains(&inst.instance_id) {
+                state.remove(&inst.instance_id);
+                continue;
+            }
+            let retired_since = *state.entry(inst.instance_id.clone()).or_insert(now_unix);
+            let delete_at = retired_since.saturating_add(TOURNAMENT_RETIREMENT_GRACE_SECS);
+            if now_unix >= delete_at {
+                if busy_instance_ids.contains(&inst.instance_id) {
+                    report.deferred_busy.push(inst.instance_id.clone());
+                    report.pending.push(RetiredTournamentInstance {
+                        instance_id: inst.instance_id,
+                        instance_name: inst.name,
+                        retired_since_unix: retired_since,
+                        delete_at_unix: delete_at,
+                        remaining_secs: 0,
+                    });
+                } else {
+                    store.delete_instance(&inst.instance_id).map_err(|e| {
+                        ProviderError::Tournament(format!(
+                            "Failed auto-deleting retired tournament instance '{}': {e}",
+                            inst.instance_id
+                        ))
+                    })?;
+                    state.remove(&inst.instance_id);
+                    report.auto_deleted.push(inst.instance_id);
+                }
+            } else {
+                report.pending.push(RetiredTournamentInstance {
+                    instance_id: inst.instance_id,
+                    instance_name: inst.name,
+                    retired_since_unix: retired_since,
+                    delete_at_unix: delete_at,
+                    remaining_secs: delete_at.saturating_sub(now_unix),
+                });
+            }
+        }
+
+        if state != initial_state {
+            let raw = serde_json::to_string_pretty(&state)?;
+            atomic_write_text(&state_path, &raw).map_err(|e| {
+                ProviderError::Tournament(format!("Failed saving retirement state: {e}"))
+            })?;
+        }
+        Ok(report)
+    }
+
+    pub fn keep_retired_instance(paths: &LauncherPaths, instance_id: &str) -> Result<()> {
+        let store = InstanceStore::new(paths);
+        let mut inst = store.load_instance(instance_id).map_err(|e| {
+            ProviderError::Tournament(format!("Failed loading instance '{instance_id}': {e}"))
+        })?;
+        inst.tags.retain(|t| {
+            !t.eq_ignore_ascii_case(TOURNAMENT_TAG)
+                && !t.eq_ignore_ascii_case(VANILLA_FALLBACK_TAG)
+        });
+        if inst.group.trim().eq_ignore_ascii_case("Tournament") {
+            inst.group.clear();
+        }
+        store.save_instance(&inst).map_err(|e| {
+            ProviderError::Tournament(format!("Failed saving kept instance '{instance_id}': {e}"))
+        })?;
+        let sync_state = paths.minecraft_dir(instance_id).join(SYNC_STATE_FILE);
+        if sync_state.is_file() {
+            let _ = fs::remove_file(sync_state);
+        }
+        Self::clear_retirement_entry(paths, instance_id)
+    }
+
+    pub fn clear_retirement_entry(paths: &LauncherPaths, instance_id: &str) -> Result<()> {
+        let state_path = paths.cache_root.join(RETIREMENT_STATE_REL);
+        let Ok(raw) = fs::read_to_string(&state_path) else {
+            return Ok(());
+        };
+        let mut state: BTreeMap<String, u64> = serde_json::from_str(&raw).unwrap_or_default();
+        if state.remove(instance_id).is_some() {
+            let updated = serde_json::to_string_pretty(&state)?;
+            atomic_write_text(&state_path, &updated).map_err(|e| {
+                ProviderError::Tournament(format!("Failed saving retirement state: {e}"))
+            })?;
+        }
+        Ok(())
     }
 }
 
@@ -1628,5 +1789,160 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().to_lowercase().contains("sha-256"));
         assert_eq!(fs::read(&target).unwrap(), b"original");
+    }
+
+    fn loaded_manifest_for_test(instance_id: &str, from_offline_cache: bool) -> LoadedTournamentManifest {
+        LoadedTournamentManifest {
+            manifest: TournamentManifest {
+                schema_version: 1,
+                pack_version: "2.0.0".to_string(),
+                event_name: "MCW Cup".to_string(),
+                subtitle: String::new(),
+                updated_at: String::new(),
+                instance_id: instance_id.to_string(),
+                instance_name: "MCW Cup".to_string(),
+                minecraft: "1.21.4".to_string(),
+                fabric_loader: "0.16.9".to_string(),
+                java_major: 21,
+                recommended_ram_mb: 4096,
+                server: None,
+                mods: Vec::new(),
+                resource_packs: Vec::new(),
+                removed_mods: Vec::new(),
+                removed_resource_packs: Vec::new(),
+                default_configs: Vec::new(),
+                client_only_hints: TournamentClientHints::default(),
+            },
+            source_label: "test".to_string(),
+            resolved_url: None,
+            from_offline_cache,
+            local_base_dir: None,
+        }
+    }
+
+    fn seed_tournament_instance(paths: &LauncherPaths, id: &str) {
+        let store = InstanceStore::new(paths);
+        let (mut inst, _) = store.ensure_instance(id, "1.21.4").unwrap();
+        inst.name = format!("Old {id}");
+        inst.group = "Tournament".to_string();
+        inst.tags = vec![TOURNAMENT_TAG.to_string()];
+        store.save_instance(&inst).unwrap();
+    }
+
+    #[test]
+    fn reconcile_skips_when_offline_cache() {
+        let tmp = TempDir::new().unwrap();
+        let paths = LauncherPaths::portable(tmp.path().join("launcher"));
+        paths.initialize().unwrap();
+        seed_tournament_instance(&paths, "mcc-old");
+        let loaded = loaded_manifest_for_test("mcc-new", true);
+
+        let report =
+            TournamentService::reconcile_retired_instances(&paths, &loaded, &HashSet::new(), 1_000)
+                .unwrap();
+        assert!(report.pending.is_empty());
+        assert!(report.auto_deleted.is_empty());
+        assert!(paths.instance_json("mcc-old").is_file());
+        assert!(!paths.cache_root.join(RETIREMENT_STATE_REL).exists());
+    }
+
+    #[test]
+    fn reconcile_grace_cancel_busy_defer_and_auto_delete() {
+        let tmp = TempDir::new().unwrap();
+        let paths = LauncherPaths::portable(tmp.path().join("launcher"));
+        paths.initialize().unwrap();
+        seed_tournament_instance(&paths, "mcc-old");
+        let new_manifest = loaded_manifest_for_test("mcc-new", false);
+        let t0 = 1_700_000_000u64;
+
+        let r1 =
+            TournamentService::reconcile_retired_instances(&paths, &new_manifest, &HashSet::new(), t0)
+                .unwrap();
+        assert_eq!(r1.pending.len(), 1);
+        assert_eq!(r1.pending[0].remaining_secs, TOURNAMENT_RETIREMENT_GRACE_SECS);
+        assert!(r1.auto_deleted.is_empty());
+
+        // Re-appearing in a live manifest cancels retirement.
+        let restored = loaded_manifest_for_test("mcc-old", false);
+        let r2 = TournamentService::reconcile_retired_instances(
+            &paths,
+            &restored,
+            &HashSet::new(),
+            t0 + 100,
+        )
+        .unwrap();
+        assert!(r2.pending.is_empty());
+        assert!(paths.instance_json("mcc-old").is_file());
+
+        // Retiring again restarts grace period; busy instance defers deletion past deadline.
+        let t1 = t0 + 500;
+        let _ = TournamentService::reconcile_retired_instances(
+            &paths,
+            &new_manifest,
+            &HashSet::new(),
+            t1,
+        )
+        .unwrap();
+        let mut busy = HashSet::new();
+        busy.insert("mcc-old".to_string());
+        let r_busy = TournamentService::reconcile_retired_instances(
+            &paths,
+            &new_manifest,
+            &busy,
+            t1 + TOURNAMENT_RETIREMENT_GRACE_SECS,
+        )
+        .unwrap();
+        assert_eq!(r_busy.deferred_busy, vec!["mcc-old".to_string()]);
+        assert_eq!(r_busy.pending[0].remaining_secs, 0);
+        assert!(paths.instance_json("mcc-old").is_file());
+
+        // Once idle past grace deadline, instance is auto-deleted.
+        let r_del = TournamentService::reconcile_retired_instances(
+            &paths,
+            &new_manifest,
+            &HashSet::new(),
+            t1 + TOURNAMENT_RETIREMENT_GRACE_SECS + 10,
+        )
+        .unwrap();
+        assert_eq!(r_del.auto_deleted, vec!["mcc-old".to_string()]);
+        assert!(!paths.instance_json("mcc-old").is_file());
+    }
+
+    #[test]
+    fn keep_retired_instance_detaches_tags_and_prevents_deletion() {
+        let tmp = TempDir::new().unwrap();
+        let paths = LauncherPaths::portable(tmp.path().join("launcher"));
+        paths.initialize().unwrap();
+        seed_tournament_instance(&paths, "mcc-keep");
+        let mc_dir = paths.minecraft_dir("mcc-keep");
+        fs::create_dir_all(&mc_dir).unwrap();
+        fs::write(mc_dir.join(SYNC_STATE_FILE), "{}").unwrap();
+        let new_manifest = loaded_manifest_for_test("mcc-new", false);
+        let t0 = 1_700_000_000u64;
+
+        let _ = TournamentService::reconcile_retired_instances(
+            &paths,
+            &new_manifest,
+            &HashSet::new(),
+            t0,
+        )
+        .unwrap();
+        TournamentService::keep_retired_instance(&paths, "mcc-keep").unwrap();
+
+        let inst = InstanceStore::new(&paths).load_instance("mcc-keep").unwrap();
+        assert!(!inst.tags.iter().any(|t| t == TOURNAMENT_TAG));
+        assert!(inst.group.is_empty());
+        assert!(!mc_dir.join(SYNC_STATE_FILE).exists());
+
+        let r_after = TournamentService::reconcile_retired_instances(
+            &paths,
+            &new_manifest,
+            &HashSet::new(),
+            t0 + TOURNAMENT_RETIREMENT_GRACE_SECS + 1_000,
+        )
+        .unwrap();
+        assert!(r_after.pending.is_empty());
+        assert!(r_after.auto_deleted.is_empty());
+        assert!(paths.instance_json("mcc-keep").is_file());
     }
 }
