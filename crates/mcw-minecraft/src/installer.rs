@@ -240,10 +240,12 @@ impl<'a> VanillaLaunchPipeline<'a> {
         // 5. Download libraries/extract natives & download assets concurrently
         let lib_mgr = LibraryManager::new(self.paths, self.client);
         let asset_mgr = AssetManager::new(self.paths, self.client);
-        let ((), asset_index_id) = tokio::try_join!(
+        let ((), prepared_assets) = tokio::try_join!(
             lib_mgr.ensure_libraries(&metadata, Arc::clone(&progress)),
-            asset_mgr.ensure_assets(&metadata, Arc::clone(&progress)),
+            asset_mgr.ensure_assets_for_instance(&metadata, Some(&game_dir), Arc::clone(&progress)),
         )?;
+        let asset_index_id = prepared_assets.index_id;
+        let game_assets_dir = prepared_assets.game_assets_dir;
 
         // 6. Build classpath & launch arguments
         let libraries_dir = self.paths.libraries_dir();
@@ -262,9 +264,19 @@ impl<'a> VanillaLaunchPipeline<'a> {
             "assets_root".to_string(),
             self.paths.assets_dir().to_string_lossy().to_string(),
         );
+        ctx_values.insert(
+            "game_assets".to_string(),
+            game_assets_dir.to_string_lossy().to_string(),
+        );
         ctx_values.insert("assets_index_name".to_string(), asset_index_id);
         ctx_values.insert("auth_uuid".to_string(), auth.uuid.clone());
         ctx_values.insert("auth_access_token".to_string(), auth.access_token.clone());
+        let auth_session = if auth.access_token.trim().is_empty() || auth.access_token == "0" {
+            "0".to_string()
+        } else {
+            format!("token:{}:{}", auth.access_token, auth.uuid.replace('-', ""))
+        };
+        ctx_values.insert("auth_session".to_string(), auth_session);
         ctx_values.insert("auth_xuid".to_string(), auth.xuid.clone());
         ctx_values.insert("clientid".to_string(), auth.client_id.clone());
         ctx_values.insert("user_type".to_string(), auth.user_type.clone());

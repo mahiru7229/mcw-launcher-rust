@@ -5,9 +5,16 @@ use mcw_models::MOJANG_RESOURCES_URL;
 use mcw_net::{DownloadClient, DownloadRequest};
 use mcw_storage::LauncherPaths;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const DEFAULT_CONCURRENCY: usize = 20;
+
+#[derive(Debug, Clone)]
+pub struct PreparedAssets {
+    pub index_id: String,
+    pub game_assets_dir: PathBuf,
+}
 
 pub struct AssetManager<'a> {
     paths: &'a LauncherPaths,
@@ -24,6 +31,18 @@ impl<'a> AssetManager<'a> {
         version: &VersionMetadata,
         progress: Arc<dyn ProgressSink>,
     ) -> Result<String> {
+        Ok(self
+            .ensure_assets_for_instance(version, None, progress)
+            .await?
+            .index_id)
+    }
+
+    pub async fn ensure_assets_for_instance(
+        &self,
+        version: &VersionMetadata,
+        game_dir: Option<&Path>,
+        progress: Arc<dyn ProgressSink>,
+    ) -> Result<PreparedAssets> {
         let index_info = version.asset_index.as_ref().ok_or_else(|| {
             MinecraftError::InvalidMetadata(format!(
                 "Version '{}' is missing assetIndex metadata",
@@ -39,16 +58,16 @@ impl<'a> AssetManager<'a> {
 
         let paths_owned = self.paths.clone();
         let index_path_owned = index_path.clone();
-        let (cached_count, requests) =
-            tokio::task::spawn_blocking(move || -> Result<(u64, Vec<DownloadRequest>)> {
+        let (index, cached_count, requests) = tokio::task::spawn_blocking(
+            move || -> Result<(AssetIndex, u64, Vec<DownloadRequest>)> {
                 let raw = fs::read_to_string(&index_path_owned)?;
                 let index: AssetIndex = serde_json::from_str(&raw)?;
-                collect_missing_asset_requests(&paths_owned, &index)
-            })
-            .await
-            .map_err(|e| {
-                MinecraftError::InvalidMetadata(format!("Asset scan task error: {e}"))
-            })??;
+                let (cached, reqs) = collect_missing_asset_requests(&paths_owned, &index)?;
+                Ok((index, cached, reqs))
+            },
+        )
+        .await
+        .map_err(|e| MinecraftError::InvalidMetadata(format!("Asset scan task error: {e}")))??;
         let missing_total = requests.len() as u64;
         let total_unique = cached_count + missing_total;
 
@@ -59,32 +78,114 @@ impl<'a> AssetManager<'a> {
                 current: total_unique,
                 total: total_unique,
             });
-            return Ok(index_info.id.clone());
+        } else {
+            progress.on_progress(ProgressEvent {
+                stage: ProgressStage::DownloadingAssets,
+                message: format!(
+                    "Assets: {cached_count} cached, downloading {missing_total} missing..."
+                ),
+                current: 0,
+                total: missing_total,
+            });
+
+            let prog_dl = Arc::clone(&progress);
+            self.client
+                .download_batch(requests, DEFAULT_CONCURRENCY, move |done, tot| {
+                    prog_dl.on_progress(ProgressEvent {
+                        stage: ProgressStage::DownloadingAssets,
+                        message: format!("Missing assets {done}/{tot} ({cached_count} cached)"),
+                        current: done,
+                        total: tot,
+                    });
+                })
+                .await?;
         }
 
-        progress.on_progress(ProgressEvent {
-            stage: ProgressStage::DownloadingAssets,
-            message: format!(
-                "Assets: {cached_count} cached, downloading {missing_total} missing..."
-            ),
-            current: 0,
-            total: missing_total,
-        });
+        let index_id = index_info.id.clone();
+        let paths_mat = self.paths.clone();
+        let game_dir_owned = game_dir.map(Path::to_path_buf);
+        let index_id_mat = index_id.clone();
+        let game_assets_dir = tokio::task::spawn_blocking(move || {
+            materialize_legacy_assets(&paths_mat, &index_id_mat, &index, game_dir_owned.as_deref())
+        })
+        .await
+        .map_err(|e| {
+            MinecraftError::InvalidMetadata(format!("Asset materialization task error: {e}"))
+        })??;
 
-        let prog_dl = Arc::clone(&progress);
-        self.client
-            .download_batch(requests, DEFAULT_CONCURRENCY, move |done, tot| {
-                prog_dl.on_progress(ProgressEvent {
-                    stage: ProgressStage::DownloadingAssets,
-                    message: format!("Missing assets {done}/{tot} ({cached_count} cached)"),
-                    current: done,
-                    total: tot,
-                });
-            })
-            .await?;
-
-        Ok(index_info.id.clone())
+        Ok(PreparedAssets {
+            index_id,
+            game_assets_dir,
+        })
     }
+}
+
+/// Materializes virtual legacy (`assets/virtual/<index_id>/`) and/or pre-1.6 (`<game_dir>/resources/`)
+/// assets from hashed object storage, copying only missing or size-mismatched files.
+pub fn materialize_legacy_assets(
+    paths: &LauncherPaths,
+    index_id: &str,
+    index: &AssetIndex,
+    game_dir: Option<&Path>,
+) -> Result<PathBuf> {
+    let default_virtual_dir = paths.assets_dir().join("virtual").join("legacy");
+    if !index.is_virtual && !index.map_to_resources {
+        return Ok(default_virtual_dir);
+    }
+
+    let safe_index_id = index_id.trim();
+    let virtual_dir =
+        if !safe_index_id.is_empty() && safe_index_id != "legacy" && safe_index_id != "pre-1.6" {
+            LauncherPaths::safe_join_relative(&paths.assets_dir().join("virtual"), safe_index_id)?
+        } else if safe_index_id == "pre-1.6" {
+            paths.assets_dir().join("virtual").join("pre-1.6")
+        } else {
+            default_virtual_dir.clone()
+        };
+
+    let resources_dir = game_dir.map(|gd| gd.join("resources"));
+
+    let mut targets: Vec<PathBuf> = Vec::new();
+    if index.is_virtual {
+        targets.push(virtual_dir.clone());
+    }
+    if index.map_to_resources {
+        if let Some(ref res_dir) = resources_dir {
+            targets.push(res_dir.clone());
+        } else if !index.is_virtual {
+            targets.push(virtual_dir.clone());
+        }
+    }
+
+    for (rel_name, obj) in &index.objects {
+        let hash = obj.hash.trim().to_ascii_lowercase();
+        if hash.len() < 2 {
+            continue;
+        }
+        let src = paths.asset_object_path(&hash)?;
+        if !src.is_file() {
+            continue;
+        }
+        for root in &targets {
+            let dest = LauncherPaths::safe_join_relative(root, rel_name)?;
+            if let Ok(meta) = fs::metadata(&dest) {
+                if meta.is_file() && meta.len() == obj.size {
+                    continue;
+                }
+            }
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&src, &dest)?;
+        }
+    }
+
+    if index.map_to_resources {
+        if let Some(res_dir) = resources_dir {
+            return Ok(res_dir);
+        }
+    }
+    Ok(virtual_dir)
 }
 
 /// Scans unique asset objects against `<cache_root>/assets/objects` and returns
@@ -122,7 +223,7 @@ fn collect_missing_asset_requests(
 
 #[cfg(test)]
 mod tests {
-    use super::collect_missing_asset_requests;
+    use super::{collect_missing_asset_requests, materialize_legacy_assets};
     use mcw_models::minecraft::{AssetIndex, AssetObject};
     use mcw_storage::LauncherPaths;
     use std::collections::HashMap;
@@ -188,9 +289,94 @@ mod tests {
             },
         );
 
-        let index = AssetIndex { objects };
+        let index = AssetIndex {
+            is_virtual: false,
+            map_to_resources: false,
+            objects,
+        };
         let (cached, missing) = collect_missing_asset_requests(&paths, &index).unwrap();
         assert_eq!(cached, 2);
         assert_eq!(missing.len(), 2);
+    }
+
+    #[test]
+    fn materializes_virtual_legacy_and_pre_1_6_resources_idempotently() {
+        let dir = tempdir().unwrap();
+        let paths = LauncherPaths::portable(dir.path());
+        paths.initialize().unwrap();
+        let game_dir = dir.path().join("game");
+        fs::create_dir_all(&game_dir).unwrap();
+
+        let h_sound = "1122334455667788990011223344556677889900";
+        let obj = paths.asset_object_path(h_sound).unwrap();
+        fs::create_dir_all(obj.parent().unwrap()).unwrap();
+        fs::write(&obj, b"ogg-bytes").unwrap();
+
+        let mut objects = HashMap::new();
+        objects.insert(
+            "sound/step/grass1.ogg".into(),
+            AssetObject {
+                hash: h_sound.into(),
+                size: 9,
+            },
+        );
+
+        let virtual_index = AssetIndex {
+            is_virtual: true,
+            map_to_resources: false,
+            objects: objects.clone(),
+        };
+        let v_dir =
+            materialize_legacy_assets(&paths, "legacy", &virtual_index, Some(&game_dir)).unwrap();
+        assert_eq!(v_dir, paths.assets_dir().join("virtual").join("legacy"));
+        assert_eq!(
+            fs::read(v_dir.join("sound/step/grass1.ogg")).unwrap(),
+            b"ogg-bytes"
+        );
+
+        let pre16_index = AssetIndex {
+            is_virtual: false,
+            map_to_resources: true,
+            objects,
+        };
+        let r_dir =
+            materialize_legacy_assets(&paths, "pre-1.6", &pre16_index, Some(&game_dir)).unwrap();
+        assert_eq!(r_dir, game_dir.join("resources"));
+        let res_file = r_dir.join("sound/step/grass1.ogg");
+        assert_eq!(fs::read(&res_file).unwrap(), b"ogg-bytes");
+
+        // Second call is idempotent when size matches.
+        let r_dir2 =
+            materialize_legacy_assets(&paths, "pre-1.6", &pre16_index, Some(&game_dir)).unwrap();
+        assert_eq!(r_dir2, r_dir);
+    }
+
+    #[test]
+    fn rejects_traversal_paths_when_materializing_legacy_assets() {
+        let dir = tempdir().unwrap();
+        let paths = LauncherPaths::portable(dir.path());
+        paths.initialize().unwrap();
+        let game_dir = dir.path().join("game");
+        fs::create_dir_all(&game_dir).unwrap();
+
+        let h = "aa22334455667788990011223344556677889900";
+        let obj = paths.asset_object_path(h).unwrap();
+        fs::create_dir_all(obj.parent().unwrap()).unwrap();
+        fs::write(&obj, b"bad").unwrap();
+
+        let mut objects = HashMap::new();
+        objects.insert(
+            "../escape.ogg".into(),
+            AssetObject {
+                hash: h.into(),
+                size: 3,
+            },
+        );
+        let index = AssetIndex {
+            is_virtual: false,
+            map_to_resources: true,
+            objects,
+        };
+        assert!(materialize_legacy_assets(&paths, "pre-1.6", &index, Some(&game_dir)).is_err());
     }
 }

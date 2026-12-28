@@ -19,7 +19,7 @@ pub mod servers;
 pub mod worlds;
 
 pub use arguments::ArgumentBuilder;
-pub use assets::AssetManager;
+pub use assets::{AssetManager, PreparedAssets};
 pub use classpath::ClasspathBuilder;
 pub use forge::{ForgeFamily, ForgeLoaderService, ForgeLoaderVersion};
 pub use installer::{PreparedLaunch, VanillaLaunchPipeline};
