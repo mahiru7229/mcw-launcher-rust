@@ -537,6 +537,11 @@ pub(crate) fn format_speed(bps: f64) -> String {
     }
 }
 
+/// Returns `true` when a single-line text input was confirmed with the Enter key.
+pub(crate) fn submitted_on_enter(resp: &egui::Response) -> bool {
+    resp.lost_focus() && resp.ctx.input(|i| i.key_pressed(egui::Key::Enter))
+}
+
 /// Paints a crisp 8-tooth vector gear icon button (cross-platform, never relies on emoji/symbol font glyphs).
 pub(crate) fn gear_icon_button(ui: &mut egui::Ui, p: ThemePalette, active: bool) -> egui::Response {
     let size = Vec2::new(28.0, 26.0);

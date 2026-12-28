@@ -1007,27 +1007,39 @@ impl McwApp {
                 match self.tournament_mode_draft.as_str() {
                     "custom_url" => {
                         ui.label("Primary URL (HTTPS):");
-                        ui.add(
-                            TextEdit::singleline(&mut self.tournament_url_draft)
-                                .hint_text("https://cdn.example.com/tournament/manifest.json")
-                                .desired_width(f32::INFINITY),
-                        );
+                        if submitted_on_enter(
+                            &ui.add(
+                                TextEdit::singleline(&mut self.tournament_url_draft)
+                                    .hint_text("https://cdn.example.com/tournament/manifest.json")
+                                    .desired_width(f32::INFINITY),
+                            ),
+                        ) {
+                            save_and_reload = true;
+                        }
                         ui.add_space(8.0);
                         ui.label("Fallback URL (Optional HTTPS):");
-                        ui.add(
-                            TextEdit::singleline(&mut self.tournament_fallback_url_draft)
-                                .hint_text("https://raw.githubusercontent.com/.../manifest.json")
-                                .desired_width(f32::INFINITY),
-                        );
+                        if submitted_on_enter(
+                            &ui.add(
+                                TextEdit::singleline(&mut self.tournament_fallback_url_draft)
+                                    .hint_text("https://raw.githubusercontent.com/.../manifest.json")
+                                    .desired_width(f32::INFINITY),
+                            ),
+                        ) {
+                            save_and_reload = true;
+                        }
                     }
                     "local_file" => {
                         ui.label("Local Manifest Path (.json):");
                         ui.horizontal(|ui| {
-                            ui.add(
-                                TextEdit::singleline(&mut self.tournament_local_path_draft)
-                                    .hint_text("D:\\WORKBASE\\mcw-download\\public\\tournament\\manifest.json")
-                                    .desired_width((ui.available_width() - 96.0).max(160.0)),
-                            );
+                            if submitted_on_enter(
+                                &ui.add(
+                                    TextEdit::singleline(&mut self.tournament_local_path_draft)
+                                        .hint_text("D:\\WORKBASE\\mcw-download\\public\\tournament\\manifest.json")
+                                        .desired_width((ui.available_width() - 96.0).max(160.0)),
+                                ),
+                            ) {
+                                save_and_reload = true;
+                            }
                             if ui.button("Browse...").clicked() {
                                 browse_local = true;
                             }

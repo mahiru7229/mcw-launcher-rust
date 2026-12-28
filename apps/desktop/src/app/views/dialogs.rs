@@ -275,7 +275,11 @@ impl McwApp {
                             match self.create_tab {
                                 CreateInstanceTab::Custom => {
                                     ui.label(self.t("common.name"));
-                                    ui.text_edit_singleline(&mut self.create_name);
+                                    if submitted_on_enter(
+                                        &ui.text_edit_singleline(&mut self.create_name),
+                                    ) {
+                                        do_create_custom = true;
+                                    }
                                     ui.add_space(6.0);
 
                                     ui.label(self.t("instance.minecraft_version"));
@@ -405,19 +409,20 @@ impl McwApp {
                                             ui.horizontal_wrapped(|ui| {
                                                 let te_w = (ui.available_width() - 96.0)
                                                     .clamp(180.0, 390.0);
-                                                if ui
-                                                    .add(
-                                                        TextEdit::singleline(
-                                                            &mut self.modpack_path_input,
-                                                        )
-                                                        .hint_text(
-                                                            "Select or paste path to .mcwpack / .mrpack / .zip...",
-                                                        )
-                                                        .desired_width(te_w),
+                                                let path_resp = ui.add(
+                                                    TextEdit::singleline(
+                                                        &mut self.modpack_path_input,
                                                     )
-                                                    .changed()
-                                                {
+                                                    .hint_text(
+                                                        "Select or paste path to .mcwpack / .mrpack / .zip...",
+                                                    )
+                                                    .desired_width(te_w),
+                                                );
+                                                if path_resp.changed() {
                                                     self.inspect_local_archive_optional_files();
+                                                }
+                                                if submitted_on_enter(&path_resp) {
+                                                    do_import_archive = true;
                                                 }
                                                 if ui
                                                     .button(self.t("instance_defaults.java.browse"))
@@ -436,11 +441,17 @@ impl McwApp {
                                             });
                                             ui.add_space(6.0);
                                             ui.label("Instance Name Override (optional):");
-                                            ui.add(
-                                                TextEdit::singleline(&mut self.modpack_name_input)
+                                            if submitted_on_enter(
+                                                &ui.add(
+                                                    TextEdit::singleline(
+                                                        &mut self.modpack_name_input,
+                                                    )
                                                     .hint_text("Leave blank to use modpack name")
                                                     .desired_width(300.0),
-                                            );
+                                                ),
+                                            ) {
+                                                do_import_archive = true;
+                                            }
                                             ui.add_space(6.0);
                                             let lan_lbl = self
                                                 .t("instance.create.enable_lan_agent")
@@ -1728,7 +1739,8 @@ impl McwApp {
                     notice.as_ref(),
                     |ui| {
                         ui.label(format!("New name for '{}':", inst.name));
-                        ui.text_edit_singleline(&mut self.rename_input);
+                        let enter =
+                            submitted_on_enter(&ui.text_edit_singleline(&mut self.rename_input));
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             let ren_btn = Button::new(
@@ -1737,7 +1749,7 @@ impl McwApp {
                                     .strong(),
                             )
                             .fill(p.accent);
-                            if ui.add(ren_btn).clicked() {
+                            if ui.add(ren_btn).clicked() || enter {
                                 let store = InstanceStore::new(&self.paths);
                                 match store.rename_instance(&inst.instance_id, &self.rename_input) {
                                     Ok(updated) => {
@@ -1792,17 +1804,21 @@ impl McwApp {
                         );
                         ui.add_space(8.0);
                         ui.label(RichText::new("Group:").color(p.text_muted));
-                        ui.add(
-                            TextEdit::singleline(&mut self.edit_group_input)
-                                .hint_text("e.g. Survival, Modded")
-                                .desired_width(ui.available_width()),
+                        let enter_group = submitted_on_enter(
+                            &ui.add(
+                                TextEdit::singleline(&mut self.edit_group_input)
+                                    .hint_text("e.g. Survival, Modded")
+                                    .desired_width(ui.available_width()),
+                            ),
                         );
                         ui.add_space(6.0);
                         ui.label(RichText::new("Tags (comma-separated):").color(p.text_muted));
-                        ui.add(
-                            TextEdit::singleline(&mut self.edit_tags_input)
-                                .hint_text("e.g. RPG, Tech, 1.21")
-                                .desired_width(ui.available_width()),
+                        let enter_tags = submitted_on_enter(
+                            &ui.add(
+                                TextEdit::singleline(&mut self.edit_tags_input)
+                                    .hint_text("e.g. RPG, Tech, 1.21")
+                                    .desired_width(ui.available_width()),
+                            ),
                         );
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
@@ -1812,7 +1828,7 @@ impl McwApp {
                                     .strong(),
                             )
                             .fill(p.accent);
-                            if ui.add(save_btn).clicked() {
+                            if ui.add(save_btn).clicked() || enter_group || enter_tags {
                                 let store = InstanceStore::new(&self.paths);
                                 match store.set_library_metadata(
                                     &inst.instance_id,
@@ -1869,7 +1885,9 @@ impl McwApp {
                     notice.as_ref(),
                     |ui| {
                         ui.label(format!("New cloned instance name (from '{}'):", inst.name));
-                        ui.text_edit_singleline(&mut self.clone_name_input);
+                        let enter = submitted_on_enter(
+                            &ui.text_edit_singleline(&mut self.clone_name_input),
+                        );
                         ui.add_space(6.0);
                         ui.checkbox(&mut self.clone_include_saves, &include_saves_lbl);
                         ui.add_space(10.0);
@@ -1878,7 +1896,7 @@ impl McwApp {
                                 RichText::new(&clone_act_lbl).color(p.accent_text).strong(),
                             )
                             .fill(p.accent);
-                            if ui.add(act_btn).clicked() {
+                            if ui.add(act_btn).clicked() || enter {
                                 let store = InstanceStore::new(&self.paths);
                                 match store.clone_instance(
                                     &inst.instance_id,
@@ -2222,8 +2240,7 @@ impl McwApp {
                                     .hint_text("Username")
                                     .desired_width(220.0),
                             );
-                            let enter =
-                                te.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+                            let enter = submitted_on_enter(&te);
                             if ui.button(self.t("accounts.add_offline")).clicked() || enter {
                                 match OfflineAuth::authenticate(&self.offline_username_input) {
                                     Ok(auth) => {
@@ -2913,10 +2930,14 @@ impl McwApp {
                                 }
                             }
                             let edit_w = ui.available_width().max(120.0);
-                            ui.add(
-                                TextEdit::singleline(&mut self.manual_downloads_dir_input)
-                                    .desired_width(edit_w),
-                            );
+                            if submitted_on_enter(
+                                &ui.add(
+                                    TextEdit::singleline(&mut self.manual_downloads_dir_input)
+                                        .desired_width(edit_w),
+                                ),
+                            ) {
+                                to_scan.push(inst_id.clone());
+                            }
                         });
                     });
 
@@ -3102,16 +3123,19 @@ impl McwApp {
                         egui::StrokeKind::Middle,
                     );
                     ui.label(RichText::new("Hex (#RRGGBB):").strong());
-                    if ui
-                        .add(
-                            TextEdit::singleline(&mut self.color_picker_hex_input)
-                                .desired_width(110.0),
-                        )
-                        .changed()
-                    {
+                    let hex_resp = ui.add(
+                        TextEdit::singleline(&mut self.color_picker_hex_input).desired_width(110.0),
+                    );
+                    if hex_resp.changed() {
                         if let Some(parsed) = parse_hex_color(&self.color_picker_hex_input) {
                             self.color_picker_rgb = [parsed.r(), parsed.g(), parsed.b()];
                         }
+                    }
+                    if submitted_on_enter(&hex_resp)
+                        && parse_hex_color(&self.color_picker_hex_input).is_some()
+                    {
+                        apply_clicked = true;
+                        open = false;
                     }
                 });
 
@@ -3309,11 +3333,17 @@ impl McwApp {
                             browse_clicked = true;
                         }
                         let edit_w = ui.available_width().max(160.0);
-                        ui.add(
-                            TextEdit::singleline(&mut self.universal_import_path)
-                                .hint_text("Select launcher root or .minecraft folder...")
-                                .desired_width(edit_w),
-                        );
+                        if submitted_on_enter(
+                            &ui.add(
+                                TextEdit::singleline(&mut self.universal_import_path)
+                                    .hint_text("Select launcher root or .minecraft folder...")
+                                    .desired_width(edit_w),
+                            ),
+                        ) && !self.universal_import_scanning
+                            && !self.universal_import_importing
+                        {
+                            scan_clicked = true;
+                        }
                     });
                 });
 
@@ -3971,9 +4001,11 @@ impl McwApp {
 
                         // 2. Instance Name
                         ui.label(RichText::new(&inst_name_lbl).strong().size(12.5));
-                        ui.add(
-                            TextEdit::singleline(&mut self.modpack_dialog.instance_name)
-                                .desired_width((ui.available_width() - 8.0).max(240.0)),
+                        let mp_name_enter = submitted_on_enter(
+                            &ui.add(
+                                TextEdit::singleline(&mut self.modpack_dialog.instance_name)
+                                    .desired_width((ui.available_width() - 8.0).max(240.0)),
+                            ),
                         );
 
                         ui.add_space(10.0);
@@ -4185,7 +4217,9 @@ impl McwApp {
                                     .strong(),
                             )
                             .fill(p.accent);
-                            if ui.add_enabled(can_install, install_btn).clicked() {
+                            if ui.add_enabled(can_install, install_btn).clicked()
+                                || (mp_name_enter && can_install)
+                            {
                                 trigger_install = true;
                             }
                             if ui.button(&cancel_lbl).clicked() {
@@ -4395,6 +4429,7 @@ impl McwApp {
                 ui.separator();
                 ui.add_space(8.0);
 
+                let mut it_name_enter = false;
                 egui::TopBottomPanel::bottom("install_target_footer_panel")
                     .frame(
                         Frame::new()
@@ -4588,12 +4623,14 @@ impl McwApp {
                                     } else {
                                         ui.horizontal_wrapped(|ui| {
                                             ui.label("Instance Name:");
-                                            ui.add(
-                                                TextEdit::singleline(
-                                                    &mut self.install_target_new_name,
-                                                )
-                                                .hint_text("Instance name")
-                                                .desired_width(250.0),
+                                            it_name_enter = submitted_on_enter(
+                                                &ui.add(
+                                                    TextEdit::singleline(
+                                                        &mut self.install_target_new_name,
+                                                    )
+                                                    .hint_text("Instance name")
+                                                    .desired_width(250.0),
+                                                ),
                                             );
                                         });
                                         ui.add_space(6.0);
@@ -4659,6 +4696,9 @@ impl McwApp {
                                     }
                                 });
                         });
+                if it_name_enter && can_install {
+                    trigger_install = true;
+                }
             },
         );
         if !keep_open {
@@ -5161,13 +5201,12 @@ impl McwApp {
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Rename:");
-                    let enter = ui
-                        .add(
+                    let enter = submitted_on_enter(
+                        &ui.add(
                             TextEdit::singleline(&mut self.screenshot_preview_rename_input)
                                 .desired_width(220.0),
-                        )
-                        .lost_focus()
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        ),
+                    );
                     if ui.button("Apply Name").clicked() || enter {
                         rename_clicked = true;
                     }

@@ -53,7 +53,7 @@ impl McwApp {
                         // Add Server inline form
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Name:");
-                            ui.add(
+                            let name_resp = ui.add(
                                 TextEdit::singleline(&mut self.add_server_name)
                                     .hint_text("My Server")
                                     .desired_width(170.0),
@@ -65,7 +65,7 @@ impl McwApp {
                                     .desired_width(220.0),
                             );
                             let enter =
-                                ip_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                submitted_on_enter(&name_resp) || submitted_on_enter(&ip_edit);
                             let add_btn = Button::new(
                                 RichText::new("+ Add Server")
                                     .color(p.accent_text)

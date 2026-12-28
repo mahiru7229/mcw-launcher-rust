@@ -14,10 +14,12 @@ impl McwApp {
 
         ui.horizontal(|ui| {
             ui.label(RichText::new("Backup Note:").strong());
-            ui.add(
-                TextEdit::singleline(&mut self.backup_note_input)
-                    .hint_text("Optional note (e.g. before installing mods)...")
-                    .desired_width(260.0),
+            let backup_enter = submitted_on_enter(
+                &ui.add(
+                    TextEdit::singleline(&mut self.backup_note_input)
+                        .hint_text("Optional note (e.g. before installing mods)...")
+                        .desired_width(260.0),
+                ),
             );
             let create_btn = Button::new(
                 RichText::new(if self.backup_busy {
@@ -32,7 +34,7 @@ impl McwApp {
             let resp = ui.add_enabled(!disabled, create_btn);
             if busy {
                 resp.on_disabled_hover_text("Stop the instance before creating a backup");
-            } else if resp.clicked() {
+            } else if resp.clicked() || backup_enter {
                 self.start_backup_create(ctx);
             }
             if ui.button("Refresh").clicked() {

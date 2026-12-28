@@ -1454,11 +1454,17 @@ impl McwApp {
                             browse_clicked = true;
                         }
                         let edit_w = ui.available_width().max(150.0);
-                        ui.add(
-                            TextEdit::singleline(&mut self.python_import_path_input)
-                                .hint_text("Select folder...")
-                                .desired_width(edit_w),
-                        );
+                        if submitted_on_enter(
+                            &ui.add(
+                                TextEdit::singleline(&mut self.python_import_path_input)
+                                    .hint_text("Select folder...")
+                                    .desired_width(edit_w),
+                            ),
+                        ) && !self.python_import_inspecting
+                            && !self.python_import_running
+                        {
+                            inspect_clicked = true;
+                        }
                     });
                 });
 

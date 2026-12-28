@@ -313,8 +313,7 @@ impl McwApp {
                             .hint_text(format!("Search {}...", cat.label()))
                             .desired_width(230.0),
                     );
-                    let enter =
-                        te.lost_focus() && key_ctx.input(|i| i.key_pressed(egui::Key::Enter));
+                    let enter = submitted_on_enter(&te);
 
                     let mut picked_prov = prov;
                     let prov_w = auto_combo_width(ui, picked_prov.label(), 96.0, 145.0);

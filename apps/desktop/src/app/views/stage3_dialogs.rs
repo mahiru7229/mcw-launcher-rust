@@ -185,10 +185,12 @@ impl McwApp {
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked();
 
-                    ui.add(
-                        TextEdit::singleline(&mut self.custom_accent_input)
-                            .hint_text(format_hex_color(self.palette.accent))
-                            .desired_width(110.0),
+                    let accent_enter = submitted_on_enter(
+                        &ui.add(
+                            TextEdit::singleline(&mut self.custom_accent_input)
+                                .hint_text(format_hex_color(self.palette.accent))
+                                .desired_width(110.0),
+                        ),
                     );
                     let pick_clicked = ui.button("Pick Color...").clicked();
                     if swatch_clicked || pick_clicked {
@@ -197,7 +199,7 @@ impl McwApp {
                         self.color_picker_hex_input = format_hex_color(preview_col);
                         self.show_color_picker_modal = true;
                     }
-                    if ui.button("Apply Accent").clicked() {
+                    if ui.button("Apply Accent").clicked() || accent_enter {
                         if parse_hex_color(&self.custom_accent_input).is_some() {
                             self.prefs.custom_accent_hex =
                                 self.custom_accent_input.trim().to_string();
@@ -1641,10 +1643,7 @@ impl McwApp {
                                                     .hint_text("Username (3-16 chars)")
                                                     .desired_width(220.0),
                                                 );
-                                                let enter = te.lost_focus()
-                                                    && ui
-                                                        .ctx()
-                                                        .input(|i| i.key_pressed(egui::Key::Enter));
+                                                let enter = submitted_on_enter(&te);
                                                 if ui.button("Add Offline").clicked() || enter {
                                                     create_offline_clicked = true;
                                                 }

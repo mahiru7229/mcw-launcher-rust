@@ -998,15 +998,16 @@ impl McwApp {
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Host:");
-                            if ui
-                                .add(
-                                    TextEdit::singleline(&mut self.prefs.proxy_host)
-                                        .hint_text("127.0.0.1")
-                                        .desired_width(180.0),
-                                )
-                                .changed()
-                            {
+                            let host_resp = ui.add(
+                                TextEdit::singleline(&mut self.prefs.proxy_host)
+                                    .hint_text("127.0.0.1")
+                                    .desired_width(180.0),
+                            );
+                            if host_resp.changed() {
                                 *prefs_dirty = true;
+                            }
+                            if submitted_on_enter(&host_resp) {
+                                *apply_proxy = true;
                             }
                             ui.label("Port:");
                             if ui
@@ -1023,27 +1024,29 @@ impl McwApp {
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Username (optional):");
-                            if ui
-                                .add(
-                                    TextEdit::singleline(&mut self.prefs.proxy_username)
-                                        .hint_text("optional")
-                                        .desired_width(140.0),
-                                )
-                                .changed()
-                            {
+                            let user_resp = ui.add(
+                                TextEdit::singleline(&mut self.prefs.proxy_username)
+                                    .hint_text("optional")
+                                    .desired_width(140.0),
+                            );
+                            if user_resp.changed() {
                                 *prefs_dirty = true;
                             }
+                            if submitted_on_enter(&user_resp) {
+                                *apply_proxy = true;
+                            }
                             ui.label("Password:");
-                            if ui
-                                .add(
-                                    TextEdit::singleline(&mut self.prefs.proxy_password)
-                                        .password(true)
-                                        .hint_text("optional")
-                                        .desired_width(140.0),
-                                )
-                                .changed()
-                            {
+                            let pass_resp = ui.add(
+                                TextEdit::singleline(&mut self.prefs.proxy_password)
+                                    .password(true)
+                                    .hint_text("optional")
+                                    .desired_width(140.0),
+                            );
+                            if pass_resp.changed() {
                                 *prefs_dirty = true;
+                            }
+                            if submitted_on_enter(&pass_resp) {
+                                *apply_proxy = true;
                             }
                         });
                     }
@@ -1090,11 +1093,13 @@ impl McwApp {
                     );
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.add(
-                            TextEdit::singleline(&mut self.cf_api_key_input)
-                                .password(!self.cf_api_key_revealed)
-                                .hint_text("$2a$10$...")
-                                .desired_width(240.0),
+                        let cf_enter = submitted_on_enter(
+                            &ui.add(
+                                TextEdit::singleline(&mut self.cf_api_key_input)
+                                    .password(!self.cf_api_key_revealed)
+                                    .hint_text("$2a$10$...")
+                                    .desired_width(240.0),
+                            ),
                         );
                         let reveal_lbl = if self.cf_api_key_revealed {
                             "Hide"
@@ -1104,7 +1109,7 @@ impl McwApp {
                         if ui.button(reveal_lbl).clicked() {
                             self.cf_api_key_revealed = !self.cf_api_key_revealed;
                         }
-                        if ui.button("Save Key").clicked() {
+                        if ui.button("Save Key").clicked() || cf_enter {
                             match save_custom_curseforge_api_key(
                                 &self.paths.config_root,
                                 &self.cf_api_key_input,
