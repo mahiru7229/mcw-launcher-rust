@@ -2,6 +2,23 @@
 
 All notable changes to **MCW Launcher: Rust Edition** are documented in this file.
 
+## [1.4.0-beta.3] - 2026-12-28
+
+### Added
+- **Smart Drag & Drop ZIP Recognition & Hover Preview (`mcw-minecraft`, `mcw-desktop`)**:
+  - Added `inspect_zip_archive` and `ZipArchiveInspection` recognizing **Modrinth Modpack** (`modrinth.index.json`), **CurseForge Modpack** (`manifest.json`), **MCW Portable Package** (`mcw_package.json`), **Prism / MultiMC Modpack** (`mmc-pack.json` / `instance.cfg`, including BTA archives), **Minecraft World** (`level.dat`), **Shader Pack**, **Resource Pack**, and **Data Pack**.
+  - Replaced the generic drag-and-drop overlay with a live hover card (`classify_drop_preview`, cached per hovered path) displaying the detected type and `READY TO IMPORT` or `CANNOT IMPORT` with the exact reason.
+
+### Fixed
+- **Modal-Scoped Notice & Error Banners (`mcw-desktop`)**:
+  - Added `notice_banner_scope`, `is_notice_modal_open`, and `reconcile_notice_scope` so notices and errors raised inside a modal (such as **Accounts** offline username or sign-in failures) stay inside that modal and clear automatically when it closes instead of leaking onto the main launcher.
+  - Preserved main-launcher confirmation notices emitted on the same frame a modal closes (e.g. Delete Instance).
+
+### Improved
+- **Download Engine Throughput (`mcw-net`, `mcw-minecraft`, `mcw-providers`)**:
+  - Replaced temporary `.seg.*` files and post-download combine copies with zero-copy direct-offset writes into a single pre-allocated `.part` file (`set_len`).
+  - Added `compute_adaptive_segments`, skipped SHA-1 hashing when `expected_sha1` is absent, enabled `HEAD` range probing for unknown-size single-file downloads (`download_file_with_progress`) without adding overhead to batch requests, tuned HTTP/2 windows (`8 MiB` stream / `32 MiB` connection, 20s keep-alive, 64 idle pool/host), switched `download_batch` to largest-first (LPT) scheduling, and raised batch concurrency defaults (assets `20 -> 32`, libraries `20 -> 24`, modpacks `20 -> 24`).
+
 ## [1.4.0-beta.2] - 2026-12-28
 
 ### Added
