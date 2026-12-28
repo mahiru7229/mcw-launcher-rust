@@ -39,6 +39,7 @@ impl McwApp {
         let mut open = self.show_content_library_window;
         let mut refresh_clicked = false;
         let mut toggle_pin: Option<(String, String, bool)> = None;
+        let mut jump_instance_id: Option<String> = None;
 
         let cl_title = self.t("content_library.title").to_string();
         let cl_subtitle = self.t("content_library.subtitle").to_string();
@@ -216,14 +217,18 @@ impl McwApp {
                                             ui.vertical(|ui| {
                                                 ui.set_max_width(max_left);
                                                 ui.horizontal_wrapped(|ui| {
+                                                    let kind_badge = match item.kind.as_str() {
+                                                        "mod" => "Mod",
+                                                        "resourcepack" => "Resource Pack",
+                                                        "shaderpack" => "Shader Pack",
+                                                        "modpack" => "Modpack",
+                                                        other => other,
+                                                    };
                                                     ui.label(
-                                                        RichText::new(format!(
-                                                            "[{}]",
-                                                            item.kind.as_str().to_uppercase()
-                                                        ))
-                                                        .monospace()
-                                                        .size(10.5)
-                                                        .color(p.accent),
+                                                        RichText::new(kind_badge)
+                                                            .monospace()
+                                                            .size(10.5)
+                                                            .color(p.accent),
                                                     );
                                                     ui.label(RichText::new(&item.name).strong());
                                                     if !item.version.is_empty() {
@@ -262,6 +267,9 @@ impl McwApp {
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
                                                 |ui| {
+                                                    if ui.button("Open Instance").clicked() {
+                                                        jump_instance_id = Some(inst_id.clone());
+                                                    }
                                                     if ui.button("Open Folder").clicked() {
                                                         let full = self
                                                             .paths
@@ -312,6 +320,13 @@ impl McwApp {
                 }
             }
         }
+        if let Some(target_id) = jump_instance_id {
+            self.show_content_library_window = false;
+            self.prefs.home_view_mode = "workspace".to_string();
+            self.save_prefs();
+            self.active_page = AppPage::Home;
+            self.request_instance_switch(target_id, ctx);
+        }
         if refresh_clicked {
             self.start_content_library_scan(ctx);
         }
@@ -337,19 +352,32 @@ impl McwApp {
         let mut backup_and_update: Option<mcw_providers::ModpackUpdateCandidate> = None;
         let notice = self.modal_notice_for("mcw_modal_modpack_update");
 
+        let inst_display_name = self
+            .instances
+            .iter()
+            .find(|i| i.instance_id == inst_id)
+            .map(|i| i.name.clone())
+            .unwrap_or_else(|| inst_id.clone());
         let (keep_open, dismiss_notice) = super::dialogs::render_in_app_modal(
             ctx,
             "mcw_modal_modpack_update",
-            &format!("{mpu_title} - {inst_id}"),
+            &format!("{mpu_title} - {inst_display_name}"),
             [680.0, 500.0],
             [500.0, 360.0],
             p,
             notice.as_ref(),
             |ui| {
-                ui.add(
-                    egui::Label::new(RichText::new(&mpu_subtitle).size(11.5).color(p.text_muted))
-                        .wrap(),
-                );
+                ScrollArea::vertical()
+                    .id_salt("modpack_update_body_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&mpu_subtitle).size(11.5).color(p.text_muted),
+                            )
+                            .wrap(),
+                        );
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     if ui
@@ -442,7 +470,7 @@ impl McwApp {
                                     backup_and_update = Some(confirm_cand.clone());
                                 }
                                 let yolo_btn = Button::new(
-                                    RichText::new("I know what I'm doing")
+                                    RichText::new("Update Without Backup")
                                         .color(Color32::BLACK)
                                         .strong(),
                                 )
@@ -564,6 +592,7 @@ impl McwApp {
                             }
                         });
                 }
+                    });
             },
         );
         if !keep_open {
@@ -767,7 +796,7 @@ impl McwApp {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
-                            RichText::new("Critical Vulnerability Warning: FreeType Native RCE (bikini/minecraft2shell)")
+                            RichText::new("Security Warning: Server Auto-Accept Resource Packs")
                                 .strong()
                                 .size(13.0)
                                 .color(p.danger),
@@ -776,50 +805,68 @@ impl McwApp {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(
-                                    "Minecraft 1.20.5–1.21.11 uses unpatched FreeType for TrueType fonts. Servers listed below have \"Server Resource Packs: Enabled\" (auto-accept in servers.dat). Joining an untrusted server lets it push a crafted .ttf font that exploits FreeType's Ins_SHZ hinting bytecode to execute arbitrary native code (RCE) on your PC.",
+                                    "The server(s) below automatically download resource packs when you join. On Minecraft 1.20.5–1.21.11, an untrusted server can abuse a FreeType font bug to run code on your PC.",
                                 )
                                 .size(11.5)
                                 .color(p.text),
                             )
                             .wrap(),
                         );
-                        ui.add_space(6.0);
-                        if !self.security_rp_confirm_headline.trim().is_empty() {
-                            ui.label(
-                                RichText::new(&self.security_rp_confirm_headline)
-                                    .strong()
-                                    .size(12.0)
-                                    .color(if mitigation_on { p.warning } else { p.danger }),
-                            );
-                        }
-                        if !self.security_rp_confirm_description.trim().is_empty() {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&self.security_rp_confirm_description)
-                                        .size(11.5)
+                        ui.add_space(4.0);
+                        egui::CollapsingHeader::new("Technical details (FreeType RCE)")
+                            .id_salt("security_rp_tech_details")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "bikini/minecraft2shell: crafted .ttf fonts exploit FreeType Ins_SHZ hinting bytecode when acceptTextures=1 (Server Resource Packs: Enabled in servers.dat).",
+                                        )
+                                        .size(11.0)
                                         .color(p.text_muted),
-                                )
-                                .wrap(),
-                            );
-                        } else {
-                            let (status_txt, status_col) = if mitigation_on {
-                                (
-                                    "PARTIALLY PROTECTED: MCW Security Agent is ACTIVE (FT_LOAD_NO_HINTING forced), blocking known hinting bytecode exploits — however, removing untrusted auto-accept servers is still recommended.",
-                                    p.accent,
-                                )
-                            } else {
-                                (
-                                    "UNPROTECTED (DANGER): MCW Security Agent is DISABLED in Launcher Settings -> Security! Launching and joining an untrusted server leaves your system directly exposed to native RCE.",
-                                    p.danger,
-                                )
-                            };
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(status_txt).size(11.5).strong().color(status_col),
-                                )
-                                .wrap(),
-                            );
-                        }
+                                    )
+                                    .wrap(),
+                                );
+                                if !self.security_rp_confirm_headline.trim().is_empty() {
+                                    ui.label(
+                                        RichText::new(&self.security_rp_confirm_headline)
+                                            .strong()
+                                            .size(11.5)
+                                            .color(if mitigation_on { p.warning } else { p.danger }),
+                                    );
+                                }
+                                if !self.security_rp_confirm_description.trim().is_empty() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&self.security_rp_confirm_description)
+                                                .size(11.0)
+                                                .color(p.text_muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                } else {
+                                    let (status_txt, status_col) = if mitigation_on {
+                                        (
+                                            "PARTIALLY PROTECTED: MCW Security Agent is ACTIVE (FT_LOAD_NO_HINTING forced).",
+                                            p.accent,
+                                        )
+                                    } else {
+                                        (
+                                            "UNPROTECTED: MCW Security Agent is DISABLED in Launcher Settings -> Security.",
+                                            p.danger,
+                                        )
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(status_txt)
+                                                .size(11.0)
+                                                .strong()
+                                                .color(status_col),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            });
                     });
 
                 ui.add_space(8.0);
@@ -1082,6 +1129,39 @@ impl McwApp {
             p,
             notice.as_ref(),
             |ui| {
+                let has_selected_inst = self.selected_instance().is_some();
+                egui::TopBottomPanel::bottom("issue_report_footer")
+                    .frame(
+                        Frame::new()
+                            .fill(p.canvas)
+                            .inner_margin(egui::Margin::symmetric(0, 6)),
+                    )
+                    .show_inside(ui, |ui| {
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let gh_btn = Button::new(
+                                RichText::new(&ir_github_btn).color(p.accent_text).strong(),
+                            )
+                            .fill(p.accent);
+                            if ui.add(gh_btn).clicked() {
+                                open_github = true;
+                            }
+                            if ui.button(&ir_copy_btn).clicked() {
+                                copy_md = true;
+                            }
+                            let exp_resp =
+                                ui.add_enabled(has_selected_inst, Button::new(&ir_export_btn));
+                            if !has_selected_inst {
+                                exp_resp.on_disabled_hover_text(
+                                    "Select an instance first to export diagnostics .zip",
+                                );
+                            } else if exp_resp.clicked() {
+                                export_diag = true;
+                            }
+                        });
+                    });
+
                 ui.add(
                     egui::Label::new(RichText::new(&ir_subtitle).size(11.5).color(p.text_muted))
                         .wrap(),
@@ -1107,7 +1187,7 @@ impl McwApp {
                     .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.set_height((ui.available_height() - 48.0).max(150.0));
+                        ui.set_height(ui.available_height().max(120.0));
                         ScrollArea::vertical()
                             .id_salt("issue_report_preview_scroll")
                             .auto_shrink([false, false])
@@ -1119,22 +1199,6 @@ impl McwApp {
                                 );
                             });
                     });
-
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    let gh_btn =
-                        Button::new(RichText::new(&ir_github_btn).color(p.accent_text).strong())
-                            .fill(p.accent);
-                    if ui.add(gh_btn).clicked() {
-                        open_github = true;
-                    }
-                    if ui.button(&ir_copy_btn).clicked() {
-                        copy_md = true;
-                    }
-                    if ui.button(&ir_export_btn).clicked() {
-                        export_diag = true;
-                    }
-                });
             },
         );
         if !keep_open {

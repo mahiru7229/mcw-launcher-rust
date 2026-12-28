@@ -236,7 +236,7 @@ impl McwApp {
                             } else {
                                 ui.label(
                                     RichText::new(
-                                        "Open the Mods tab or click 'Re-scan Health' to scan installed mods.",
+                                        "Open the Mods tab or click 'Refresh' to scan installed mods.",
                                     )
                                     .size(11.5)
                                     .color(p.text_muted),
@@ -419,92 +419,118 @@ impl McwApp {
             p,
             notice.as_ref(),
             |ui| {
-                ui.label(
-                    RichText::new("MCW Launcher: Rust Edition")
-                        .strong()
-                        .size(18.0)
-                        .color(p.text),
-                );
-                ui.label(
-                    RichText::new(format!("Version v{}", mcw_models::APP_VERSION))
-                        .monospace()
-                        .size(12.5)
-                        .color(p.accent),
-                );
-                ui.add_space(6.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(
-                            "Native Rust Minecraft launcher engineered for high speed, low memory usage, and clean architecture.",
-                        )
-                        .size(12.0)
-                        .color(p.text_muted),
+                let mut report_clicked = false;
+                egui::TopBottomPanel::bottom("about_modal_footer")
+                    .frame(
+                        Frame::new()
+                            .fill(p.canvas)
+                            .inner_margin(egui::Margin::symmetric(0, 6)),
                     )
-                    .wrap(),
-                );
-                ui.add_space(10.0);
-
-                Frame::new()
-                    .fill(p.surface)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(egui::Margin::same(12))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        egui::Grid::new("about_info_grid")
-                            .num_columns(2)
-                            .spacing([16.0, 5.0])
-                            .show(ui, |ui| {
-                                ui.label(RichText::new("Developer:").color(p.text_muted));
-                                ui.label(mcw_models::DEVELOPER_NAME);
-                                ui.end_row();
-                                ui.label(RichText::new("System RAM:").color(p.text_muted));
-                                ui.label(format!("{} MB", self.pc_ram_mb));
-                                ui.end_row();
-                                ui.label(RichText::new("Detected Java:").color(p.text_muted));
-                                ui.label(format!("{} runtime(s)", self.java_installations.len()));
-                                ui.end_row();
-                                ui.label(RichText::new("Account Security:").color(p.text_muted));
-                                ui.label(RichText::new(integrity_text).color(integrity_col));
-                                ui.end_row();
-                                ui.label(RichText::new("Updater Status:").color(p.text_muted));
-                                ui.label(if mcw_updater::UPDATES_ENABLED {
-                                    "Enabled (Cloudflare Edge CDN + GitHub)"
-                                } else {
-                                    "Disabled"
-                                });
-                                ui.end_row();
-                                ui.label(RichText::new("License:").color(p.text_muted));
-                                ui.label("MIT License");
-                                ui.end_row();
-                                ui.label(RichText::new("Fonts:").color(p.text_muted));
-                                ui.label("JetBrains Mono (SIL OFL-1.1)");
-                                ui.end_row();
-                            });
+                    .show_inside(ui, |ui| {
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let gh_btn = Button::new(
+                                RichText::new("Open GitHub Repository")
+                                    .color(p.accent_text)
+                                    .strong(),
+                            )
+                            .fill(p.accent);
+                            if ui.add(gh_btn).clicked() {
+                                open_external(&repo_url);
+                            }
+                            if ui.button("Open Data Folder").clicked() {
+                                open_external(&self.paths.project_root.display().to_string());
+                            }
+                            if ui.button(self.t("issue.report_button")).clicked() {
+                                report_clicked = true;
+                            }
+                            if ui.button(self.t("common.close")).clicked() {
+                                open = false;
+                            }
+                        });
                     });
 
-                ui.add_space(12.0);
-                let mut report_clicked = false;
-                ui.horizontal_wrapped(|ui| {
-                    let gh_btn = Button::new(
-                        RichText::new("Open GitHub Repository")
-                            .color(p.accent_text)
-                            .strong(),
-                    )
-                    .fill(p.accent);
-                    if ui.add(gh_btn).clicked() {
-                        open_external(&repo_url);
-                    }
-                    if ui.button("Open Data Folder").clicked() {
-                        open_external(&self.paths.project_root.display().to_string());
-                    }
-                    if ui.button("Report Issue...").clicked() {
-                        report_clicked = true;
-                    }
-                    if ui.button(self.t("common.close")).clicked() {
-                        open = false;
-                    }
-                });
+                ScrollArea::vertical()
+                    .id_salt("about_modal_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new("MCW Launcher: Rust Edition")
+                                .strong()
+                                .size(18.0)
+                                .color(p.text),
+                        );
+                        ui.label(
+                            RichText::new(format!("Version v{}", mcw_models::APP_VERSION))
+                                .monospace()
+                                .size(12.5)
+                                .color(p.accent),
+                        );
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Native Rust Minecraft launcher engineered for high speed, low memory usage, and clean architecture.",
+                                )
+                                .size(12.0)
+                                .color(p.text_muted),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(10.0);
+
+                        Frame::new()
+                            .fill(p.surface)
+                            .stroke(Stroke::new(1.0_f32, p.border))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(egui::Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                egui::Grid::new("about_info_grid")
+                                    .num_columns(2)
+                                    .spacing([16.0, 5.0])
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new("Developer:").color(p.text_muted));
+                                        ui.label(mcw_models::DEVELOPER_NAME);
+                                        ui.end_row();
+                                        ui.label(RichText::new("System RAM:").color(p.text_muted));
+                                        ui.label(format!("{} MB", self.pc_ram_mb));
+                                        ui.end_row();
+                                        ui.label(
+                                            RichText::new("Detected Java:").color(p.text_muted),
+                                        );
+                                        ui.label(format!(
+                                            "{} runtime(s)",
+                                            self.java_installations.len()
+                                        ));
+                                        ui.end_row();
+                                        ui.label(
+                                            RichText::new("Account Security:").color(p.text_muted),
+                                        );
+                                        ui.label(
+                                            RichText::new(integrity_text).color(integrity_col),
+                                        );
+                                        ui.end_row();
+                                        ui.label(
+                                            RichText::new("Updater Status:").color(p.text_muted),
+                                        );
+                                        ui.label(if mcw_updater::UPDATES_ENABLED {
+                                            "Enabled (Cloudflare Edge CDN + GitHub)"
+                                        } else {
+                                            "Disabled"
+                                        });
+                                        ui.end_row();
+                                        ui.label(RichText::new("License:").color(p.text_muted));
+                                        ui.label("MIT License");
+                                        ui.end_row();
+                                        ui.label(RichText::new("Fonts:").color(p.text_muted));
+                                        ui.label("JetBrains Mono (SIL OFL-1.1)");
+                                        ui.end_row();
+                                    });
+                            });
+                    });
                 if report_clicked {
                     open = false;
                     self.open_issue_report_window(ctx);

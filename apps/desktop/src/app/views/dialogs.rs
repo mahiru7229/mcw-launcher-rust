@@ -126,10 +126,11 @@ pub(crate) fn render_in_app_modal(
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add(
-                            Button::new(RichText::new("X").strong().size(12.0).color(p.text_muted))
+                            Button::new(RichText::new("×").strong().size(16.0).color(p.text_muted))
                                 .min_size(Vec2::splat(28.0))
                                 .corner_radius(CornerRadius::same(8)),
                         )
+                        .on_hover_text("Close")
                         .clicked()
                     {
                         keep_open = false;

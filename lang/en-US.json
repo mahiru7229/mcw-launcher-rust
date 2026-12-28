@@ -945,6 +945,7 @@
     "settings.section.appearance_detail": "Theme controls and optional themed text behavior.",
     "settings.section.security": "Security",
     "settings.section.security_detail": "Exploit mitigations and pre-launch server resource pack protection.",
+    "settings.section.updates": "Updates",
     "security.minecraft2shell.title": "Minecraft2Shell Protection (FreeType RCE)",
     "security.minecraft2shell.description": "Mitigates the critical bikini/minecraft2shell vulnerability on affected Minecraft 1.20.5–1.21.11 clients (org.lwjgl:lwjgl-freetype) by attaching the bundled MCW Security Agent to force FT_LOAD_NO_HINTING. Releases 26.1+ include Mojang's official FreeType 2.15.0+ fix and run without agent injection.",
     "security.minecraft2shell.toggle": "Enable Minecraft2Shell mitigation on launch (Recommended)",

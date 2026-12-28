@@ -945,6 +945,7 @@
     "settings.section.appearance_detail": "Theme và cách hiển thị chữ trên điều khiển có ảnh.",
     "settings.section.security": "Bảo mật",
     "settings.section.security_detail": "Giảm thiểu lỗ hổng và cảnh báo Gói tài nguyên server trước khi khởi chạy.",
+    "settings.section.updates": "Cập nhật",
     "security.minecraft2shell.title": "Bảo vệ chống Minecraft2Shell (FreeType RCE)",
     "security.minecraft2shell.description": "Ngăn chặn lỗ hổng thực thi mã từ xa nghiêm trọng bikini/minecraft2shell trong phạm vi Minecraft 1.20.5–1.21.11 (org.lwjgl:lwjgl-freetype) bằng cách đính kèm MCW Security Agent để ép cờ FT_LOAD_NO_HINTING. Các bản 26.1+ đã được Mojang vá chính thức (FreeType 2.15.0+) và không cần đính kèm agent.",
     "security.minecraft2shell.toggle": "Tự động bật bảo vệ Minecraft2Shell khi khởi chạy (Khuyến nghị)",

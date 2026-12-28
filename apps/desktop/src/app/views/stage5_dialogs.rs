@@ -266,33 +266,37 @@ impl McwApp {
                             }
 
                             if let Some(latest_major) = self.latest_java_major {
-                                let l_busy = self.installing_java_majors.contains(&latest_major);
-                                let l_managed = self
-                                    .java_diagnostics
-                                    .iter()
-                                    .any(|d| d.is_managed && d.major_version == latest_major)
-                                    || self.java_installations.iter().any(|j| {
-                                        j.major == latest_major
-                                            && j.path.starts_with(&runtimes_root)
-                                    });
-                                let l_lbl = if l_busy {
-                                    format!("Installing Java {latest_major}...")
-                                } else if l_managed {
-                                    self.lang.tr_fmt(
-                                        "launcher_settings.java.latest_reinstall",
-                                        &[("major", &latest_major.to_string())],
+                                if sel_major != latest_major {
+                                    let l_busy =
+                                        self.installing_java_majors.contains(&latest_major);
+                                    let l_managed = self
+                                        .java_diagnostics
+                                        .iter()
+                                        .any(|d| d.is_managed && d.major_version == latest_major)
+                                        || self.java_installations.iter().any(|j| {
+                                            j.major == latest_major
+                                                && j.path.starts_with(&runtimes_root)
+                                        });
+                                    let l_lbl = if l_busy {
+                                        format!("Installing Java {latest_major}...")
+                                    } else if l_managed {
+                                        self.lang.tr_fmt(
+                                            "launcher_settings.java.latest_reinstall",
+                                            &[("major", &latest_major.to_string())],
+                                        )
+                                    } else {
+                                        self.lang.tr_fmt(
+                                            "launcher_settings.java.latest_install",
+                                            &[("major", &latest_major.to_string())],
+                                        )
+                                    };
+                                    let l_btn = Button::new(
+                                        RichText::new(l_lbl).color(p.accent_text).strong(),
                                     )
-                                } else {
-                                    self.lang.tr_fmt(
-                                        "launcher_settings.java.latest_install",
-                                        &[("major", &latest_major.to_string())],
-                                    )
-                                };
-                                let l_btn =
-                                    Button::new(RichText::new(l_lbl).color(p.accent_text).strong())
-                                        .fill(p.accent);
-                                if ui.add_enabled(!l_busy, l_btn).clicked() {
-                                    install_major = Some(latest_major);
+                                    .fill(p.accent);
+                                    if ui.add_enabled(!l_busy, l_btn).clicked() {
+                                        install_major = Some(latest_major);
+                                    }
                                 }
                             } else {
                                 let checking = self.latest_java_checking;

@@ -74,7 +74,10 @@ impl McwApp {
                 LauncherSettingsTab::Storage,
                 self.t("storage.settings.section").to_string(),
             ),
-            (LauncherSettingsTab::Updates, "Updates".to_string()),
+            (
+                LauncherSettingsTab::Updates,
+                self.t("settings.section.updates").to_string(),
+            ),
         ];
 
         let vp_ctx = ctx;
@@ -143,9 +146,13 @@ impl McwApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .add(
-                                Button::new(close_lbl.as_str())
-                                    .corner_radius(CornerRadius::same(10)),
+                                Button::new(
+                                    RichText::new("×").strong().size(16.0).color(p.text_muted),
+                                )
+                                .min_size(Vec2::splat(28.0))
+                                .corner_radius(CornerRadius::same(8)),
                             )
+                            .on_hover_text(close_lbl.as_str())
                             .clicked()
                         {
                             open = false;
