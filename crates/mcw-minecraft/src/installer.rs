@@ -7,6 +7,7 @@ use crate::libraries::LibraryManager;
 use crate::manifest::VersionManifestService;
 use crate::modloader::{LoaderKind, ModLoaderService};
 use crate::optifine::OptiFineManager;
+use crate::prism_patch::{merge_jarmods, PrismPatchSet, ResolvedMainJar};
 use crate::{MinecraftError, Result};
 use mcw_models::account::{AccountSource, Authentication};
 use mcw_models::instance::{Instance, InstanceSettings};
@@ -47,7 +48,11 @@ impl<'a> VanillaLaunchPipeline<'a> {
         account_source: AccountSource,
         progress: Arc<dyn ProgressSink>,
     ) -> Result<PreparedLaunch> {
-        // 1. Fetch manifest & version metadata
+        // 0. Load optional Prism/MultiMC patches (`mmc-pack.json`, `patches/*.json`, `jarmods/`)
+        let instance_dir = self.paths.instance_dir(&instance.instance_id);
+        let patch_set = PrismPatchSet::load(&instance_dir)?;
+
+        // 1. Fetch manifest & version metadata (with standalone fallback for custom BTA/patched packs)
         progress.on_progress(ProgressEvent {
             stage: ProgressStage::FetchingManifest,
             message: format!("Fetching Mojang manifest for {}...", instance.version_id),
@@ -55,54 +60,98 @@ impl<'a> VanillaLaunchPipeline<'a> {
             total: 1,
         });
         let manifest_svc = VersionManifestService::new(self.paths, self.client);
-        let entry = manifest_svc
-            .find_version(&instance.version_id, false)
-            .await?;
-
-        progress.on_progress(ProgressEvent {
-            stage: ProgressStage::DownloadingMetadata,
-            message: format!("Downloading metadata for {}...", entry.id),
-            current: 0,
-            total: 1,
-        });
-        let base_metadata = manifest_svc.load_version_metadata(&entry).await?;
+        let base_metadata = match manifest_svc.find_version(&instance.version_id, false).await {
+            Ok(entry) => {
+                progress.on_progress(ProgressEvent {
+                    stage: ProgressStage::DownloadingMetadata,
+                    message: format!("Downloading metadata for {}...", entry.id),
+                    current: 0,
+                    total: 1,
+                });
+                let mojang_meta = manifest_svc.load_version_metadata(&entry).await?;
+                if patch_set.has_patches() {
+                    patch_set.apply_to(Some(mojang_meta), &entry.id)?
+                } else {
+                    mojang_meta
+                }
+            }
+            Err(_) if patch_set.has_patches() => patch_set.apply_to(None, &instance.version_id)?,
+            Err(err) => return Err(err),
+        };
         let base_version_id = base_metadata.id.clone();
 
-        // 2. Download base client JAR early (needed by modern Forge/NeoForge installers too)
-        let client_artifact = base_metadata
-            .downloads
-            .as_ref()
-            .and_then(|d| d.client.as_ref())
-            .ok_or_else(|| {
-                MinecraftError::InvalidMetadata(format!(
-                    "Version '{}' is missing client download metadata",
-                    base_version_id
-                ))
-            })?;
-        let client_jar = self.paths.client_jar(&base_version_id);
-        progress.on_progress(ProgressEvent {
-            stage: ProgressStage::DownloadingClient,
-            message: format!("Downloading client JAR ({})...", base_version_id),
-            current: 0,
-            total: 1,
-        });
-        let client_req = DownloadRequest::new(&client_artifact.url, &client_jar)
-            .with_sha1(client_artifact.sha1.clone())
-            .with_size(client_artifact.size);
-        let client_cb = make_byte_progress_cb(
-            Arc::clone(&progress),
-            ProgressStage::DownloadingClient,
-            format!("Downloading client JAR ({base_version_id})"),
-        );
-        self.client
-            .download_file_with_progress(&client_req, client_cb)
-            .await?;
+        // 2. Download base client JAR (or use custom Prism mainJar override)
+        let client_jar = if let Some(ref custom_main) = patch_set.custom_main_jar {
+            match custom_main {
+                ResolvedMainJar::Local(p) => p.clone(),
+                ResolvedMainJar::Remote {
+                    url,
+                    rel_path,
+                    sha1,
+                    size,
+                } => {
+                    let dest =
+                        LauncherPaths::safe_join_relative(&self.paths.libraries_dir(), rel_path)?;
+                    progress.on_progress(ProgressEvent {
+                        stage: ProgressStage::DownloadingClient,
+                        message: format!("Downloading custom client JAR ({})...", base_version_id),
+                        current: 0,
+                        total: 1,
+                    });
+                    let req = DownloadRequest::new(url, &dest)
+                        .with_sha1(sha1.clone())
+                        .with_size(*size);
+                    let cb = make_byte_progress_cb(
+                        Arc::clone(&progress),
+                        ProgressStage::DownloadingClient,
+                        format!("Downloading client JAR ({base_version_id})"),
+                    );
+                    self.client.download_file_with_progress(&req, cb).await?;
+                    dest
+                }
+            }
+        } else {
+            let client_artifact = base_metadata
+                .downloads
+                .as_ref()
+                .and_then(|d| d.client.as_ref())
+                .ok_or_else(|| {
+                    MinecraftError::InvalidMetadata(format!(
+                        "Version '{}' is missing client download metadata",
+                        base_version_id
+                    ))
+                })?;
+            let jar_path = self.paths.client_jar(&base_version_id);
+            progress.on_progress(ProgressEvent {
+                stage: ProgressStage::DownloadingClient,
+                message: format!("Downloading client JAR ({})...", base_version_id),
+                current: 0,
+                total: 1,
+            });
+            let client_req = DownloadRequest::new(&client_artifact.url, &jar_path)
+                .with_sha1(client_artifact.sha1.clone())
+                .with_size(client_artifact.size);
+            let client_cb = make_byte_progress_cb(
+                Arc::clone(&progress),
+                ProgressStage::DownloadingClient,
+                format!("Downloading client JAR ({base_version_id})"),
+            );
+            self.client
+                .download_file_with_progress(&client_req, client_cb)
+                .await?;
+            jar_path
+        };
 
         // 3. Resolve Java runtime BEFORE Forge/NeoForge installer (so modern installers can run
         //    with the right Java, and legacy 1.12.2 Forge gets Java 8 automatically!)
         let metadata_java_major = base_metadata.java_version.as_ref().map(|j| j.major_version);
         let mut required_java =
-            JavaMajorPolicy::required_for_minecraft(&base_version_id, metadata_java_major)?;
+            patch_set
+                .preferred_java_major()
+                .unwrap_or(JavaMajorPolicy::required_for_minecraft(
+                    &base_version_id,
+                    metadata_java_major,
+                )?);
         let loader_name = instance.mod_loader.name.to_ascii_lowercase();
         if matches!(
             loader_name.as_str(),
@@ -247,18 +296,43 @@ impl<'a> VanillaLaunchPipeline<'a> {
         let lib_mgr = LibraryManager::new(self.paths, self.client);
         let asset_mgr = AssetManager::new(self.paths, self.client);
         let ((), prepared_assets) = tokio::try_join!(
-            lib_mgr.ensure_libraries(&metadata, Arc::clone(&progress)),
+            lib_mgr.ensure_libraries_with_local_dirs(
+                &metadata,
+                &patch_set.local_library_dirs,
+                Arc::clone(&progress),
+            ),
             asset_mgr.ensure_assets_for_instance(&metadata, Some(&game_dir), Arc::clone(&progress)),
         )?;
         let asset_index_id = prepared_assets.index_id;
         let game_assets_dir = prepared_assets.game_assets_dir;
+
+        // 5b. Merge ordered JarMods (if any) into cached instance-local client JAR
+        let final_client_jar = if !patch_set.jar_mod_paths.is_empty() {
+            let base_jar_owned = client_jar.clone();
+            let jarmods_owned = patch_set.jar_mod_paths.clone();
+            let cache_dir = instance_dir.join(".mcw");
+            tokio::task::spawn_blocking(move || {
+                merge_jarmods(&base_jar_owned, &jarmods_owned, &cache_dir)
+            })
+            .await
+            .map_err(|e| {
+                MinecraftError::InvalidMetadata(format!("JarMod merge task error: {e}"))
+            })??
+        } else {
+            client_jar
+        };
 
         // 6. Build classpath & launch arguments
         let libraries_dir = self.paths.libraries_dir();
         let natives_dir = self.paths.natives_dir(&metadata.id);
         std::fs::create_dir_all(&natives_dir)?;
 
-        let classpath = ClasspathBuilder::build(&metadata, &client_jar, &libraries_dir);
+        let classpath = ClasspathBuilder::build_with_extra_dirs(
+            &metadata,
+            &final_client_jar,
+            &libraries_dir,
+            &patch_set.local_library_dirs,
+        );
         let mut ctx_values = HashMap::new();
         ctx_values.insert("auth_player_name".to_string(), auth.player_name.clone());
         ctx_values.insert("version_name".to_string(), metadata.id.clone());
@@ -310,13 +384,18 @@ impl<'a> VanillaLaunchPipeline<'a> {
             if cfg!(windows) { ";" } else { ":" }.to_string(),
         );
 
-        let (jvm_args, game_args) = ArgumentBuilder::build(
+        let (mut jvm_args, game_args) = ArgumentBuilder::build(
             &metadata,
-            &ArgumentContext::new(ctx_values),
+            &ArgumentContext::new(ctx_values.clone()),
             settings,
             auth,
             account_source,
         );
+        if metadata.arguments.is_none() && !patch_set.extra_jvm_args.is_empty() {
+            for arg in &patch_set.extra_jvm_args {
+                jvm_args.push(ArgumentBuilder::substitute(arg, &ctx_values));
+            }
+        }
 
         let mut launch_env = vec![
             ("INST_NAME".to_string(), instance.name.clone()),

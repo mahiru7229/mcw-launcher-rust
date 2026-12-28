@@ -13,8 +13,8 @@ use zip::ZipArchive;
 const DEFAULT_CONCURRENCY: usize = 20;
 
 struct PlannedLibrary {
-    request: DownloadRequest,
-    is_native: bool,
+    dest: PathBuf,
+    request: Option<DownloadRequest>,
     sha1_marker: String,
 }
 
@@ -33,8 +33,18 @@ impl<'a> LibraryManager<'a> {
         version: &VersionMetadata,
         progress: Arc<dyn ProgressSink>,
     ) -> Result<()> {
-        let planned = self.collect_libraries(version)?;
-        let total = planned.len() as u64;
+        self.ensure_libraries_with_local_dirs(version, &[], progress)
+            .await
+    }
+
+    pub async fn ensure_libraries_with_local_dirs(
+        &self,
+        version: &VersionMetadata,
+        extra_local_dirs: &[PathBuf],
+        progress: Arc<dyn ProgressSink>,
+    ) -> Result<()> {
+        let (requests, native_jobs) = self.collect_libraries(version, extra_local_dirs)?;
+        let total = requests.len() as u64;
 
         progress.on_progress(ProgressEvent {
             stage: ProgressStage::DownloadingLibraries,
@@ -43,7 +53,6 @@ impl<'a> LibraryManager<'a> {
             total,
         });
 
-        let requests: Vec<DownloadRequest> = planned.iter().map(|p| p.request.clone()).collect();
         let prog_dl = Arc::clone(&progress);
         self.client
             .download_batch(requests, DEFAULT_CONCURRENCY, move |done, tot| {
@@ -56,11 +65,6 @@ impl<'a> LibraryManager<'a> {
             })
             .await?;
 
-        let native_jobs: Vec<(PathBuf, String)> = planned
-            .iter()
-            .filter(|p| p.is_native)
-            .map(|p| (p.request.destination.clone(), p.sha1_marker.clone()))
-            .collect();
         if !native_jobs.is_empty() {
             let natives_dir = self.paths.natives_dir(&version.id);
             let prog_ext = Arc::clone(&progress);
@@ -87,11 +91,16 @@ impl<'a> LibraryManager<'a> {
         Ok(())
     }
 
-    fn collect_libraries(&self, version: &VersionMetadata) -> Result<Vec<PlannedLibrary>> {
+    fn collect_libraries(
+        &self,
+        version: &VersionMetadata,
+        extra_local_dirs: &[PathBuf],
+    ) -> Result<(Vec<DownloadRequest>, Vec<(PathBuf, String)>)> {
         let libs_dir = self.paths.libraries_dir();
         let current_os = LibraryRules::current_os();
         let arch_bits = LibraryRules::current_arch_bits();
-        let mut planned = Vec::new();
+        let mut requests = Vec::new();
+        let mut native_jobs = Vec::new();
         let mut seen_dests = std::collections::HashSet::new();
 
         for lib in &version.libraries {
@@ -103,9 +112,13 @@ impl<'a> LibraryManager<'a> {
             };
 
             if let Some(ref artifact) = downloads.artifact {
-                if let Some(item) = Self::plan_artifact(&libs_dir, artifact, false)? {
-                    if seen_dests.insert((item.request.destination.clone(), false)) {
-                        planned.push(item);
+                if let Some(item) =
+                    Self::plan_artifact(&libs_dir, extra_local_dirs, artifact, false)?
+                {
+                    if let Some(req) = item.request {
+                        if seen_dests.insert((req.destination.clone(), false)) {
+                            requests.push(req);
+                        }
                     }
                 }
             }
@@ -114,9 +127,14 @@ impl<'a> LibraryManager<'a> {
                 if let Some(template) = natives_map.get(current_os) {
                     let classifier = template.replace("${arch}", arch_bits);
                     if let Some(native_art) = downloads.classifiers.get(&classifier) {
-                        if let Some(item) = Self::plan_artifact(&libs_dir, native_art, true)? {
-                            if seen_dests.insert((item.request.destination.clone(), true)) {
-                                planned.push(item);
+                        if let Some(item) =
+                            Self::plan_artifact(&libs_dir, extra_local_dirs, native_art, true)?
+                        {
+                            if seen_dests.insert((item.dest.clone(), true)) {
+                                native_jobs.push((item.dest, item.sha1_marker));
+                                if let Some(req) = item.request {
+                                    requests.push(req);
+                                }
                             }
                         }
                     }
@@ -124,33 +142,52 @@ impl<'a> LibraryManager<'a> {
             }
         }
 
-        Ok(planned)
+        Ok((requests, native_jobs))
     }
 
     fn plan_artifact(
         libs_dir: &Path,
+        extra_local_dirs: &[PathBuf],
         artifact: &DownloadArtifact,
-        is_native: bool,
+        _is_native: bool,
     ) -> Result<Option<PlannedLibrary>> {
         let Some(ref rel) = artifact.path else {
             return Ok(None);
         };
-        if artifact.url.trim().is_empty() {
-            return Ok(None);
-        }
-        let dest = LauncherPaths::safe_join_relative(libs_dir, rel)?;
         let sha1_marker = artifact
             .sha1
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| rel.replace(['/', '\\'], "_"));
-        let req = DownloadRequest::new(&artifact.url, dest)
+        if artifact.url.trim().is_empty() {
+            for local_dir in extra_local_dirs {
+                let candidate = LauncherPaths::safe_join_relative(local_dir, rel)?;
+                if candidate.is_file() {
+                    return Ok(Some(PlannedLibrary {
+                        dest: candidate,
+                        request: None,
+                        sha1_marker,
+                    }));
+                }
+            }
+            let cached = LauncherPaths::safe_join_relative(libs_dir, rel)?;
+            if cached.is_file() {
+                return Ok(Some(PlannedLibrary {
+                    dest: cached,
+                    request: None,
+                    sha1_marker,
+                }));
+            }
+            return Ok(None);
+        }
+        let dest = LauncherPaths::safe_join_relative(libs_dir, rel)?;
+        let req = DownloadRequest::new(&artifact.url, dest.clone())
             .with_sha1(artifact.sha1.clone())
             .with_size(artifact.size);
 
         Ok(Some(PlannedLibrary {
-            request: req,
-            is_native,
+            dest,
+            request: Some(req),
             sha1_marker,
         }))
     }

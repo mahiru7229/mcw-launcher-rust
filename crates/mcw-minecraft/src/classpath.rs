@@ -10,6 +10,17 @@ impl ClasspathBuilder {
     /// Build platform-joined classpath, deduplicating libraries by Maven `(group, artifact, classifier)`
     /// (keeping the latest entry) and appending `client_jar` at the end.
     pub fn build(version: &VersionMetadata, client_jar: &Path, libraries_dir: &Path) -> String {
+        Self::build_with_extra_dirs(version, client_jar, libraries_dir, &[])
+    }
+
+    /// Variant of [`Self::build`] that checks instance-local `extra_library_dirs` first
+    /// (used by Prism `MMC-hint: local` libraries).
+    pub fn build_with_extra_dirs(
+        version: &VersionMetadata,
+        client_jar: &Path,
+        libraries_dir: &Path,
+        extra_library_dirs: &[PathBuf],
+    ) -> String {
         let mut entries: Vec<String> = Vec::new();
         let mut key_indices: HashMap<(String, String, String), usize> = HashMap::new();
 
@@ -17,10 +28,16 @@ impl ClasspathBuilder {
             if !LibraryRules::is_allowed(&lib.rules) || lib.clientreq == Some(false) {
                 continue;
             }
-            let Some(rel_path) = Self::artifact_path(lib, libraries_dir) else {
+            let Some(rel_path) = Self::artifact_path(lib, libraries_dir, extra_library_dirs) else {
                 continue;
             };
-            let full_path = libraries_dir.join(rel_path).to_string_lossy().to_string();
+            let full_path = extra_library_dirs
+                .iter()
+                .map(|dir| dir.join(&rel_path))
+                .find(|p| p.is_file())
+                .unwrap_or_else(|| libraries_dir.join(&rel_path))
+                .to_string_lossy()
+                .to_string();
 
             if let Some(key) = Self::maven_key(&lib.name) {
                 if let Some(&idx) = key_indices.get(&key) {
@@ -58,7 +75,11 @@ impl ClasspathBuilder {
         Some((parts[0].to_string(), parts[1].to_string(), classifier))
     }
 
-    fn artifact_path(lib: &LibraryEntry, libraries_dir: &Path) -> Option<PathBuf> {
+    fn artifact_path(
+        lib: &LibraryEntry,
+        libraries_dir: &Path,
+        extra_library_dirs: &[PathBuf],
+    ) -> Option<PathBuf> {
         if let Some(ref downloads) = lib.downloads {
             if let Some(ref artifact) = downloads.artifact {
                 if let Some(ref configured) = artifact.path {
@@ -70,7 +91,9 @@ impl ClasspathBuilder {
             }
         }
         let legacy = Self::legacy_maven_path(&lib.name)?;
-        if libraries_dir.join(&legacy).is_file() {
+        if extra_library_dirs.iter().any(|d| d.join(&legacy).is_file())
+            || libraries_dir.join(&legacy).is_file()
+        {
             Some(legacy)
         } else {
             None

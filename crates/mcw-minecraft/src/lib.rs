@@ -10,6 +10,7 @@ pub mod manifest;
 pub mod modloader;
 pub mod optifine;
 pub mod preflight;
+pub mod prism_patch;
 pub mod repair;
 pub mod rules;
 pub mod screenshots;
@@ -34,6 +35,11 @@ pub use optifine::{
 };
 pub use preflight::{
     ForgePreflightIssue, ForgePreflightManager, ForgePreflightReport, LoaderDiagnosticsExporter,
+};
+pub use prism_patch::{
+    add_instance_jarmod, list_instance_jarmods, list_instance_patches, merge_jarmods,
+    remove_instance_jarmod, reorder_instance_jarmod, JarModEntry, PatchSummary, PrismPatchSet,
+    ResolvedMainJar,
 };
 pub use repair::{RepairReport, RepairService};
 pub use rules::LibraryRules;
