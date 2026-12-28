@@ -5363,6 +5363,47 @@ impl McwApp {
                                 self.save_prefs();
                             }
                             self.tournament_ram_mb = loaded.manifest.recommended_ram_mb.max(2048);
+                            let mut busy_ids: HashSet<String> = self
+                                .launch_states
+                                .iter()
+                                .filter(|(_, st)| {
+                                    matches!(
+                                        st,
+                                        LaunchState::Running { .. } | LaunchState::Preparing(_)
+                                    )
+                                })
+                                .map(|(id, _)| id.clone())
+                                .collect();
+                            if self.tournament_syncing {
+                                busy_ids.insert(loaded.manifest.effective_instance_id());
+                            }
+                            let now_unix = crate::app::platform::unix_now_secs();
+                            match TournamentService::reconcile_retired_instances(
+                                &self.paths,
+                                &loaded,
+                                &busy_ids,
+                                now_unix,
+                            ) {
+                                Ok(report) => {
+                                    if !report.auto_deleted.is_empty() {
+                                        let removed = report.auto_deleted.join(", ");
+                                        self.reload_instances();
+                                        let msg = format!(
+                                            "Auto-deleted retired tournament instance(s) after 3-day notice: {removed}."
+                                        );
+                                        self.push_global_log(format!("[INFO] {msg}"));
+                                        self.notice_banner = Some((msg, false));
+                                    }
+                                    if !loaded.from_offline_cache {
+                                        self.tournament_retired_pending = report.pending;
+                                    }
+                                }
+                                Err(err) => {
+                                    self.push_global_log(format!(
+                                        "[WARN] Tournament retirement check failed: {err}"
+                                    ));
+                                }
+                            }
                             self.tournament_manifest = Some(loaded);
                             self.tournament_manifest_error = None;
                             self.refresh_tournament_local_status_async(ctx);
@@ -5438,6 +5479,47 @@ impl McwApp {
                             Some((format!("Vanilla fallback failed: {err}"), true));
                     }
                 },
+            }
+        }
+    }
+
+    pub(crate) fn keep_retired_tournament_instance(&mut self, inst_id: &str) {
+        match TournamentService::keep_retired_instance(&self.paths, inst_id) {
+            Ok(()) => {
+                self.tournament_retired_pending
+                    .retain(|r| r.instance_id != inst_id);
+                self.reload_instances();
+                self.notice_banner = Some((
+                    "Kept instance as a normal instance (removed from tournament auto-cleanup)."
+                        .to_string(),
+                    false,
+                ));
+            }
+            Err(err) => {
+                self.notice_banner = Some((format!("Failed to keep instance: {err}"), true));
+            }
+        }
+    }
+
+    pub(crate) fn delete_retired_tournament_instance_now(&mut self, inst_id: &str) {
+        let store = InstanceStore::new(&self.paths);
+        match store.delete_instance(inst_id) {
+            Ok(()) => {
+                let _ = TournamentService::clear_retirement_entry(&self.paths, inst_id);
+                self.tournament_retired_pending
+                    .retain(|r| r.instance_id != inst_id);
+                if self.selected_instance_id.as_deref() == Some(inst_id) {
+                    self.selected_instance_id = None;
+                }
+                self.reload_instances();
+                self.notice_banner = Some((
+                    format!("Deleted retired tournament instance '{inst_id}'."),
+                    false,
+                ));
+            }
+            Err(err) => {
+                self.notice_banner =
+                    Some((format!("Failed to delete retired instance: {err}"), true));
             }
         }
     }

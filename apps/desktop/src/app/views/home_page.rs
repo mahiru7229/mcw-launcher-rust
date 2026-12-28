@@ -767,6 +767,25 @@ impl McwApp {
             self.start_sync_and_verify_security(&inst, ctx);
         }
 
+        if let Some(retired) = self
+            .tournament_retired_pending
+            .iter()
+            .find(|r| r.instance_id == inst.instance_id)
+            .cloned()
+        {
+            ui.add_space(6.0);
+            if let Some(keep) =
+                super::tournament_page::render_retired_tournament_warning_card(ui, p, &retired, busy)
+            {
+                if keep {
+                    self.keep_retired_tournament_instance(&retired.instance_id);
+                } else {
+                    self.tournament_retired_delete_confirm =
+                        Some((retired.instance_id, retired.instance_name));
+                }
+            }
+        }
+
         ui.add_space(12.0);
 
         // 2. Hero Action Bar: Play + `...` Actions menu + Quick Icon Buttons

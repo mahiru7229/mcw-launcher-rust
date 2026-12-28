@@ -50,6 +50,28 @@ impl McwApp {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
 
+                // Retired tournament instance 3-day countdown warning banners
+                let retired_list = self.tournament_retired_pending.clone();
+                let mut retired_keep_id: Option<String> = None;
+                let mut retired_delete: Option<(String, String)> = None;
+                for item in &retired_list {
+                    let busy = self.is_instance_busy(&item.instance_id);
+                    if let Some(keep) = render_retired_tournament_warning_card(ui, p, item, busy) {
+                        if keep {
+                            retired_keep_id = Some(item.instance_id.clone());
+                        } else {
+                            retired_delete =
+                                Some((item.instance_id.clone(), item.instance_name.clone()));
+                        }
+                    }
+                    ui.add_space(8.0);
+                }
+                if let Some(id) = retired_keep_id {
+                    self.keep_retired_tournament_instance(&id);
+                } else if let Some(pair) = retired_delete {
+                    self.tournament_retired_delete_confirm = Some(pair);
+                }
+
                 // Header / Hero Card
                 Frame::new()
                     .fill(p.surface)
@@ -1121,6 +1143,208 @@ impl McwApp {
             self.show_tournament_source_modal = false;
         }
     }
+
+    pub(crate) fn render_tournament_retirement_modals(&mut self, ctx: &egui::Context) {
+        let p = self.palette;
+
+        // 1. Delete-now confirmation modal
+        if let Some((inst_id, inst_name)) = self.tournament_retired_delete_confirm.clone() {
+            let notice = self.modal_notice_for("mcw_modal_tournament_retired_confirm");
+            let mut confirm_del = false;
+            let mut cancel = false;
+            let (keep_open, dismiss_notice) = super::dialogs::render_in_app_modal(
+                ctx,
+                "mcw_modal_tournament_retired_confirm",
+                "Delete Retired Tournament Instance",
+                [460.0, 215.0],
+                [360.0, 190.0],
+                p,
+                notice.as_ref(),
+                |ui| {
+                    ui.label(
+                        RichText::new(format!("Permanently delete '{inst_name}'?"))
+                            .strong()
+                            .color(p.danger),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            "This instance is no longer listed in the active tournament manifest. Deleting removes its folder, saves, mods, and configs.",
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let del_btn = Button::new(
+                            RichText::new("Delete Permanently")
+                                .color(Color32::WHITE)
+                                .strong(),
+                        )
+                        .fill(p.danger);
+                        if ui.add(del_btn).clicked() {
+                            confirm_del = true;
+                        }
+                        if ui.button(self.t("common.cancel")).clicked() {
+                            cancel = true;
+                        }
+                    });
+                },
+            );
+            if dismiss_notice {
+                self.notice_banner = None;
+            }
+            if confirm_del {
+                self.tournament_retired_delete_confirm = None;
+                self.delete_retired_tournament_instance_now(&inst_id);
+            } else if !keep_open || cancel {
+                self.tournament_retired_delete_confirm = None;
+            }
+            return;
+        }
+
+        // 2. First-detection 3-day grace period modal (only after splash finishes)
+        if !self.startup_splash_done {
+            return;
+        }
+        let Some(item) = self
+            .tournament_retired_pending
+            .iter()
+            .find(|r| !self.tournament_retired_modal_seen.contains(&r.instance_id))
+            .cloned()
+        else {
+            return;
+        };
+        let busy = self.is_instance_busy(&item.instance_id);
+        let notice = self.modal_notice_for("mcw_modal_tournament_retired");
+        let remaining = format_retirement_remaining(item.remaining_secs);
+        let mut keep_clicked = false;
+        let mut delete_clicked = false;
+        let mut later_clicked = false;
+
+        let (keep_open, dismiss_notice) = super::dialogs::render_in_app_modal(
+            ctx,
+            "mcw_modal_tournament_retired",
+            "Tournament Instance Retired",
+            [500.0, 240.0],
+            [380.0, 200.0],
+            p,
+            notice.as_ref(),
+            |ui| {
+                ui.label(
+                    RichText::new(format!("'{}' is no longer in the tournament manifest", item.instance_name))
+                        .strong()
+                        .color(p.warning),
+                );
+                ui.add_space(4.0);
+                let msg = if item.remaining_secs == 0 {
+                    "The 3-day grace period has ended. It will be auto-deleted once closed unless you keep it.".to_string()
+                } else {
+                    format!(
+                        "It will be automatically deleted in {remaining} unless you keep it as a normal instance."
+                    )
+                };
+                ui.add(egui::Label::new(msg).wrap());
+                ui.add_space(14.0);
+                ui.horizontal_wrapped(|ui| {
+                    let keep_btn = Button::new(
+                        RichText::new("Keep as Normal Instance")
+                            .color(p.accent_text)
+                            .strong(),
+                    )
+                    .fill(p.accent);
+                    if ui.add(keep_btn).clicked() {
+                        keep_clicked = true;
+                    }
+                    let del_btn = Button::new(RichText::new("Delete Now").color(p.danger))
+                        .stroke(Stroke::new(1.0_f32, p.danger));
+                    if ui
+                        .add_enabled(!busy, del_btn)
+                        .on_disabled_hover_text("Stop the instance before deleting")
+                        .clicked()
+                    {
+                        delete_clicked = true;
+                    }
+                    if ui.button("Remind Later").clicked() {
+                        later_clicked = true;
+                    }
+                });
+            },
+        );
+        if dismiss_notice {
+            self.notice_banner = None;
+        }
+        if keep_clicked {
+            self.tournament_retired_modal_seen
+                .insert(item.instance_id.clone());
+            self.keep_retired_tournament_instance(&item.instance_id);
+        } else if delete_clicked {
+            self.tournament_retired_modal_seen
+                .insert(item.instance_id.clone());
+            self.tournament_retired_delete_confirm =
+                Some((item.instance_id, item.instance_name));
+        } else if !keep_open || later_clicked {
+            self.tournament_retired_modal_seen.insert(item.instance_id);
+        }
+    }
+}
+
+pub(crate) fn render_retired_tournament_warning_card(
+    ui: &mut egui::Ui,
+    p: ThemePalette,
+    item: &RetiredTournamentInstance,
+    busy: bool,
+) -> Option<bool> {
+    let mut action = None;
+    let remaining = format_retirement_remaining(item.remaining_secs);
+    let body = if item.remaining_secs == 0 {
+        format!(
+            "Tournament instance '{}' is no longer in the manifest. Auto-deletion is pending once closed.",
+            item.instance_name
+        )
+    } else {
+        format!(
+            "Tournament instance '{}' is no longer in the manifest. Auto-deleting in {remaining}.",
+            item.instance_name
+        )
+    };
+    Frame::new()
+        .fill(with_alpha(p.warning, 26))
+        .stroke(Stroke::new(1.0_f32, p.warning))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("RETIRED TOURNAMENT")
+                        .strong()
+                        .monospace()
+                        .size(11.0)
+                        .color(p.warning),
+                );
+                ui.label(RichText::new(body).size(12.0).color(p.text));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let del_btn = Button::new(RichText::new("Delete Now").color(p.danger))
+                        .stroke(Stroke::new(1.0_f32, p.danger));
+                    if ui
+                        .add_enabled(!busy, del_btn)
+                        .on_disabled_hover_text("Stop the instance before deleting")
+                        .clicked()
+                    {
+                        action = Some(false);
+                    }
+                    let keep_btn = Button::new(
+                        RichText::new("Keep as Normal Instance")
+                            .color(p.accent_text)
+                            .strong(),
+                    )
+                    .fill(p.accent);
+                    if ui.add(keep_btn).clicked() {
+                        action = Some(true);
+                    }
+                });
+            });
+        });
+    action
 }
 
 fn is_entry_installed(entry: &TournamentContentEntry, installed: Option<&HashSet<String>>) -> bool {

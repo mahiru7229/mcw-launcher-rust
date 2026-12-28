@@ -62,10 +62,10 @@ use mcw_providers::{
     ModUpdateManager, ModpackExportMode, ModpackExportOptions, ModpackInstallOptions,
     ModpackInstaller, ModpackOptionalFile, ModpackProgressCallback, ModpackUpdateCheck,
     ModpackUpdateService, ModrinthClient, ModrinthPackRegistry, ModrinthSearchHit,
-    ModrinthSearchParams, TechnicClient, TechnicModpackSummary, TournamentContentEntry,
-    TournamentLocalStatus, TournamentManifestSource, TournamentService, TournamentSyncOptions,
-    TrackedModEntry, DEFAULT_TOURNAMENT_FALLBACK_URL, DEFAULT_TOURNAMENT_MANIFEST_URL,
-    TOURNAMENT_TAG,
+    ModrinthSearchParams, RetiredTournamentInstance, TechnicClient, TechnicModpackSummary,
+    TournamentContentEntry, TournamentLocalStatus, TournamentManifestSource, TournamentService,
+    TournamentSyncOptions, TrackedModEntry, DEFAULT_TOURNAMENT_FALLBACK_URL,
+    DEFAULT_TOURNAMENT_MANIFEST_URL, TOURNAMENT_TAG, format_retirement_remaining,
 };
 use mcw_runtime::{
     analyze_crash_cause, detect_preset, detect_total_memory_mb, find_latest_crash_report,
@@ -741,6 +741,9 @@ pub struct McwApp {
     tournament_fallback_url_draft: String,
     tournament_local_path_draft: String,
     tournament_source_error: Option<String>,
+    tournament_retired_pending: Vec<RetiredTournamentInstance>,
+    tournament_retired_modal_seen: HashSet<String>,
+    tournament_retired_delete_confirm: Option<(String, String)>,
 }
 
 impl McwApp {
@@ -1288,6 +1291,9 @@ impl McwApp {
             tournament_fallback_url_draft: String::new(),
             tournament_local_path_draft: String::new(),
             tournament_source_error: None,
+            tournament_retired_pending: Vec::new(),
+            tournament_retired_modal_seen: HashSet::new(),
+            tournament_retired_delete_confirm: None,
         };
 
         app.content_store_stats = Some(ContentStore::stats(&app.paths));
@@ -1318,6 +1324,13 @@ impl McwApp {
         }
 
         app.reload_instances();
+        if app.instances.iter().any(|i| {
+            i.tags
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(TOURNAMENT_TAG))
+        }) {
+            app.start_tournament_manifest_refresh(&cc.egui_ctx, false);
+        }
         app.nav_history.push(NavLocation {
             page: app.active_page,
             instance_id: app.selected_instance_id.clone(),
@@ -1427,6 +1440,12 @@ impl McwApp {
             || self.show_color_picker_modal
             || self.gallery_preview_url.is_some()
             || self.show_tournament_source_modal
+            || self.tournament_retired_delete_confirm.is_some()
+            || (self.startup_splash_done
+                && self
+                    .tournament_retired_pending
+                    .iter()
+                    .any(|r| !self.tournament_retired_modal_seen.contains(&r.instance_id)))
             || (self.show_junk_cleanup_modal && self.junk_scan_report.is_some())
     }
 
@@ -1486,6 +1505,15 @@ impl McwApp {
             Some("mcw_modal_color_picker")
         } else if self.show_tournament_source_modal {
             Some("mcw_modal_tournament_source")
+        } else if self.tournament_retired_delete_confirm.is_some() {
+            Some("mcw_modal_tournament_retired_confirm")
+        } else if self.startup_splash_done
+            && self
+                .tournament_retired_pending
+                .iter()
+                .any(|r| !self.tournament_retired_modal_seen.contains(&r.instance_id))
+        {
+            Some("mcw_modal_tournament_retired")
         } else if self.show_junk_cleanup_modal && self.junk_scan_report.is_some() {
             Some("mcw_modal_junk_cleanup")
         } else if self.show_first_run_wizard {
