@@ -104,7 +104,10 @@ impl<'a> VanillaLaunchPipeline<'a> {
         let mut required_java =
             JavaMajorPolicy::required_for_minecraft(&base_version_id, metadata_java_major)?;
         let loader_name = instance.mod_loader.name.to_ascii_lowercase();
-        if loader_name == "fabric" || loader_name == "quilt" {
+        if matches!(
+            loader_name.as_str(),
+            "fabric" | "quilt" | "babric" | "ornithe" | "legacyfabric"
+        ) {
             let mods_dir = self.paths.minecraft_dir(&instance.instance_id).join("mods");
             if mods_dir.is_dir() {
                 let detected =
@@ -114,7 +117,10 @@ impl<'a> VanillaLaunchPipeline<'a> {
                 required_java = required_java.max(detected);
             }
         }
-        let allow_higher = matches!(loader_name.as_str(), "vanilla" | "fabric" | "quilt");
+        let allow_higher = matches!(
+            loader_name.as_str(),
+            "vanilla" | "fabric" | "quilt" | "babric" | "ornithe" | "legacyfabric"
+        );
 
         progress.on_progress(ProgressEvent {
             stage: ProgressStage::SelectingJava,
@@ -414,8 +420,10 @@ fn sanitize_loader_version(loader_name: &str, raw_version: &str, game_version: &
             ver = ver[prefix.len()..].trim().to_string();
         }
     }
-    if matches!(canonical.as_str(), "fabric" | "quilt")
-        && ver.len() > 7
+    if matches!(
+        canonical.as_str(),
+        "fabric" | "quilt" | "babric" | "ornithe" | "legacyfabric"
+    ) && ver.len() > 7
         && ver[..7].eq_ignore_ascii_case("loader-")
     {
         ver = ver[7..].trim().to_string();

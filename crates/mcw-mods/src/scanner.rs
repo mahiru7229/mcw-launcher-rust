@@ -255,13 +255,16 @@ impl ModScanner {
 }
 
 /// Check if a mod's loader tag is compatible with an instance's active loader.
-/// Notably, Quilt supports Fabric mods (Fabric-on-Quilt).
+/// Notably, Quilt and legacy Fabric-family loaders (Babric, OrnitheMC, Legacy Fabric) load Fabric-format mods.
 pub fn is_loader_compatible(mod_loader: ModLoaderTag, instance_loader: &str) -> bool {
     let target = instance_loader.trim().to_ascii_lowercase();
     matches!(
         (mod_loader, target.as_str()),
         (ModLoaderTag::Unknown, _)
-            | (ModLoaderTag::Fabric, "fabric" | "quilt")
+            | (
+                ModLoaderTag::Fabric,
+                "fabric" | "quilt" | "babric" | "ornithe" | "legacyfabric"
+            )
             | (ModLoaderTag::Quilt, "quilt")
             | (ModLoaderTag::Forge, "forge")
             | (ModLoaderTag::NeoForge, "neoforge")

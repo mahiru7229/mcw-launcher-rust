@@ -74,8 +74,16 @@ impl ArgumentBuilder {
             for entry in &arguments.jvm {
                 jvm_args.extend(Self::resolve_entry(entry, context));
             }
-            for entry in &arguments.game {
-                game_args.extend(Self::resolve_entry(entry, context));
+            if arguments.game.is_empty() {
+                if let Some(ref legacy) = version.minecraft_arguments {
+                    for token in legacy.split_whitespace() {
+                        game_args.push(Self::substitute(token, &context.values));
+                    }
+                }
+            } else {
+                for entry in &arguments.game {
+                    game_args.extend(Self::resolve_entry(entry, context));
+                }
             }
         } else if let Some(ref legacy) = version.minecraft_arguments {
             for token in legacy.split_whitespace() {

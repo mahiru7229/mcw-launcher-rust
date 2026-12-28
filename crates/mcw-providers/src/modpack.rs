@@ -1859,6 +1859,9 @@ pub fn normalize_modloader(loader_name: &str, raw_version: &str, game_version: &
         "" | "vanilla" | "minecraft" | "none" => return ModLoader::vanilla(),
         "fabric" | "fabricloader" => "fabric",
         "quilt" | "quiltloader" => "quilt",
+        "babric" | "babricloader" => "babric",
+        "ornithe" | "ornithemc" | "ornitheloader" => "ornithe",
+        "legacyfabric" | "legacyfabricloader" => "legacyfabric",
         "forge" | "minecraftforge" => "forge",
         "neoforge" | "neoforged" | "neo" => "neoforge",
         other => other,
@@ -1876,8 +1879,10 @@ pub fn normalize_modloader(loader_name: &str, raw_version: &str, game_version: &
         }
     }
     // 2. For fabric/quilt, strip redundant `loader-` prefix (e.g. `fabric-loader-0.16.9` -> `0.16.9`)
-    if matches!(canonical, "fabric" | "quilt")
-        && ver.len() > 7
+    if matches!(
+        canonical,
+        "fabric" | "quilt" | "babric" | "ornithe" | "legacyfabric"
+    ) && ver.len() > 7
         && ver[..7].eq_ignore_ascii_case("loader-")
     {
         ver = ver[7..].trim().to_string();

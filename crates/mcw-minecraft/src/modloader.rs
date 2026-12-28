@@ -1,6 +1,7 @@
 use crate::{MinecraftError, Result};
 use mcw_models::minecraft::{
-    Arguments, DownloadArtifact, LibraryDownloads, LibraryEntry, VersionMetadata,
+    ArgumentEntry, Arguments, DownloadArtifact, LibraryDownloads, LibraryEntry, Rule,
+    VersionMetadata,
 };
 use mcw_net::DownloadClient;
 use mcw_storage::{atomic_write_text, LauncherPaths};
@@ -10,13 +11,23 @@ use std::fs;
 
 const FABRIC_META_BASE: &str = "https://meta.fabricmc.net/v2";
 const QUILT_META_BASE: &str = "https://meta.quiltmc.org/v3";
+const BABRIC_META_BASE: &str = "https://meta.babric.glass-launcher.net/v2";
+const ORNITHE_META_BASE: &str = "https://meta.ornithemc.net/v3";
+const LEGACY_FABRIC_META_BASE: &str = "https://meta.legacyfabric.net/v2";
+
 const FABRIC_MAVEN_DEFAULT: &str = "https://maven.fabricmc.net/";
 const QUILT_MAVEN_DEFAULT: &str = "https://maven.quiltmc.org/repository/release/";
+const BABRIC_MAVEN_DEFAULT: &str = "https://maven.glass-launcher.net/babric/";
+const ORNITHE_MAVEN_DEFAULT: &str = "https://maven.ornithemc.net/releases/";
+const LEGACY_FABRIC_MAVEN_DEFAULT: &str = "https://repo.legacyfabric.net/repository/legacyfabric/";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoaderKind {
     Fabric,
     Quilt,
+    Babric,
+    Ornithe,
+    LegacyFabric,
 }
 
 impl LoaderKind {
@@ -24,6 +35,9 @@ impl LoaderKind {
         match name.trim().to_ascii_lowercase().as_str() {
             "fabric" => Some(Self::Fabric),
             "quilt" => Some(Self::Quilt),
+            "babric" => Some(Self::Babric),
+            "ornithe" | "ornithemc" => Some(Self::Ornithe),
+            "legacyfabric" | "legacy-fabric" | "legacy_fabric" => Some(Self::LegacyFabric),
             _ => None,
         }
     }
@@ -32,13 +46,26 @@ impl LoaderKind {
         match self {
             Self::Fabric => "fabric",
             Self::Quilt => "quilt",
+            Self::Babric => "babric",
+            Self::Ornithe => "ornithe",
+            Self::LegacyFabric => "legacyfabric",
         }
     }
 
-    fn meta_base(&self) -> &'static str {
+    pub fn meta_base(&self) -> &'static str {
         match self {
             Self::Fabric => FABRIC_META_BASE,
             Self::Quilt => QUILT_META_BASE,
+            Self::Babric => BABRIC_META_BASE,
+            Self::Ornithe => ORNITHE_META_BASE,
+            Self::LegacyFabric => LEGACY_FABRIC_META_BASE,
+        }
+    }
+
+    pub fn loader_segment(&self) -> &'static str {
+        match self {
+            Self::Ornithe => "fabric-loader",
+            _ => "loader",
         }
     }
 
@@ -46,6 +73,9 @@ impl LoaderKind {
         match self {
             Self::Fabric => FABRIC_MAVEN_DEFAULT,
             Self::Quilt => QUILT_MAVEN_DEFAULT,
+            Self::Babric => BABRIC_MAVEN_DEFAULT,
+            Self::Ornithe => ORNITHE_MAVEN_DEFAULT,
+            Self::LegacyFabric => LEGACY_FABRIC_MAVEN_DEFAULT,
         }
     }
 }
@@ -76,6 +106,12 @@ struct MavenProfileLibrary {
     sha1: Option<String>,
     #[serde(default)]
     size: u64,
+    #[serde(default)]
+    downloads: Option<LibraryDownloads>,
+    #[serde(default)]
+    natives: Option<HashMap<String, String>>,
+    #[serde(default)]
+    rules: Vec<Rule>,
 }
 
 pub struct ModLoaderService<'a> {
@@ -93,7 +129,11 @@ impl<'a> ModLoaderService<'a> {
         kind: LoaderKind,
         game_version: &str,
     ) -> Result<Vec<LoaderVersionEntry>> {
-        let url = format!("{}/versions/loader/{game_version}", kind.meta_base());
+        let url = format!(
+            "{}/versions/{}/{game_version}",
+            kind.meta_base(),
+            kind.loader_segment()
+        );
         let raw = self.client.get_text(&url).await?;
         let arr: Vec<serde_json::Value> = serde_json::from_str(&raw)?;
 
@@ -162,8 +202,9 @@ impl<'a> ModLoaderService<'a> {
         }
 
         let url = format!(
-            "{}/versions/loader/{}/{}/profile/json",
+            "{}/versions/{}/{}/{}/profile/json",
             kind.meta_base(),
+            kind.loader_segment(),
             base.id,
             resolved_loader
         );
@@ -200,7 +241,37 @@ fn merge_loader_profile(
                 base_args.game.extend(loader_args.game.iter().cloned());
             }
             None => {
-                merged.arguments = Some(loader_args.clone());
+                let mut jvm = Vec::new();
+                let has_classpath = loader_args.jvm.iter().any(|entry| match entry {
+                    ArgumentEntry::Simple(s) => s.contains("${classpath}"),
+                    ArgumentEntry::Conditional { value, .. } => {
+                        value.as_vec().iter().any(|s| s.contains("${classpath}"))
+                    }
+                });
+                if !has_classpath {
+                    for arg in [
+                        "-Djava.library.path=${natives_directory}",
+                        "-Dminecraft.launcher.brand=${launcher_name}",
+                        "-Dminecraft.launcher.version=${launcher_version}",
+                        "-cp",
+                        "${classpath}",
+                    ] {
+                        jvm.push(ArgumentEntry::Simple(arg.to_string()));
+                    }
+                }
+                jvm.extend(loader_args.jvm.iter().cloned());
+
+                let mut game = loader_args.game.clone();
+                if game.is_empty() {
+                    if let Some(ref legacy) = base.minecraft_arguments {
+                        game.extend(
+                            legacy
+                                .split_whitespace()
+                                .map(|tok| ArgumentEntry::Simple(tok.to_string())),
+                        );
+                    }
+                }
+                merged.arguments = Some(Arguments { game, jvm });
             }
         }
     }
@@ -209,6 +280,43 @@ fn merge_loader_profile(
 }
 
 fn maven_library_to_entry(lib: &MavenProfileLibrary, default_maven: &str) -> Option<LibraryEntry> {
+    if let Some(mut downloads) = lib.downloads.clone() {
+        if let Some(ref mut artifact) = downloads.artifact {
+            let need_path = artifact
+                .path
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty);
+            if need_path {
+                artifact.path = maven_coordinate_to_path(&lib.name);
+            }
+            if artifact.url.trim().is_empty() {
+                if let Some(ref rel_path) = artifact.path {
+                    let base_url = lib
+                        .url
+                        .as_deref()
+                        .filter(|u| !u.trim().is_empty())
+                        .unwrap_or(default_maven);
+                    artifact.url = format!("{}/{}", base_url.trim_end_matches('/'), rel_path);
+                }
+            }
+            if artifact.sha1.is_none() {
+                artifact.sha1 = lib.sha1.clone();
+            }
+            if artifact.size == 0 {
+                artifact.size = lib.size;
+            }
+        }
+        return Some(LibraryEntry {
+            name: lib.name.clone(),
+            url: lib.url.clone(),
+            downloads: Some(downloads),
+            rules: lib.rules.clone(),
+            natives: lib.natives.clone(),
+            clientreq: None,
+        });
+    }
+
     let rel_path = maven_coordinate_to_path(&lib.name)?;
     let base_url = lib
         .url
@@ -229,8 +337,8 @@ fn maven_library_to_entry(lib: &MavenProfileLibrary, default_maven: &str) -> Opt
             }),
             classifiers: HashMap::new(),
         }),
-        rules: Vec::new(),
-        natives: None,
+        rules: lib.rules.clone(),
+        natives: lib.natives.clone(),
         clientreq: None,
     })
 }
@@ -299,6 +407,9 @@ mod tests {
                 url: Some("https://maven.fabricmc.net/".to_string()),
                 sha1: None,
                 size: 0,
+                downloads: None,
+                natives: None,
+                rules: Vec::new(),
             }],
         };
 
@@ -371,5 +482,157 @@ mod tests {
             "net.fabricmc.loader.impl.launch.knot.KnotClient"
         );
         assert_eq!(merged.libraries.len(), 1);
+    }
+
+    #[test]
+    fn parses_all_fabric_family_loaders_and_meta_endpoints() {
+        assert_eq!(LoaderKind::parse("babric"), Some(LoaderKind::Babric));
+        assert_eq!(LoaderKind::parse("ornithe"), Some(LoaderKind::Ornithe));
+        assert_eq!(LoaderKind::parse("ornithemc"), Some(LoaderKind::Ornithe));
+        assert_eq!(
+            LoaderKind::parse("legacy-fabric"),
+            Some(LoaderKind::LegacyFabric)
+        );
+        assert_eq!(
+            LoaderKind::parse("legacyfabric"),
+            Some(LoaderKind::LegacyFabric)
+        );
+        assert_eq!(
+            LoaderKind::Babric.meta_base(),
+            "https://meta.babric.glass-launcher.net/v2"
+        );
+        assert_eq!(
+            LoaderKind::Ornithe.meta_base(),
+            "https://meta.ornithemc.net/v3"
+        );
+        assert_eq!(LoaderKind::Ornithe.loader_segment(), "fabric-loader");
+        assert_eq!(
+            LoaderKind::LegacyFabric.meta_base(),
+            "https://meta.legacyfabric.net/v2"
+        );
+        assert_eq!(LoaderKind::LegacyFabric.loader_segment(), "loader");
+    }
+
+    #[test]
+    fn merges_babric_profile_preserving_lwjgl_natives_and_classifiers() {
+        let base = VersionMetadata {
+            id: "b1.7.3".to_string(),
+            version_type: "old_beta".to_string(),
+            main_class: "net.minecraft.launchwrapper.Launch".to_string(),
+            inherits_from: None,
+            asset_index: None,
+            assets: Some("pre-1.6".to_string()),
+            downloads: None,
+            libraries: vec![],
+            java_version: None,
+            arguments: None,
+            minecraft_arguments: Some(
+                "${auth_player_name} ${auth_session} --gameDir ${game_directory} --assetsDir ${game_assets}"
+                    .to_string(),
+            ),
+        };
+        let profile: LoaderProfileJson = serde_json::from_str(
+            r#"{
+                "id": "fabric-loader-0.20.1-b1.7.3",
+                "mainClass": "net.fabricmc.loader.impl.launch.knot.KnotClient",
+                "arguments": {
+                    "game": ["${auth_player_name}", "${auth_session}", "--gameDir", "${game_directory}", "--assetsDir", "${game_assets}"],
+                    "jvm": ["-DFabricMcEmu= net.minecraft.client.main.Main ", "-cp", "${classpath}", "-Djava.library.path=${natives_directory}"]
+                },
+                "libraries": [
+                    {
+                        "name": "babric:intermediary-upstream:b1.7.3",
+                        "url": "https://maven.glass-launcher.net/babric/"
+                    },
+                    {
+                        "name": "org.lwjgl.lwjgl:lwjgl-platform:2.9.4-babric.1",
+                        "url": "https://maven.glass-launcher.net/babric/",
+                        "natives": { "windows": "natives-windows", "linux": "natives-linux" },
+                        "downloads": {
+                            "classifiers": {
+                                "natives-windows": {
+                                    "path": "org/lwjgl/lwjgl/lwjgl-platform/2.9.4-babric.1/lwjgl-platform-2.9.4-babric.1-natives-windows.jar",
+                                    "url": "https://maven.glass-launcher.net/babric/org/lwjgl/lwjgl/lwjgl-platform/2.9.4-babric.1/lwjgl-platform-2.9.4-babric.1-natives-windows.jar",
+                                    "size": 674816,
+                                    "sha1": "e4f0bfdb3d0c436c53cac5ac1fdf61ac5e7d8f45"
+                                }
+                            }
+                        }
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let merged = merge_loader_profile(&base, &profile, LoaderKind::Babric.default_maven());
+        assert_eq!(merged.libraries.len(), 2);
+        let lwjgl = &merged.libraries[1];
+        assert!(lwjgl
+            .natives
+            .as_ref()
+            .is_some_and(|n| n.get("windows").map(String::as_str) == Some("natives-windows")));
+        assert!(lwjgl
+            .downloads
+            .as_ref()
+            .is_some_and(|d| d.classifiers.contains_key("natives-windows")));
+        let args = merged.arguments.as_ref().unwrap();
+        assert_eq!(args.game.len(), 6);
+        assert!(args.jvm.iter().any(|e| match e {
+            ArgumentEntry::Simple(s) => s == "${classpath}",
+            _ => false,
+        }));
+    }
+
+    #[test]
+    fn merges_ornithe_hybrid_arguments_with_legacy_classpath_and_game_args() {
+        let base = VersionMetadata {
+            id: "b1.7.3".to_string(),
+            version_type: "old_beta".to_string(),
+            main_class: "net.minecraft.launchwrapper.Launch".to_string(),
+            inherits_from: None,
+            asset_index: None,
+            assets: Some("pre-1.6".to_string()),
+            downloads: None,
+            libraries: vec![],
+            java_version: None,
+            arguments: None,
+            minecraft_arguments: Some(
+                "${auth_player_name} ${auth_session} --gameDir ${game_directory} --assetsDir ${game_assets}"
+                    .to_string(),
+            ),
+        };
+        let profile: LoaderProfileJson = serde_json::from_str(
+            r#"{
+                "id": "fabric-loader-0.20.1-b1.7.3-ornithe-gen2",
+                "mainClass": "net.fabricmc.loader.impl.launch.knot.KnotClient",
+                "arguments": {
+                    "jvm": ["-Dfabric.fixPackageAccess=true", "-Dfabric.gameVersion=b1.7.3"],
+                    "game": []
+                },
+                "libraries": [
+                    {
+                        "name": "net.ornithemc:calamus-intermediary-gen2:b1.7.3",
+                        "url": "https://maven.ornithemc.net/releases/"
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let merged = merge_loader_profile(&base, &profile, LoaderKind::Ornithe.default_maven());
+        let args = merged.arguments.as_ref().unwrap();
+        let jvm_strs: Vec<&str> = args
+            .jvm
+            .iter()
+            .filter_map(|e| match e {
+                ArgumentEntry::Simple(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(jvm_strs.contains(&"-cp"));
+        assert!(jvm_strs.contains(&"${classpath}"));
+        assert!(jvm_strs.contains(&"-Djava.library.path=${natives_directory}"));
+        assert!(jvm_strs.contains(&"-Dfabric.fixPackageAccess=true"));
+        assert_eq!(args.game.len(), 6);
     }
 }
