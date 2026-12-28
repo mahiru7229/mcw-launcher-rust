@@ -250,6 +250,25 @@ impl McwApp {
                         }
                         ui.close_menu();
                     }
+                    if ui.button("Add JarMod (.jar/.zip)...").clicked() {
+                        if let Some(chosen) = pick_file_dialog(
+                            "Add JarMod",
+                            "JarMod (*.jar;*.zip)|*.jar;*.zip|All Files (*.*)|*.*",
+                        ) {
+                            match add_instance_jarmod(&inst_dir, &chosen) {
+                                Ok(name) => {
+                                    self.cached_jarmods_for.clear();
+                                    self.notice_banner =
+                                        Some((format!("Added JarMod '{name}'."), false));
+                                }
+                                Err(e) => {
+                                    self.notice_banner =
+                                        Some((format!("Failed to add JarMod: {e}"), true));
+                                }
+                            }
+                        }
+                        ui.close_menu();
+                    }
                     ui.separator();
                     if ui.button("Open mods/ Folder").clicked() {
                         let _ = std::fs::create_dir_all(&mods_dir);
@@ -257,6 +276,7 @@ impl McwApp {
                         ui.close_menu();
                     }
                     if ui.button("Refresh Local").clicked() {
+                        self.cached_jarmods_for.clear();
                         self.load_mods_async(&inst.instance_id, ctx, true);
                         ui.close_menu();
                     }
@@ -307,6 +327,194 @@ impl McwApp {
         }
         if open_compat_repair {
             self.open_repair_center(&inst.instance_id, ctx);
+        }
+
+        if self.cached_jarmods_for != inst.instance_id {
+            self.cached_patches = list_instance_patches(&inst_dir);
+            self.cached_jarmods = list_instance_jarmods(&inst_dir);
+            self.cached_jarmods_for = inst.instance_id.clone();
+        }
+        let is_legacy_inst = matches!(
+            inst.mod_loader.name.to_ascii_lowercase().as_str(),
+            "babric" | "ornithe" | "legacyfabric"
+        ) || inst.version_id.starts_with("b1.")
+            || inst.version_id.starts_with("a1.")
+            || inst.version_id.starts_with("c0.")
+            || inst.version_id.starts_with("rd-");
+        if !self.cached_patches.is_empty() || !self.cached_jarmods.is_empty() || is_legacy_inst {
+            let busy = self.is_instance_busy(&inst.instance_id);
+            let default_open = !self.cached_patches.is_empty() || !self.cached_jarmods.is_empty();
+            ui.add_space(4.0);
+            Frame::new()
+                .fill(p.surface)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let hdr = format!(
+                        "Patches ({}) & JarMods ({})",
+                        self.cached_patches.len(),
+                        self.cached_jarmods.len()
+                    );
+                    egui::CollapsingHeader::new(RichText::new(hdr).strong().color(p.text))
+                        .id_salt(("jarmods_patches_hdr", &inst.instance_id))
+                        .default_open(default_open)
+                        .show(ui, |ui| {
+                            if !self.cached_patches.is_empty() {
+                                ui.label(
+                                    RichText::new("Prism Patches (from mmc-pack.json / patches/):")
+                                        .size(11.0)
+                                        .color(p.text_muted),
+                                );
+                                for patch in &self.cached_patches {
+                                    let mark = if patch.has_patch_file { "patch" } else { "meta" };
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "• {}  {}  [{}]",
+                                            patch.name, patch.version, mark
+                                        ))
+                                        .size(11.5)
+                                        .monospace()
+                                        .color(p.text),
+                                    );
+                                }
+                                ui.add_space(4.0);
+                            }
+
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .add_enabled(!busy, Button::new("+ Add JarMod (.jar/.zip)"))
+                                    .clicked()
+                                {
+                                    if let Some(chosen) = pick_file_dialog(
+                                        "Add JarMod",
+                                        "JarMod (*.jar;*.zip)|*.jar;*.zip|All Files (*.*)|*.*",
+                                    ) {
+                                        match add_instance_jarmod(&inst_dir, &chosen) {
+                                            Ok(name) => {
+                                                self.cached_jarmods_for.clear();
+                                                self.notice_banner = Some((
+                                                    format!("Added JarMod '{name}'."),
+                                                    false,
+                                                ));
+                                            }
+                                            Err(e) => {
+                                                self.notice_banner = Some((
+                                                    format!("Failed to add JarMod: {e}"),
+                                                    true,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                                if ui.button("Open jarmods/ Folder").clicked() {
+                                    let jm_dir = inst_dir.join("jarmods");
+                                    let _ = std::fs::create_dir_all(&jm_dir);
+                                    open_external(&jm_dir.display().to_string());
+                                }
+                            });
+
+                            if self.cached_jarmods.is_empty() {
+                                ui.label(
+                                    RichText::new("No JarMods configured. Order matters: lower entries override earlier ones.")
+                                        .size(11.0)
+                                        .color(p.text_muted),
+                                );
+                            } else {
+                                let jarmods_snapshot = self.cached_jarmods.clone();
+                                let mut pending_confirm = self.pending_inline_confirm.clone();
+                                let mut move_req: Option<(usize, isize)> = None;
+                                let mut remove_req: Option<String> = None;
+                                for (idx, jm) in jarmods_snapshot.iter().enumerate() {
+                                    let key = format!("jarmod:{}:{}", inst.instance_id, jm.filename);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}. {} ({:.1} KB)",
+                                                idx + 1,
+                                                jm.filename,
+                                                jm.size_bytes as f64 / 1024.0
+                                            ))
+                                            .size(11.5)
+                                            .color(p.text),
+                                        );
+                                        if ui
+                                            .add_enabled(!busy && idx > 0, Button::new("↑").small())
+                                            .on_hover_text("Move up")
+                                            .clicked()
+                                        {
+                                            move_req = Some((idx, -1));
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                !busy && idx + 1 < jarmods_snapshot.len(),
+                                                Button::new("↓").small(),
+                                            )
+                                            .on_hover_text("Move down")
+                                            .clicked()
+                                        {
+                                            move_req = Some((idx, 1));
+                                        }
+                                        if pending_confirm.as_deref() == Some(key.as_str()) {
+                                            if ui
+                                                .add(
+                                                    Button::new(
+                                                        RichText::new("Confirm")
+                                                            .color(Color32::WHITE),
+                                                    )
+                                                    .fill(p.danger)
+                                                    .small(),
+                                                )
+                                                .clicked()
+                                            {
+                                                remove_req = Some(jm.filename.clone());
+                                                pending_confirm = None;
+                                            }
+                                            if ui.add(Button::new("Cancel").small()).clicked() {
+                                                pending_confirm = None;
+                                            }
+                                        } else if ui
+                                            .add_enabled(!busy, Button::new("Remove").small())
+                                            .clicked()
+                                        {
+                                            pending_confirm = Some(key);
+                                        }
+                                    });
+                                }
+                                self.pending_inline_confirm = pending_confirm;
+                                if let Some((idx, delta)) = move_req {
+                                    if let Err(e) =
+                                        reorder_instance_jarmod(&inst_dir, idx, delta)
+                                    {
+                                        self.notice_banner = Some((
+                                            format!("Failed to reorder JarMod: {e}"),
+                                            true,
+                                        ));
+                                    } else {
+                                        self.cached_jarmods_for.clear();
+                                    }
+                                }
+                                if let Some(fname) = remove_req {
+                                    match remove_instance_jarmod(&inst_dir, &fname) {
+                                        Ok(()) => {
+                                            self.cached_jarmods_for.clear();
+                                            self.notice_banner = Some((
+                                                format!("Removed JarMod '{fname}'."),
+                                                false,
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            self.notice_banner = Some((
+                                                format!("Failed to remove JarMod: {e}"),
+                                                true,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                });
         }
         ui.add_space(6.0);
 
@@ -2329,8 +2537,11 @@ impl McwApp {
                         ui.set_width(ui.available_width());
                         ui.label(RichText::new("Target Minecraft & Mod Loader").strong());
                         ui.add_space(6.0);
-                        let is_vanilla = self.edit_runtime_loader.eq_ignore_ascii_case("vanilla");
-                        if !is_vanilla {
+                        let supports_non_release = matches!(
+                            self.edit_runtime_loader.to_ascii_lowercase().as_str(),
+                            "vanilla" | "babric" | "ornithe" | "legacyfabric"
+                        );
+                        if !supports_non_release {
                             self.edit_runtime_show_snapshots = false;
                         }
                         ui.horizontal_wrapped(|ui| {
@@ -2342,7 +2553,8 @@ impl McwApp {
                                     for (vid, vtype) in &self.available_versions {
                                         let is_release = vtype == "release";
                                         if !is_release
-                                            && !(is_vanilla && self.edit_runtime_show_snapshots)
+                                            && !(supports_non_release
+                                                && self.edit_runtime_show_snapshots)
                                         {
                                             continue;
                                         }
@@ -2365,7 +2577,16 @@ impl McwApp {
                                 .selected_text(&loader_disp)
                                 .width(120.0)
                                 .show_ui(ui, |ui| {
-                                    for l in ["vanilla", "fabric", "quilt", "forge", "neoforge"] {
+                                    for l in [
+                                        "vanilla",
+                                        "fabric",
+                                        "quilt",
+                                        "babric",
+                                        "ornithe",
+                                        "legacyfabric",
+                                        "forge",
+                                        "neoforge",
+                                    ] {
                                         ui.selectable_value(
                                             &mut self.edit_runtime_loader,
                                             l.to_string(),
@@ -2373,10 +2594,10 @@ impl McwApp {
                                         );
                                     }
                                 });
-                            if self.edit_runtime_loader.eq_ignore_ascii_case("vanilla") {
+                            if supports_non_release {
                                 ui.checkbox(
                                     &mut self.edit_runtime_show_snapshots,
-                                    "Show Snapshots",
+                                    "Show Snapshots / Beta",
                                 );
                             }
                             if ui.button("Apply Version / Loader").clicked() {

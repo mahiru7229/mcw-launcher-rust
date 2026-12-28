@@ -34,13 +34,15 @@ use mcw_auth::{
     MinecraftCape, OfflineAuth, StoredAccount,
 };
 use mcw_minecraft::{
-    classify_minecraft2shell_version, is_minecraft2shell_affected_version, is_quick_play_supported,
-    ForgePreflightManager, FreetypeLibraryStatus, InstanceSecurityAssessment,
-    LanAgentTargetResolver, LibrarySyncOutcome, LoaderDiagnosticsExporter, Minecraft2ShellScope,
-    MojangLibrarySync, OptiFineManager, OptiFineState, RepairService, ResolvedSecurityPolicy,
-    SavedServer, ScreenshotInfo, ScreenshotManager, SecurityManager, SecurityPolicyService,
-    SecurityStatus, ServerManager, VanillaLaunchPipeline, VersionManifestService,
-    WorldDataPackInfo, WorldInfo, WorldManager, REMOTE_SECURITY_POLICY_URL,
+    add_instance_jarmod, classify_minecraft2shell_version, is_minecraft2shell_affected_version,
+    is_quick_play_supported, list_instance_jarmods, list_instance_patches, remove_instance_jarmod,
+    reorder_instance_jarmod, ForgePreflightManager, FreetypeLibraryStatus,
+    InstanceSecurityAssessment, JarModEntry, LanAgentTargetResolver, LibrarySyncOutcome,
+    LoaderDiagnosticsExporter, Minecraft2ShellScope, MojangLibrarySync, OptiFineManager,
+    OptiFineState, PatchSummary, RepairService, ResolvedSecurityPolicy, SavedServer,
+    ScreenshotInfo, ScreenshotManager, SecurityManager, SecurityPolicyService, SecurityStatus,
+    ServerManager, VanillaLaunchPipeline, VersionManifestService, WorldDataPackInfo, WorldInfo,
+    WorldManager, REMOTE_SECURITY_POLICY_URL,
 };
 use mcw_models::account::AccountSource;
 use mcw_models::instance::{Instance, InstanceSettings, ModLoader};
@@ -381,6 +383,9 @@ pub struct McwApp {
     offline_username_input: String,
     pending_remove_account_uuid: Option<String>,
     pending_inline_confirm: Option<String>,
+    cached_jarmods_for: String,
+    cached_patches: Vec<PatchSummary>,
+    cached_jarmods: Vec<JarModEntry>,
     content_pack_search: String,
     ms_login_in_progress: bool,
     ms_login_mode: Option<&'static str>,
@@ -979,6 +984,9 @@ impl McwApp {
             offline_username_input: String::new(),
             pending_remove_account_uuid: None,
             pending_inline_confirm: None,
+            cached_jarmods_for: String::new(),
+            cached_patches: Vec::new(),
+            cached_jarmods: Vec::new(),
             content_pack_search: String::new(),
             ms_login_in_progress: false,
             ms_login_mode: None,

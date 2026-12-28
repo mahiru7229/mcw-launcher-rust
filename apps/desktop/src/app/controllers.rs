@@ -383,7 +383,11 @@ impl McwApp {
             }
             self.edit_runtime_version = inst.version_id.clone();
             self.edit_runtime_loader = inst.mod_loader.name.to_ascii_lowercase();
-            self.edit_runtime_show_snapshots = inst.mod_loader.is_vanilla()
+            let supports_non_release = matches!(
+                self.edit_runtime_loader.as_str(),
+                "vanilla" | "babric" | "ornithe" | "legacyfabric"
+            );
+            self.edit_runtime_show_snapshots = supports_non_release
                 && self
                     .available_versions
                     .iter()

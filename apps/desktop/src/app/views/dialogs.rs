@@ -335,13 +335,28 @@ impl McwApp {
                                         .selected_text(&create_loader_disp)
                                         .width(200.0)
                                         .show_ui(ui, |ui| {
-                                            for loader in
-                                                ["vanilla", "fabric", "quilt", "forge", "neoforge"]
-                                            {
+                                            for loader in [
+                                                "vanilla",
+                                                "fabric",
+                                                "quilt",
+                                                "babric",
+                                                "ornithe",
+                                                "legacyfabric",
+                                                "forge",
+                                                "neoforge",
+                                            ] {
+                                                let item_label = match loader {
+                                                    "babric" => "Babric (Beta 1.7.3)".to_string(),
+                                                    "ornithe" => "OrnitheMC (Legacy)".to_string(),
+                                                    "legacyfabric" => {
+                                                        "Legacy Fabric (1.3-1.13)".to_string()
+                                                    }
+                                                    _ => display_loader_name(loader),
+                                                };
                                                 ui.selectable_value(
                                                     &mut self.create_loader,
                                                     loader.to_string(),
-                                                    display_loader_name(loader),
+                                                    item_label,
                                                 );
                                             }
                                         });
