@@ -641,8 +641,10 @@ impl ModpackInstaller {
             );
         }
 
-        let (pack_json, cfg_parsed, icon_bytes): (
+        let (pack_json, pack_raw, patch_uids, cfg_parsed, icon_bytes): (
             Option<serde_json::Value>,
+            Option<Vec<u8>>,
+            HashSet<String>,
             PrismInstanceCfg,
             Option<Vec<u8>>,
         ) = {
@@ -651,10 +653,29 @@ impl ModpackInstaller {
                 .map_err(|e| ProviderError::Io(io::Error::other(e.to_string())))?;
 
             let pack_name = format!("{prefix}mmc-pack.json");
-            let pack_json = match archive.by_name(&pack_name) {
-                Ok(entry) => serde_json::from_reader(entry).ok(),
-                Err(_) => None,
+            let (pack_json, pack_raw) = match archive.by_name(&pack_name) {
+                Ok(mut entry) => {
+                    let mut buf = Vec::new();
+                    let _ = io::Read::read_to_end(&mut entry, &mut buf);
+                    let parsed = serde_json::from_slice(&buf).ok();
+                    let raw = (!buf.is_empty()).then_some(buf);
+                    (parsed, raw)
+                }
+                Err(_) => (None, None),
             };
+
+            let patch_prefix = format!("{prefix}patches/");
+            let mut patch_uids = HashSet::new();
+            for raw_name in archive.file_names() {
+                let norm = raw_name.replace('\\', "/");
+                if let Some(rel) = norm.strip_prefix(&patch_prefix) {
+                    if let Some(stem) = rel.strip_suffix(".json") {
+                        if !stem.is_empty() && !stem.contains('/') {
+                            patch_uids.insert(stem.to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
 
             let cfg_name = format!("{prefix}instance.cfg");
             let cfg_parsed = match archive.by_name(&cfg_name) {
@@ -681,7 +702,7 @@ impl ModpackInstaller {
                 }
             }
 
-            (pack_json, cfg_parsed, icon_bytes)
+            (pack_json, pack_raw, patch_uids, cfg_parsed, icon_bytes)
         };
 
         let mut game_version = cfg_parsed
@@ -691,6 +712,9 @@ impl ModpackInstaller {
         let mut loader = ModLoader::vanilla();
         if let Some(ref pj) = pack_json {
             if let Some(components) = pj.get("components").and_then(|v| v.as_array()) {
+                let mut has_babric = false;
+                let mut has_ornithe = false;
+                let mut has_legacyfabric = false;
                 for comp in components {
                     if comp
                         .get("disabled")
@@ -700,6 +724,16 @@ impl ModpackInstaller {
                         continue;
                     }
                     let uid = comp.get("uid").and_then(|v| v.as_str()).unwrap_or("");
+                    let uid_low = uid.to_ascii_lowercase();
+                    if uid_low.contains("babric") {
+                        has_babric = true;
+                    }
+                    if uid_low.contains("ornithe") {
+                        has_ornithe = true;
+                    }
+                    if uid_low.contains("legacyfabric") {
+                        has_legacyfabric = true;
+                    }
                     let ver = comp
                         .get("version")
                         .and_then(|v| v.as_str())
@@ -718,20 +752,48 @@ impl ModpackInstaller {
                         continue;
                     }
                     let uid = comp.get("uid").and_then(|v| v.as_str()).unwrap_or("");
+                    let uid_low = uid.to_ascii_lowercase();
                     let ver = comp
                         .get("version")
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .trim();
                     let mapped = match uid {
-                        "net.fabricmc.fabric-loader" => Some("fabric"),
+                        "net.fabricmc.fabric-loader" => {
+                            if has_babric {
+                                Some("babric")
+                            } else if has_ornithe {
+                                Some("ornithe")
+                            } else if has_legacyfabric {
+                                Some("legacyfabric")
+                            } else {
+                                Some("fabric")
+                            }
+                        }
                         "org.quiltmc.quilt-loader" => Some("quilt"),
                         "net.neoforged" => Some("neoforge"),
                         "net.minecraftforge" => Some("forge"),
+                        _ if uid_low.contains("babric")
+                            && (uid_low.contains("loader") || uid_low == "babric") =>
+                        {
+                            Some("babric")
+                        }
+                        _ if uid_low.contains("ornithe") && uid_low.contains("loader") => {
+                            Some("ornithe")
+                        }
+                        _ if uid_low.contains("legacyfabric") && uid_low.contains("loader") => {
+                            Some("legacyfabric")
+                        }
                         _ => None,
                     };
                     if let Some(kind) = mapped {
-                        loader = normalize_modloader(kind, ver, &game_version);
+                        // If the archive ships a local patch file for this loader UID, keep Vanilla so
+                        // OneSixPatch applies the bundled patch directly without querying remote Meta.
+                        if patch_uids.contains(&uid_low) {
+                            loader = ModLoader::vanilla();
+                        } else {
+                            loader = normalize_modloader(kind, ver, &game_version);
+                        }
                         break;
                     }
                 }
@@ -796,6 +858,7 @@ impl ModpackInstaller {
                 store.set_instance_icon_bytes_with_origin(&inst.instance_id, &bytes, "embedded");
         }
 
+        let inst_dir = paths.instance_dir(&inst.instance_id);
         let mc_dir = paths.minecraft_dir(&inst.instance_id);
         fs::create_dir_all(&mc_dir)?;
         if let Some(ref cb) = on_progress {
@@ -805,9 +868,30 @@ impl ModpackInstaller {
                 "Extracting Prism/MultiMC instance files...".to_string(),
             );
         }
+        if let Some(raw_pack) = pack_raw {
+            let _ = fs::write(inst_dir.join("mmc-pack.json"), raw_pack);
+        }
+        let p_patches = format!("{prefix}patches/");
+        let p_jarmods = format!("{prefix}jarmods/");
+        let p_libs = format!("{prefix}libraries/");
+        let extracted_patches =
+            extract_overrides(archive_path, &[&p_patches], &inst_dir.join("patches"))?;
+        let extracted_jarmods =
+            extract_overrides(archive_path, &[&p_jarmods], &inst_dir.join("jarmods"))?;
+        let extracted_libs =
+            extract_overrides(archive_path, &[&p_libs], &inst_dir.join("libraries"))?;
+        if extracted_patches > 0 || extracted_jarmods > 0 {
+            inst_settings.disable_mod_repair_and_updates = Some(true);
+            inst_settings.disable_launch_checking = Some(true);
+            let _ = store.save_settings(&inst.instance_id, &inst_settings);
+        }
+
         let p_dot = format!("{prefix}.minecraft/");
         let p_plain = format!("{prefix}minecraft/");
-        let extracted = extract_overrides(archive_path, &[&p_dot, &p_plain], &mc_dir)?;
+        let extracted = extract_overrides(archive_path, &[&p_dot, &p_plain], &mc_dir)?
+            + extracted_patches
+            + extracted_jarmods
+            + extracted_libs;
         if let Some(ref cb) = on_progress {
             cb(1, 1, "Prism/MultiMC instance imported.".to_string());
         }
@@ -2638,5 +2722,103 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn imports_bta_prism_zip_preserving_patches_jarmods_and_local_libraries() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = LauncherPaths::portable(dir.path().join("mcw"));
+        paths.initialize().unwrap();
+
+        let zip_path = dir.path().join("BTA-7.2_01.zip");
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for (name, data) in [
+                (
+                    "BTA-7.2_01/instance.cfg",
+                    b"name=Better Than Adventure 7.2\nIntendedVersion=b1.7.3\n".as_slice(),
+                ),
+                (
+                    "BTA-7.2_01/mmc-pack.json",
+                    br#"{"components":[{"uid":"net.minecraft","version":"b1.7.3"}]}"#.as_slice(),
+                ),
+                (
+                    "BTA-7.2_01/patches/net.minecraft.json",
+                    br#"{"uid":"net.minecraft","version":"b1.7.3"}"#.as_slice(),
+                ),
+                ("BTA-7.2_01/jarmods/bta-fix.jar", b"jarmod".as_slice()),
+                ("BTA-7.2_01/libraries/custom-lib.jar", b"lib".as_slice()),
+                ("BTA-7.2_01/.minecraft/options.txt", b"sound:1.0".as_slice()),
+            ] {
+                writer.start_file(name, opts).unwrap();
+                io::Write::write_all(&mut writer, data).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        assert_eq!(
+            inspect_archive_name(&zip_path).as_deref(),
+            Some("Better Than Adventure 7.2")
+        );
+        let dl = DownloadClient::new().unwrap();
+        let report = ModpackInstaller::install_from_archive(&paths, &zip_path, None, &dl, None)
+            .await
+            .unwrap();
+        assert_eq!(report.game_version, "b1.7.3");
+        assert!(report.loader.is_vanilla());
+
+        let inst_dir = paths.instance_dir(&report.instance_id);
+        assert!(inst_dir.join("mmc-pack.json").is_file());
+        assert!(inst_dir.join("patches/net.minecraft.json").is_file());
+        assert!(inst_dir.join("jarmods/bta-fix.jar").is_file());
+        assert!(inst_dir.join("libraries/custom-lib.jar").is_file());
+        assert!(paths
+            .minecraft_dir(&report.instance_id)
+            .join("options.txt")
+            .is_file());
+
+        let settings = InstanceStore::new(&paths)
+            .load_settings(&report.instance_id)
+            .unwrap();
+        assert_eq!(settings.disable_mod_repair_and_updates, Some(true));
+        assert_eq!(settings.disable_launch_checking, Some(true));
+    }
+
+    #[tokio::test]
+    async fn detects_babric_loader_from_prism_mmc_pack() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = LauncherPaths::portable(dir.path().join("mcw"));
+        paths.initialize().unwrap();
+
+        let zip_path = dir.path().join("babric-pack.zip");
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for (name, data) in [
+                ("instance.cfg", b"name=Beta Babric\n".as_slice()),
+                (
+                    "mmc-pack.json",
+                    br#"{"components":[{"uid":"net.minecraft","version":"b1.7.3"},{"uid":"babric.intermediary","version":"b1.7.3"},{"uid":"net.fabricmc.fabric-loader","version":"0.16.10"}]}"#.as_slice(),
+                ),
+                (".minecraft/options.txt", b"fov:0.0".as_slice()),
+            ] {
+                writer.start_file(name, opts).unwrap();
+                io::Write::write_all(&mut writer, data).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let dl = DownloadClient::new().unwrap();
+        let report = ModpackInstaller::install_from_archive(&paths, &zip_path, None, &dl, None)
+            .await
+            .unwrap();
+        assert_eq!(report.game_version, "b1.7.3");
+        assert_eq!(report.loader.name, "babric");
+        assert_eq!(report.loader.version, "0.16.10");
     }
 }
