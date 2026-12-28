@@ -120,6 +120,11 @@ impl McwApp {
                 "Cached Minecraft versions & manifests",
             ),
             (
+                AppPage::Tournament,
+                self.t("navigation.tournament").to_string(),
+                "Tournament client sync & MCC HUD settings",
+            ),
+            (
                 AppPage::Logs,
                 self.t("navigation.logs").to_string(),
                 "Global launcher & instance logs",
@@ -463,6 +468,10 @@ impl McwApp {
             self.quick_search_open_since = None;
             match action {
                 QuickAction::SelectInstance(id) => {
+                    if self.prefs.home_view_mode != "workspace" {
+                        self.prefs.home_view_mode = "workspace".to_string();
+                        self.save_prefs();
+                    }
                     self.active_page = AppPage::Home;
                     self.request_instance_switch(id, ctx);
                     self.record_nav_location();

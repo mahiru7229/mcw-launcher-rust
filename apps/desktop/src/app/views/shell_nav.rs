@@ -16,7 +16,6 @@ enum NavTarget {
     Versions,
     Tournament,
     Logs,
-    Changelog,
 }
 
 fn with_alpha(c: Color32, a: u8) -> Color32 {
@@ -179,15 +178,15 @@ impl McwApp {
                 self.t("navigation.tournament").to_string(),
             ),
             (NavTarget::Logs, logs_lbl),
-            (NavTarget::Changelog, "Changelog".to_string()),
         ];
         let mut clicked: Option<NavTarget> = None;
         let mut go_back = false;
         let mut go_forward = false;
         let mut open_accounts = false;
+        let mut open_skins = false;
         let mut switch_to_uuid: Option<String> = None;
-        let mut open_about = false;
         let mut check_connectivity = false;
+        let compact_top = ctx.screen_rect().width() < 1180.0;
 
         egui::TopBottomPanel::top("mcw_top_bar")
             .exact_height(TOP_BAR_H)
@@ -270,9 +269,6 @@ impl McwApp {
                                             self.active_page == AppPage::Tournament
                                         }
                                         NavTarget::Logs => self.active_page == AppPage::Logs,
-                                        NavTarget::Changelog => {
-                                            self.active_page == AppPage::Changelog
-                                        }
                                     };
                                     if self.nav_pill(ui, label, active).clicked() {
                                         clicked = Some(*target);
@@ -281,58 +277,43 @@ impl McwApp {
                             });
                         });
 
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(format!("v{}", mcw_models::APP_VERSION))
-                            .monospace()
-                            .size(11.0)
-                            .color(p.text_muted),
-                    );
-                    ui.add_space(6.0);
-                    let (conn_lbl, conn_fill, conn_fg, conn_tip) = if self.connectivity_checking {
-                        (
-                            "Checking...",
-                            p.elevated,
-                            p.text_muted,
-                            "Checking internet reachability. Please wait...",
-                        )
-                    } else {
-                        match self.connectivity_status {
-                            ConnectivityStatus::Offline => (
+                    if self.connectivity_checking
+                        || self.connectivity_status == ConnectivityStatus::Offline
+                    {
+                        ui.add_space(6.0);
+                        let (conn_lbl, conn_fill, conn_fg, conn_tip) = if self.connectivity_checking
+                        {
+                            (
+                                "Checking...",
+                                p.elevated,
+                                p.text_muted,
+                                "Checking internet reachability. Please wait...",
+                            )
+                        } else {
+                            (
                                 "Offline",
                                 p.warning,
                                 Color32::BLACK,
                                 "No internet reachability detected. Click to re-check.",
-                            ),
-                            ConnectivityStatus::Online => (
-                                "Online",
-                                p.accent.gamma_multiply(0.22),
-                                p.accent,
-                                "Internet reachable. Click to re-check.",
-                            ),
-                            ConnectivityStatus::Unknown => (
-                                "Checking...",
-                                p.elevated,
-                                p.text_muted,
-                                "Connectivity not verified yet. Click to check.",
-                            ),
+                            )
+                        };
+                        let conn_btn =
+                            Button::new(RichText::new(conn_lbl).size(10.5).strong().color(conn_fg))
+                                .fill(conn_fill)
+                                .corner_radius(CornerRadius::same(10));
+                        if ui
+                            .add_enabled(!self.connectivity_checking, conn_btn)
+                            .on_hover_text(conn_tip)
+                            .clicked()
+                        {
+                            check_connectivity = true;
                         }
-                    };
-                    let conn_btn =
-                        Button::new(RichText::new(conn_lbl).size(10.5).strong().color(conn_fg))
-                            .fill(conn_fill)
-                            .corner_radius(CornerRadius::same(10));
-                    if ui
-                        .add_enabled(!self.connectivity_checking, conn_btn)
-                        .on_hover_text(conn_tip)
-                        .clicked()
-                    {
-                        check_connectivity = true;
                     }
                     if mcw_updater::UPDATES_ENABLED {
                         if let Some(ref upd) = self.last_update_check {
                             if upd.update_available {
                                 if let Some(ref latest) = upd.latest {
+                                    ui.add_space(6.0);
                                     let badge_btn = Button::new(
                                         RichText::new(format!("Update v{}", latest.version))
                                             .size(11.0)
@@ -357,7 +338,7 @@ impl McwApp {
                                 AccountSource::Offline => "Offline",
                             };
                             let chip_text = format!("{} ({kind})", acc.username);
-                            let cw = auto_combo_width(ui, &chip_text, 128.0, 220.0);
+                            let cw = auto_combo_width(ui, &chip_text, 116.0, 170.0);
                             egui::ComboBox::from_id_salt("top_bar_account_switcher")
                                 .selected_text(&chip_text)
                                 .width(cw)
@@ -375,6 +356,9 @@ impl McwApp {
                                         }
                                     }
                                     ui.separator();
+                                    if ui.selectable_label(false, "Skins & Capes...").clicked() {
+                                        open_skins = true;
+                                    }
                                     if ui.selectable_label(false, "Manage Accounts...").clicked() {
                                         open_accounts = true;
                                     }
@@ -396,10 +380,14 @@ impl McwApp {
                         }
                         ui.add_space(6.0);
 
-                        // Compact Horizon-style Quick Search (Ctrl+K) trigger pill
+                        // Compact Horizon-style Quick Search (Ctrl+K) trigger pill / icon
                         let search_lbl = self.t("common.search").to_string();
-                        let (qs_rect, qs_resp) =
-                            ui.allocate_exact_size(Vec2::new(168.0, 34.0), egui::Sense::click());
+                        let qs_size = if compact_top {
+                            Vec2::splat(34.0)
+                        } else {
+                            Vec2::new(148.0, 34.0)
+                        };
+                        let (qs_rect, qs_resp) = ui.allocate_exact_size(qs_size, Sense::click());
                         if ui.is_rect_visible(qs_rect) {
                             let painter = ui.painter();
                             let border_col = if self.show_quick_search || qs_resp.hovered() {
@@ -414,8 +402,11 @@ impl McwApp {
                                 Stroke::new(1.0_f32, border_col),
                                 egui::StrokeKind::Inside,
                             );
-                            // Vector magnifying glass icon
-                            let icon_c = egui::pos2(qs_rect.min.x + 17.0, qs_rect.center().y - 1.0);
+                            let icon_c = if compact_top {
+                                egui::pos2(qs_rect.center().x - 1.0, qs_rect.center().y - 1.0)
+                            } else {
+                                egui::pos2(qs_rect.min.x + 17.0, qs_rect.center().y - 1.0)
+                            };
                             let icon_col = if qs_resp.hovered() {
                                 p.text
                             } else {
@@ -426,47 +417,44 @@ impl McwApp {
                                 [icon_c + Vec2::new(3.2, 3.2), icon_c + Vec2::new(6.8, 6.8)],
                                 Stroke::new(1.6_f32, icon_col),
                             );
-                            painter.text(
-                                egui::pos2(qs_rect.min.x + 30.0, qs_rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                format!("{search_lbl}..."),
-                                egui::FontId::proportional(12.0),
-                                p.text_muted,
-                            );
-                            let kbd_rect = egui::Rect::from_min_max(
-                                egui::pos2(qs_rect.max.x - 52.0, qs_rect.center().y - 10.0),
-                                egui::pos2(qs_rect.max.x - 8.0, qs_rect.center().y + 10.0),
-                            );
-                            painter.rect(
-                                kbd_rect,
-                                CornerRadius::same(6),
-                                p.elevated,
-                                Stroke::new(1.0_f32, p.border),
-                                egui::StrokeKind::Inside,
-                            );
-                            painter.text(
-                                kbd_rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                "Ctrl K",
-                                egui::FontId::monospace(10.0),
-                                p.text_muted,
-                            );
+                            if !compact_top {
+                                painter.text(
+                                    egui::pos2(qs_rect.min.x + 30.0, qs_rect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    format!("{search_lbl}..."),
+                                    egui::FontId::proportional(12.0),
+                                    p.text_muted,
+                                );
+                                let kbd_rect = egui::Rect::from_min_max(
+                                    egui::pos2(qs_rect.max.x - 52.0, qs_rect.center().y - 10.0),
+                                    egui::pos2(qs_rect.max.x - 8.0, qs_rect.center().y + 10.0),
+                                );
+                                painter.rect(
+                                    kbd_rect,
+                                    CornerRadius::same(6),
+                                    p.elevated,
+                                    Stroke::new(1.0_f32, p.border),
+                                    egui::StrokeKind::Inside,
+                                );
+                                painter.text(
+                                    kbd_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "Ctrl K",
+                                    egui::FontId::monospace(10.0),
+                                    p.text_muted,
+                                );
+                            }
                         }
-                        if qs_resp.clicked() {
+                        if qs_resp
+                            .on_hover_text(format!("{search_lbl} (Ctrl+K)"))
+                            .clicked()
+                        {
                             self.show_quick_search = !self.show_quick_search;
                             if self.show_quick_search {
                                 self.quick_search_query.clear();
                                 self.quick_search_open_since = Some(Instant::now());
                                 self.quick_search_focus_pending = true;
                             }
-                        }
-
-                        ui.add_space(6.0);
-                        if ui
-                            .selectable_label(self.show_about_window, self.t("navigation.about"))
-                            .clicked()
-                        {
-                            open_about = true;
                         }
                     });
                 });
@@ -475,11 +463,11 @@ impl McwApp {
         if let Some(uuid) = switch_to_uuid {
             self.switch_active_account(&uuid);
         }
+        if open_skins {
+            self.open_skin_manager(ctx);
+        }
         if open_accounts {
             self.open_accounts_window(ctx);
-        }
-        if open_about {
-            self.open_about_window(ctx);
         }
         if check_connectivity {
             self.start_connectivity_check(ctx);
@@ -505,9 +493,6 @@ impl McwApp {
                 }
                 NavTarget::Logs => {
                     self.navigate_to_page(AppPage::Logs, ctx);
-                }
-                NavTarget::Changelog => {
-                    self.navigate_to_page(AppPage::Changelog, ctx);
                 }
             }
         }
@@ -577,10 +562,24 @@ impl McwApp {
         for inst in &snapshots {
             self.ensure_instance_icon(inst, ctx);
         }
+        let mut open_library_grid = false;
         let mut open_create = false;
         let mut select: Option<String> = None;
         let mut open_menu: Option<(String, egui::Pos2)> = None;
         let mut toggle_settings = false;
+        let mut help_report_issue = false;
+        let mut help_export_diag = false;
+        let mut help_changelog = false;
+        let mut help_open_data = false;
+        let mut help_about = false;
+        let mut version_clicked = false;
+        let selected_inst_for_diag = self.selected_instance().cloned();
+        let has_update = mcw_updater::UPDATES_ENABLED
+            && self
+                .last_update_check
+                .as_ref()
+                .is_some_and(|c| c.update_available);
+        let grid_active = self.active_page == AppPage::Home && self.prefs.home_view_mode == "grid";
 
         egui::SidePanel::left("mcw_instance_rail")
             .exact_width(RAIL_W)
@@ -602,21 +601,86 @@ impl McwApp {
                         ui.set_width(ui.available_width());
                         ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
                             ui.add_space(2.0);
-                            ui.label(
-                                RichText::new(mcw_models::APP_VERSION)
-                                    .monospace()
-                                    .size(8.5)
-                                    .color(p.text_muted),
-                            );
+                            let ver_resp = ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(mcw_models::APP_VERSION)
+                                            .monospace()
+                                            .size(8.5)
+                                            .color(if has_update { p.accent } else { p.text_muted }),
+                                    )
+                                    .sense(Sense::click()),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(if has_update {
+                                    "Update available — click to open"
+                                } else {
+                                    "View Changelog"
+                                });
+                            if ver_resp.clicked() {
+                                version_clicked = true;
+                            }
                             if gear_icon_button(ui, p, self.show_launcher_settings)
                                 .on_hover_text(self.t("Launcher Settings"))
                                 .clicked()
                             {
                                 toggle_settings = true;
                             }
+                            ui.add_space(2.0);
+                            ui.menu_button(
+                                RichText::new("?").strong().size(15.0).color(p.text_muted),
+                                |ui| {
+                                    ui.set_min_width(196.0);
+                                    if ui.button("Report Issue...").clicked() {
+                                        help_report_issue = true;
+                                        ui.close_menu();
+                                    }
+                                    if selected_inst_for_diag.is_some()
+                                        && ui.button("Export Diagnostics (.zip)...").clicked()
+                                    {
+                                        help_export_diag = true;
+                                        ui.close_menu();
+                                    }
+                                    ui.separator();
+                                    if ui.button("Changelog").clicked() {
+                                        help_changelog = true;
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Open Data Folder").clicked() {
+                                        help_open_data = true;
+                                        ui.close_menu();
+                                    }
+                                    if ui.button(self.t("navigation.about")).clicked() {
+                                        help_about = true;
+                                        ui.close_menu();
+                                    }
+                                },
+                            )
+                            .response
+                            .on_hover_text("Help & Support");
                             ui.add_space(4.0);
                             ui.separator();
                             ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                                let (lib_resp, lib_rect) =
+                                    self.round_button(ui, 44.0, grid_active);
+                                let c = lib_rect.center();
+                                let col = if grid_active { p.accent } else { p.text_muted };
+                                for (dx, dy) in [(-6.0, -6.0), (1.0, -6.0), (-6.0, 1.0), (1.0, 1.0)]
+                                {
+                                    ui.painter().rect_filled(
+                                        Rect::from_min_size(
+                                            egui::pos2(c.x + dx, c.y + dy),
+                                            Vec2::splat(5.0),
+                                        ),
+                                        CornerRadius::same(1),
+                                        col,
+                                    );
+                                }
+                                if lib_resp.on_hover_text("All Instances (Library Grid)").clicked()
+                                {
+                                    open_library_grid = true;
+                                }
+                                ui.add_space(4.0);
                                 let (resp, rect) = self.round_button(ui, 44.0, false);
                                 ui.painter().text(
                                     rect.center(),
@@ -654,11 +718,43 @@ impl McwApp {
                     });
             });
 
+        if open_library_grid {
+            self.prefs.home_view_mode = "grid".to_string();
+            self.save_prefs();
+            self.navigate_to_page(AppPage::Home, ctx);
+        }
         if open_create {
             self.open_create_instance_dialog(ctx);
         }
         if toggle_settings {
             self.show_launcher_settings = !self.show_launcher_settings;
+        }
+        if help_report_issue {
+            self.open_issue_report_window(ctx);
+        } else if help_export_diag {
+            if let Some(inst) = selected_inst_for_diag {
+                let epoch = unix_now_secs();
+                let default_name = format!("mcw-diagnostics-{}-{epoch}.zip", inst.instance_id);
+                if let Some(out_zip) = save_file_dialog(
+                    "Export Diagnostic Bundle (.zip)",
+                    "Zip Archive (*.zip)|*.zip|All Files (*.*)|*.*",
+                    &default_name,
+                ) {
+                    self.start_export_diagnostics_bundle(&inst, out_zip, ctx);
+                }
+            }
+        } else if help_changelog {
+            self.navigate_to_page(AppPage::Changelog, ctx);
+        } else if help_open_data {
+            open_external(&self.paths.project_root.display().to_string());
+        } else if help_about {
+            self.open_about_window(ctx);
+        } else if version_clicked {
+            if has_update {
+                self.show_update_dialog = true;
+            } else {
+                self.navigate_to_page(AppPage::Changelog, ctx);
+            }
         }
         if let Some((id, pos)) = open_menu {
             self.selected_instance_id = Some(id.clone());
@@ -666,6 +762,10 @@ impl McwApp {
             self.ensure_active_tab_loaded(ctx);
             self.sidebar_context_menu = Some((id, pos));
         } else if let Some(id) = select {
+            if self.prefs.home_view_mode != "workspace" {
+                self.prefs.home_view_mode = "workspace".to_string();
+                self.save_prefs();
+            }
             if self.active_page != AppPage::Home {
                 self.active_page = AppPage::Home;
             }
@@ -748,12 +848,13 @@ impl McwApp {
 
     /// Animated startup splash screen displayed when entering the launcher.
     pub(crate) fn render_startup_splash(&mut self, ctx: &egui::Context) {
-        if self.startup_splash_done {
+        if self.startup_splash_done || self.motion_mode == MotionMode::Off {
+            self.startup_splash_done = true;
             return;
         }
         let elapsed = self.startup_splash_started_at.elapsed().as_secs_f32();
-        const TOTAL_SECS: f32 = 2.40;
-        const FADE_SECS: f32 = 0.35;
+        const TOTAL_SECS: f32 = 0.95;
+        const FADE_SECS: f32 = 0.22;
         if elapsed >= TOTAL_SECS {
             self.startup_splash_done = true;
             return;
@@ -791,7 +892,7 @@ impl McwApp {
         let screen = ctx.screen_rect();
         let mut skip_now = false;
 
-        if elapsed >= 0.45
+        if elapsed >= 0.15
             && ctx.input(|i| {
                 i.key_pressed(egui::Key::Escape)
                     || i.key_pressed(egui::Key::Enter)
@@ -807,7 +908,7 @@ impl McwApp {
             .interactable(true)
             .show(ctx, |ui| {
                 let (_, bg_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                if elapsed >= 0.45 && bg_resp.clicked() {
+                if elapsed >= 0.15 && bg_resp.clicked() {
                     skip_now = true;
                 }
                 let bg_col = fade_u8(Color32::from_rgb(7, 9, 14), 255, alpha);
@@ -915,8 +1016,8 @@ impl McwApp {
                     egui::FontId::proportional(12.5),
                     fade_u8(p.text_muted, 255, sub_alpha),
                 );
-                if elapsed >= 0.80 {
-                    let hint_a = ((elapsed - 0.80) / 0.35).clamp(0.0, 1.0) * alpha;
+                if elapsed >= 0.30 {
+                    let hint_a = ((elapsed - 0.30) / 0.25).clamp(0.0, 1.0) * alpha;
                     ui.painter().text(
                         egui::pos2(center.x, screen.bottom() - 28.0),
                         egui::Align2::CENTER_CENTER,

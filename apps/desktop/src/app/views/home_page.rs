@@ -234,7 +234,8 @@ impl McwApp {
                                 };
 
                                 ui.vertical(|ui| {
-                                    Frame::new()
+                                    let mut card_action_clicked = false;
+                                    let card_resp = Frame::new()
                                         .fill(p.surface)
                                         .stroke(Stroke::new(
                                             if is_sel { 1.5_f32 } else { 1.0_f32 },
@@ -337,6 +338,7 @@ impl McwApp {
                                                         )
                                                         .clicked()
                                                     {
+                                                        card_action_clicked = true;
                                                         stop_instance_id =
                                                             Some(inst.instance_id.clone());
                                                     }
@@ -363,6 +365,7 @@ impl McwApp {
                                                         )
                                                         .clicked()
                                                     {
+                                                        card_action_clicked = true;
                                                         manual_dl_instance_id =
                                                             Some(inst.instance_id.clone());
                                                     }
@@ -379,6 +382,7 @@ impl McwApp {
                                                     )
                                                     .clicked()
                                                 {
+                                                    card_action_clicked = true;
                                                     launch_instance_id =
                                                         Some(inst.instance_id.clone());
                                                 }
@@ -391,11 +395,18 @@ impl McwApp {
                                                     )
                                                     .clicked()
                                                 {
+                                                    card_action_clicked = true;
                                                     open_instance_id =
                                                         Some(inst.instance_id.clone());
                                                 }
                                             });
                                         });
+                                    if !card_action_clicked
+                                        && ui.rect_contains_pointer(card_resp.response.rect)
+                                        && ctx.input(|i| i.pointer.primary_clicked())
+                                    {
+                                        open_instance_id = Some(inst.instance_id.clone());
+                                    }
                                 });
                             }
                         });
@@ -426,103 +437,79 @@ impl McwApp {
 
     fn render_home_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let p = self.palette;
-        if !self.instances.is_empty() {
+        if !self.instances.is_empty() && self.prefs.home_view_mode == "grid" {
             let mut prefs_dirty = false;
             let mut open_create_grid = false;
+            let mut open_library_grid = false;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
-                let is_grid = self.prefs.home_view_mode == "grid";
-                let mode_lbl = if is_grid {
-                    "View: Library Grid"
-                } else {
-                    "View: Workspace"
+                ui.label(RichText::new("Library").size(20.0).strong().color(p.text));
+                ui.add(
+                    TextEdit::singleline(&mut self.home_grid_search)
+                        .hint_text("Filter instances...")
+                        .desired_width(200.0),
+                );
+                let sort_lbl = match self.prefs.home_sort_by.as_str() {
+                    "playtime" => "Sort: Playtime",
+                    "name" => "Sort: Name",
+                    _ => "Sort: Last Played",
                 };
-                let mut picked_mode = if is_grid {
-                    "grid".to_string()
-                } else {
-                    "workspace".to_string()
+                let mut picked_sort = match self.prefs.home_sort_by.as_str() {
+                    "playtime" => "playtime".to_string(),
+                    "name" => "name".to_string(),
+                    _ => "last_played".to_string(),
                 };
-                egui::ComboBox::from_id_salt("cb_home_view_mode")
-                    .selected_text(mode_lbl)
-                    .width(156.0)
+                egui::ComboBox::from_id_salt("cb_home_sort_by")
+                    .selected_text(sort_lbl)
+                    .width(152.0)
                     .truncate()
                     .show_ui(ui, |ui| {
                         ui.selectable_value(
-                            &mut picked_mode,
-                            "workspace".to_string(),
-                            "Workspace View",
+                            &mut picked_sort,
+                            "last_played".to_string(),
+                            "Sort: Last Played",
                         );
-                        ui.selectable_value(&mut picked_mode, "grid".to_string(), "Library Grid");
+                        ui.selectable_value(
+                            &mut picked_sort,
+                            "playtime".to_string(),
+                            "Sort: Playtime",
+                        );
+                        ui.selectable_value(&mut picked_sort, "name".to_string(), "Sort: Name");
                     });
-                if picked_mode != self.prefs.home_view_mode {
-                    self.prefs.home_view_mode = picked_mode;
+                if picked_sort != self.prefs.home_sort_by {
+                    self.prefs.home_sort_by = picked_sort;
                     prefs_dirty = true;
                 }
-
-                if self.prefs.home_view_mode == "grid" {
-                    ui.add(
-                        TextEdit::singleline(&mut self.home_grid_search)
-                            .hint_text("Filter instances...")
-                            .desired_width(200.0),
-                    );
-                    let sort_lbl = match self.prefs.home_sort_by.as_str() {
-                        "playtime" => "Sort: Playtime",
-                        "name" => "Sort: Name",
-                        _ => "Sort: Last Played",
-                    };
-                    let mut picked_sort = match self.prefs.home_sort_by.as_str() {
-                        "playtime" => "playtime".to_string(),
-                        "name" => "name".to_string(),
-                        _ => "last_played".to_string(),
-                    };
-                    egui::ComboBox::from_id_salt("cb_home_sort_by")
-                        .selected_text(sort_lbl)
-                        .width(152.0)
-                        .truncate()
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut picked_sort,
-                                "last_played".to_string(),
-                                "Sort: Last Played",
-                            );
-                            ui.selectable_value(
-                                &mut picked_sort,
-                                "playtime".to_string(),
-                                "Sort: Playtime",
-                            );
-                            ui.selectable_value(&mut picked_sort, "name".to_string(), "Sort: Name");
-                        });
-                    if picked_sort != self.prefs.home_sort_by {
-                        self.prefs.home_sort_by = picked_sort;
-                        prefs_dirty = true;
-                    }
-                    if ui
-                        .add(
-                            Button::new(
-                                RichText::new("+ Create Instance")
-                                    .color(p.accent_text)
-                                    .strong(),
-                            )
-                            .fill(p.accent)
-                            .corner_radius(CornerRadius::same(8)),
+                if ui.button("Installed Library...").clicked() {
+                    open_library_grid = true;
+                }
+                if ui
+                    .add(
+                        Button::new(
+                            RichText::new("+ Create Instance")
+                                .color(p.accent_text)
+                                .strong(),
                         )
-                        .clicked()
-                    {
-                        open_create_grid = true;
-                    }
+                        .fill(p.accent)
+                        .corner_radius(CornerRadius::same(8)),
+                    )
+                    .clicked()
+                {
+                    open_create_grid = true;
                 }
             });
             if prefs_dirty {
                 self.save_prefs();
             }
+            if open_library_grid {
+                self.open_content_library_window(ctx);
+            }
             if open_create_grid {
                 self.open_create_instance_dialog(ctx);
             }
             ui.add_space(6.0);
-            if self.prefs.home_view_mode == "grid" {
-                self.render_home_library_grid(ui, ctx);
-                return;
-            }
+            self.render_home_library_grid(ui, ctx);
+            return;
         }
         let Some(inst) = self.selected_instance().cloned() else {
             Frame::new()
