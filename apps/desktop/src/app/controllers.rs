@@ -421,6 +421,8 @@ impl McwApp {
         self.mod_update_candidates.clear();
         self.selected_mod_files.clear();
         self.mod_search_query.clear();
+        self.content_pack_search.clear();
+        self.pending_inline_confirm = None;
         self.mod_status_filter = "all".to_string();
         if let Some(ref inst_id) = self.selected_instance_id {
             let notes_path = self.paths.instance_dir(inst_id).join("notes.txt");
@@ -7816,6 +7818,8 @@ impl McwApp {
         self.browser_detail = None;
         self.browser_detail_loading_key = None;
         self.mod_search_query.clear();
+        self.content_pack_search.clear();
+        self.pending_inline_confirm = None;
         self.mod_status_filter = "all".to_string();
         self.logs_tab_search.clear();
         self.logs_level_filter = "all".to_string();
@@ -7842,6 +7846,8 @@ impl McwApp {
         self.browser_detail = None;
         self.browser_detail_loading_key = None;
         self.mod_search_query.clear();
+        self.content_pack_search.clear();
+        self.pending_inline_confirm = None;
         self.logs_tab_search.clear();
         self.sync_selected_from_cache();
         self.ensure_active_tab_loaded(ctx);

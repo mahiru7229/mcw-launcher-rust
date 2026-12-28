@@ -12,7 +12,7 @@ impl McwApp {
         let p = self.palette;
         let disabled = busy || self.backup_busy;
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Backup Note:").strong());
             let backup_enter = submitted_on_enter(
                 &ui.add(
@@ -92,13 +92,17 @@ impl McwApp {
                                     );
                                 });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui
-                                        .add_enabled(
-                                            !disabled,
-                                            Button::new(RichText::new("Delete").color(p.danger)),
-                                        )
-                                        .clicked()
-                                    {
+                                    let confirm_key = format!("backup:{}", b.id);
+                                    if inline_danger_confirm_button(
+                                        ui,
+                                        p,
+                                        &mut self.pending_inline_confirm,
+                                        &confirm_key,
+                                        "Delete",
+                                        "Confirm Delete",
+                                        !disabled,
+                                        false,
+                                    ) {
                                         delete_id = Some(b.id.clone());
                                     }
                                     if ui.add_enabled(!disabled, Button::new("Restore")).clicked() {
@@ -469,7 +473,16 @@ impl McwApp {
                                 bulk_action = Some(BulkModAction::Unlock);
                             }
                         }
-                        if ui.button(RichText::new("Remove").color(p.danger)).clicked() {
+                        if inline_danger_confirm_button(
+                            ui,
+                            p,
+                            &mut self.pending_inline_confirm,
+                            "bulk_mods",
+                            "Remove",
+                            "Confirm Remove",
+                            true,
+                            false,
+                        ) {
                             bulk_action = Some(BulkModAction::Remove);
                         }
                         if ui.button("Clear").clicked() {
@@ -506,6 +519,7 @@ impl McwApp {
             })
             .collect();
         let provenance = self.instance_provenance_cache.get(&inst.instance_id);
+        let mut next_pending_confirm = self.pending_inline_confirm.clone();
 
         ScrollArea::vertical()
             .id_salt("local_mods_scroll")
@@ -524,6 +538,7 @@ impl McwApp {
                         .inner_margin(egui::Margin::symmetric(10, 6))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
+                            let row_w = ui.available_width();
                             ui.horizontal(|ui| {
                                 if ui
                                     .checkbox(&mut is_sel, "")
@@ -536,9 +551,14 @@ impl McwApp {
                                         self.selected_mod_files.remove(&m.file_name);
                                     }
                                 }
+                                let left_w = (row_w - 300.0).max(140.0);
                                 ui.vertical(|ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new(&m.name).strong());
+                                    ui.set_max_width(left_w);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add(
+                                            egui::Label::new(RichText::new(&m.name).strong())
+                                                .truncate(),
+                                        );
                                         ui.label(
                                             RichText::new(&m.version)
                                                 .monospace()
@@ -611,16 +631,28 @@ impl McwApp {
                                             }
                                         }
                                     });
-                                    ui.label(
-                                        RichText::new(&m.file_name)
-                                            .monospace()
-                                            .size(11.0)
-                                            .color(p.text_muted),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&m.file_name)
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(p.text_muted),
+                                        )
+                                        .truncate(),
                                     );
                                 });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.button(RichText::new("Remove").color(p.danger)).clicked()
-                                    {
+                                    let confirm_key = format!("mod:{}", m.file_name);
+                                    if inline_danger_confirm_button(
+                                        ui,
+                                        p,
+                                        &mut next_pending_confirm,
+                                        &confirm_key,
+                                        "Remove",
+                                        "Confirm",
+                                        true,
+                                        false,
+                                    ) {
                                         delete_action = Some(m.file_name.clone());
                                     }
                                     if !modpack_protected {
@@ -667,6 +699,7 @@ impl McwApp {
                     ui.add_space(4.0);
                 }
             });
+        self.pending_inline_confirm = next_pending_confirm;
 
         if let Some(action) = bulk_action {
             let targets: Vec<mcw_mods::ModInfo> = self
@@ -871,22 +904,28 @@ impl McwApp {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let folder_dir = mc_dir.join(kind.folder_name());
-                if ui.button("Open Folder").clicked() {
-                    let _ = std::fs::create_dir_all(&folder_dir);
-                    open_external(&folder_dir.display().to_string());
-                }
-                if ui.button("Import Local .zip...").clicked() {
-                    if let Some(chosen) = pick_file_dialog(
-                        "Import Pack Archive (.zip)",
-                        "Pack Archive (*.zip;*.zip.disabled)|*.zip;*.zip.disabled|All Files (*.*)|*.*",
-                    ) {
-                        self.import_local_pack_files(&inst.instance_id, kind, &[chosen], ctx);
+                ui.menu_button("More ▾", |ui| {
+                    ui.set_min_width(180.0);
+                    if ui.button("Import Local .zip...").clicked() {
+                        if let Some(chosen) = pick_file_dialog(
+                            "Import Pack Archive (.zip)",
+                            "Pack Archive (*.zip;*.zip.disabled)|*.zip;*.zip.disabled|All Files (*.*)|*.*",
+                        ) {
+                            self.import_local_pack_files(&inst.instance_id, kind, &[chosen], ctx);
+                        }
+                        ui.close_menu();
                     }
-                }
-                if ui.button("Refresh").clicked() {
-                    self.load_content_packs_async(&inst.instance_id, kind, ctx, true);
-                }
+                    let folder_dir = mc_dir.join(kind.folder_name());
+                    if ui.button("Open Folder").clicked() {
+                        let _ = std::fs::create_dir_all(&folder_dir);
+                        open_external(&folder_dir.display().to_string());
+                        ui.close_menu();
+                    }
+                    if ui.button("Refresh").clicked() {
+                        self.load_content_packs_async(&inst.instance_id, kind, ctx, true);
+                        ui.close_menu();
+                    }
+                });
             });
         });
 
@@ -905,9 +944,37 @@ impl McwApp {
             return;
         }
 
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                TextEdit::singleline(&mut self.content_pack_search)
+                    .hint_text(format!("Filter {kind_singular}s..."))
+                    .desired_width(220.0),
+            );
+            if !self.content_pack_search.is_empty() && ui.small_button("Clear").clicked() {
+                self.content_pack_search.clear();
+            }
+        });
+        ui.add_space(6.0);
+
+        self.ensure_pack_icons_loaded(ctx);
+        let pack_q = self.content_pack_search.trim().to_ascii_lowercase();
+        let visible_packs: Vec<&ContentPackInfo> = self
+            .selected_content_packs
+            .iter()
+            .filter(|pack| {
+                pack_q.is_empty()
+                    || pack.display_name.to_ascii_lowercase().contains(&pack_q)
+                    || pack.file_name.to_ascii_lowercase().contains(&pack_q)
+            })
+            .collect();
+
+        if visible_packs.is_empty() {
+            ui.label(RichText::new("No packs match your search filter.").color(p.text_muted));
+            return;
+        }
+
         let mut toggle_action: Option<(String, bool)> = None;
         let mut delete_action: Option<String> = None;
-        self.ensure_pack_icons_loaded(ctx);
         let pack_updates_by_file: std::collections::HashMap<&str, &str> =
             if self.pack_updates_kind == Some(kind) {
                 self.pack_update_candidates
@@ -918,12 +985,13 @@ impl McwApp {
             } else {
                 std::collections::HashMap::new()
             };
+        let mut next_pending_confirm = self.pending_inline_confirm.clone();
 
         ScrollArea::vertical()
             .id_salt("local_content_packs_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for pack in &self.selected_content_packs {
+                for pack in &visible_packs {
                     let icon_tex = self
                         .pack_icon_textures
                         .get(&pack.path)
@@ -936,11 +1004,8 @@ impl McwApp {
                         .inner_margin(egui::Margin::symmetric(10, 6))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
+                            let row_w = ui.available_width();
                             ui.horizontal(|ui| {
-                                let mut en = pack.enabled;
-                                if ui.checkbox(&mut en, "").changed() {
-                                    toggle_action = Some((pack.file_name.clone(), en));
-                                }
                                 if let Some(tex) = icon_tex {
                                     ui.add(
                                         egui::Image::new((tex.id(), Vec2::splat(32.0)))
@@ -959,9 +1024,16 @@ impl McwApp {
                                         egui::StrokeKind::Inside,
                                     );
                                 }
+                                let left_w = (row_w - 280.0).max(140.0);
                                 ui.vertical(|ui| {
+                                    ui.set_max_width(left_w);
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.label(RichText::new(&pack.display_name).strong());
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&pack.display_name).strong(),
+                                            )
+                                            .truncate(),
+                                        );
                                         if let Some(new_ver) = pack_upd {
                                             ui.label(
                                                 RichText::new(format!("UPDATE -> {new_ver}"))
@@ -981,17 +1053,36 @@ impl McwApp {
                                             format_bytes(pack.size_bytes)
                                         )
                                     };
-                                    ui.label(
-                                        RichText::new(meta)
-                                            .monospace()
-                                            .size(11.0)
-                                            .color(p.text_muted),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(meta)
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(p.text_muted),
+                                        )
+                                        .truncate(),
                                     );
                                 });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.button(RichText::new("Remove").color(p.danger)).clicked()
-                                    {
+                                    let confirm_key =
+                                        format!("pack:{}:{}", kind.folder_name(), pack.file_name);
+                                    if inline_danger_confirm_button(
+                                        ui,
+                                        p,
+                                        &mut next_pending_confirm,
+                                        &confirm_key,
+                                        "Remove",
+                                        "Confirm",
+                                        true,
+                                        false,
+                                    ) {
                                         delete_action = Some(pack.file_name.clone());
+                                    }
+                                    if render_mod_toggle_switch(ui, p, pack.enabled)
+                                        .on_hover_text("Toggle this pack Enabled / Disabled")
+                                        .clicked()
+                                    {
+                                        toggle_action = Some((pack.file_name.clone(), !pack.enabled));
                                     }
                                 });
                             });
@@ -999,6 +1090,7 @@ impl McwApp {
                     ui.add_space(4.0);
                 }
             });
+        self.pending_inline_confirm = next_pending_confirm;
 
         if let Some((file_name, enable)) = toggle_action {
             if let Err(e) = ContentPackManager::set_enabled(&mc_dir, kind, &file_name, enable) {
@@ -1190,40 +1282,57 @@ impl McwApp {
                                     );
                                 });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui
-                                        .add_enabled(
-                                            !busy,
-                                            Button::new(RichText::new("Delete").color(p.danger)),
-                                        )
-                                        .clicked()
-                                    {
-                                        delete_target = Some(w.folder_name.clone());
-                                    }
-                                    if ui.button("Folder").clicked() {
-                                        open_external(&w.folder_path.display().to_string());
-                                    }
+                                    ui.menu_button("•••", |ui| {
+                                        ui.set_min_width(180.0);
+                                        if let Some(seed) = w.seed {
+                                            if ui.button("Copy Seed").clicked() {
+                                                copy_seed_target = Some(seed);
+                                                ui.close_menu();
+                                            }
+                                        }
+                                        if ui.add_enabled(!busy, Button::new("Duplicate")).clicked()
+                                        {
+                                            duplicate_target = Some(w.folder_name.clone());
+                                            ui.close_menu();
+                                        }
+                                        if ui
+                                            .add_enabled(!busy, Button::new("Export World (.zip)"))
+                                            .clicked()
+                                        {
+                                            export_world_target = Some(w.folder_name.clone());
+                                            ui.close_menu();
+                                        }
+                                        if ui
+                                            .add_enabled(!busy, Button::new("Backup World (.zip)"))
+                                            .clicked()
+                                        {
+                                            backup_target = Some(w.folder_name.clone());
+                                            ui.close_menu();
+                                        }
+                                        if quick_play_ok && ui.button("Create Shortcut").clicked() {
+                                            world_shortcut_target = Some(w.folder_name.clone());
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("Open Folder").clicked() {
+                                            open_external(&w.folder_path.display().to_string());
+                                            ui.close_menu();
+                                        }
+                                        ui.separator();
+                                        if ui
+                                            .add_enabled(
+                                                !busy,
+                                                Button::new(
+                                                    RichText::new("Delete").color(p.danger),
+                                                ),
+                                            )
+                                            .clicked()
+                                        {
+                                            delete_target = Some(w.folder_name.clone());
+                                            ui.close_menu();
+                                        }
+                                    });
                                     if ui.button("Data Packs").clicked() {
                                         datapacks_target = Some(w.folder_name.clone());
-                                    }
-                                    if ui.add_enabled(!busy, Button::new("Duplicate")).clicked() {
-                                        duplicate_target = Some(w.folder_name.clone());
-                                    }
-                                    if ui
-                                        .add_enabled(!busy, Button::new("Export (.zip)"))
-                                        .clicked()
-                                    {
-                                        export_world_target = Some(w.folder_name.clone());
-                                    }
-                                    if ui
-                                        .add_enabled(!busy, Button::new("Backup (.zip)"))
-                                        .clicked()
-                                    {
-                                        backup_target = Some(w.folder_name.clone());
-                                    }
-                                    if let Some(seed) = w.seed {
-                                        if ui.button("Copy Seed").clicked() {
-                                            copy_seed_target = Some(seed);
-                                        }
                                     }
                                     if quick_play_ok {
                                         let can_play = !busy && missing_manual == 0;
@@ -1233,12 +1342,8 @@ impl McwApp {
                                                 .strong(),
                                         )
                                         .fill(p.accent);
-                                        let resp = ui.add_enabled(can_play, play_btn);
-                                        if resp.clicked() {
+                                        if ui.add_enabled(can_play, play_btn).clicked() {
                                             quick_play_target = Some(w.folder_name.clone());
-                                        }
-                                        if ui.button("Shortcut").clicked() {
-                                            world_shortcut_target = Some(w.folder_name.clone());
                                         }
                                     }
                                 });
@@ -1381,19 +1486,27 @@ impl McwApp {
             if ui.add_enabled(!busy, add_btn).clicked() {
                 open_add_browser = true;
             }
-            if ui
-                .add_enabled(!busy, Button::new("Import Local .zip..."))
-                .clicked()
-            {
-                import_clicked = true;
-            }
-            if ui.button("Refresh").clicked() {
-                refresh_clicked = true;
-            }
-            if ui.button("Open datapacks/ Folder").clicked() {
-                let _ = std::fs::create_dir_all(&dp_dir);
-                open_external(&dp_dir.display().to_string());
-            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.menu_button("More ▾", |ui| {
+                    ui.set_min_width(180.0);
+                    if ui
+                        .add_enabled(!busy, Button::new("Import Local .zip..."))
+                        .clicked()
+                    {
+                        import_clicked = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("Open datapacks/ Folder").clicked() {
+                        let _ = std::fs::create_dir_all(&dp_dir);
+                        open_external(&dp_dir.display().to_string());
+                        ui.close_menu();
+                    }
+                    if ui.button("Refresh").clicked() {
+                        refresh_clicked = true;
+                        ui.close_menu();
+                    }
+                });
+            });
         });
         ui.add_space(6.0);
 
@@ -1444,15 +1557,18 @@ impl McwApp {
                                         );
                                     });
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui
-                                            .add_enabled(
-                                                !busy,
-                                                Button::new(
-                                                    RichText::new("Remove").color(p.danger),
-                                                ),
-                                            )
-                                            .clicked()
-                                        {
+                                        let confirm_key =
+                                            format!("datapack:{world_folder}:{}", pack.file_name);
+                                        if inline_danger_confirm_button(
+                                            ui,
+                                            p,
+                                            &mut self.pending_inline_confirm,
+                                            &confirm_key,
+                                            "Remove",
+                                            "Confirm",
+                                            !busy,
+                                            false,
+                                        ) {
                                             remove_pack = Some(pack.file_name.clone());
                                         }
                                         if !pack.is_directory
@@ -1681,10 +1797,17 @@ impl McwApp {
                                             if ui.small_button("Open").clicked() {
                                                 open_external(&s.path.display().to_string());
                                             }
-                                            if ui
-                                                .small_button(RichText::new("Del").color(p.danger))
-                                                .clicked()
-                                            {
+                                            let confirm_key = format!("shot:{}", s.path.display());
+                                            if inline_danger_confirm_button(
+                                                ui,
+                                                p,
+                                                &mut self.pending_inline_confirm,
+                                                &confirm_key,
+                                                "Del",
+                                                "Confirm",
+                                                true,
+                                                true,
+                                            ) {
                                                 delete_path = Some(s.path.clone());
                                             }
                                         });
@@ -1775,7 +1898,6 @@ impl McwApp {
                     .hint_text("Filter logs...")
                     .desired_width(170.0),
             );
-            ui.checkbox(&mut self.logs_errors_only, "Stderr / Errors only");
             if ui.button("Copy Logs").clicked() {
                 if let Some(lines) = self.instance_logs.get(&inst.instance_id) {
                     let text: String = lines
@@ -1786,13 +1908,6 @@ impl McwApp {
                     ui.ctx().copy_text(text);
                 }
             }
-            if ui.button("Clear").clicked() {
-                self.instance_logs
-                    .insert(inst.instance_id.clone(), VecDeque::new());
-            }
-            if log_file_exists && ui.button("Open Log File").clicked() {
-                open_external(&log_file.display().to_string());
-            }
             if let Some(ref crash_path) = latest_crash {
                 let crash_btn = Button::new(
                     RichText::new("Open Latest Crash Report")
@@ -1801,20 +1916,6 @@ impl McwApp {
                 );
                 if ui.add(crash_btn).clicked() {
                     open_external(&crash_path.display().to_string());
-                }
-            }
-            if ui.button("Export Diagnostic Bundle (.zip)").clicked() {
-                let epoch = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let default_name = format!("mcw-diagnostics-{}-{epoch}.zip", inst.instance_id);
-                if let Some(out_zip) = save_file_dialog(
-                    "Export Diagnostic Bundle (.zip)",
-                    "Zip Archive (*.zip)|*.zip|All Files (*.*)|*.*",
-                    &default_name,
-                ) {
-                    self.start_export_diagnostics_bundle(inst, out_zip, ctx);
                 }
             }
             let upload_label = if self.uploading_mclogs {
@@ -1861,6 +1962,34 @@ impl McwApp {
                     open_external(url);
                 }
             }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.menu_button("More ▾", |ui| {
+                    ui.set_min_width(196.0);
+                    if log_file_exists && ui.button("Open Log File").clicked() {
+                        open_external(&log_file.display().to_string());
+                        ui.close_menu();
+                    }
+                    if ui.button("Export Diagnostics (.zip)").clicked() {
+                        let epoch = unix_now_secs();
+                        let default_name =
+                            format!("mcw-diagnostics-{}-{epoch}.zip", inst.instance_id);
+                        if let Some(out_zip) = save_file_dialog(
+                            "Export Diagnostic Bundle (.zip)",
+                            "Zip Archive (*.zip)|*.zip|All Files (*.*)|*.*",
+                            &default_name,
+                        ) {
+                            self.start_export_diagnostics_bundle(inst, out_zip, ctx);
+                        }
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Clear").clicked() {
+                        self.instance_logs
+                            .insert(inst.instance_id.clone(), VecDeque::new());
+                        ui.close_menu();
+                    }
+                });
+            });
         });
 
         ui.add_space(6.0);

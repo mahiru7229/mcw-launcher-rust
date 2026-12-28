@@ -542,6 +542,54 @@ pub(crate) fn submitted_on_enter(resp: &egui::Response) -> bool {
     resp.lost_focus() && resp.ctx.input(|i| i.key_pressed(egui::Key::Enter))
 }
 
+/// Two-step inline confirmation button for destructive actions (`Remove` -> `Confirm` + `Cancel`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inline_danger_confirm_button(
+    ui: &mut egui::Ui,
+    p: ThemePalette,
+    pending_key: &mut Option<String>,
+    key: &str,
+    label: &str,
+    confirm_label: &str,
+    enabled: bool,
+    small: bool,
+) -> bool {
+    if pending_key.as_deref() == Some(key) {
+        let cancel_clicked = if small {
+            ui.small_button("Cancel").clicked()
+        } else {
+            ui.button("Cancel").clicked()
+        };
+        if cancel_clicked {
+            *pending_key = None;
+            return false;
+        }
+        let mut confirm = egui::Button::new(
+            egui::RichText::new(confirm_label)
+                .color(egui::Color32::WHITE)
+                .strong(),
+        )
+        .fill(p.danger);
+        if small {
+            confirm = confirm.small();
+        }
+        if ui.add_enabled(enabled, confirm).clicked() {
+            *pending_key = None;
+            return true;
+        }
+        false
+    } else {
+        let mut btn = egui::Button::new(egui::RichText::new(label).color(p.danger));
+        if small {
+            btn = btn.small();
+        }
+        if ui.add_enabled(enabled, btn).clicked() {
+            *pending_key = Some(key.to_string());
+        }
+        false
+    }
+}
+
 /// Paints a crisp 8-tooth vector gear icon button (cross-platform, never relies on emoji/symbol font glyphs).
 pub(crate) fn gear_icon_button(ui: &mut egui::Ui, p: ThemePalette, active: bool) -> egui::Response {
     let size = Vec2::new(28.0, 26.0);

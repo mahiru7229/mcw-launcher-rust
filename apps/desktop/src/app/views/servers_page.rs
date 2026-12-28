@@ -66,6 +66,7 @@ impl McwApp {
                             );
                             let enter =
                                 submitted_on_enter(&name_resp) || submitted_on_enter(&ip_edit);
+                            let can_add = !self.add_server_ip.trim().is_empty();
                             let add_btn = Button::new(
                                 RichText::new("+ Add Server")
                                     .color(p.accent_text)
@@ -73,9 +74,7 @@ impl McwApp {
                             )
                             .fill(p.accent)
                             .corner_radius(CornerRadius::same(8));
-                            if (ui.add(add_btn).clicked() || enter)
-                                && !self.add_server_ip.trim().is_empty()
-                            {
+                            if (ui.add_enabled(can_add, add_btn).clicked() || enter) && can_add {
                                 match ServerManager::add_server(
                                     &mc_dir,
                                     &self.add_server_name,
@@ -104,6 +103,17 @@ impl McwApp {
                         let mut remove_idx: Option<usize> = None;
                         let mut join_ip: Option<String> = None;
                         let mut shortcut_ip: Option<String> = None;
+
+                        if !quick_play_ok && !self.selected_servers.is_empty() {
+                            ui.label(
+                                RichText::new(
+                                    "Direct Join & Shortcut buttons require Minecraft 1.20 or newer.",
+                                )
+                                .size(11.0)
+                                .color(p.text_muted),
+                            );
+                            ui.add_space(6.0);
+                        }
 
                         if loading && self.selected_servers.is_empty() {
                             ui.horizontal(|ui| {
@@ -144,12 +154,17 @@ impl McwApp {
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
                                                 |ui| {
-                                                    if ui
-                                                        .button(
-                                                            RichText::new("Remove").color(p.danger),
-                                                        )
-                                                        .clicked()
-                                                    {
+                                                    let confirm_key = format!("server:{idx}");
+                                                    if inline_danger_confirm_button(
+                                                        ui,
+                                                        p,
+                                                        &mut self.pending_inline_confirm,
+                                                        &confirm_key,
+                                                        "Remove",
+                                                        "Confirm",
+                                                        true,
+                                                        false,
+                                                    ) {
                                                         remove_idx = Some(idx);
                                                     }
                                                     if ui.button("Copy IP").clicked() {
@@ -159,34 +174,25 @@ impl McwApp {
                                                             false,
                                                         ));
                                                     }
-                                                    let shortcut_resp = ui.add_enabled(
-                                                        quick_play_ok,
-                                                        Button::new("Shortcut"),
-                                                    );
-                                                    if !quick_play_ok {
-                                                        shortcut_resp.on_disabled_hover_text(
-                                                            "Direct server Quick Play shortcuts require Minecraft 1.20 or newer.",
-                                                        );
-                                                    } else if shortcut_resp.clicked() {
-                                                        shortcut_ip = Some(srv.ip.clone());
-                                                    }
-                                                    let can_join = quick_play_ok && !busy;
-                                                    let join_btn = Button::new(
-                                                        RichText::new("Join")
-                                                            .color(p.accent_text)
-                                                            .strong(),
-                                                    )
-                                                    .fill(p.accent)
-                                                    .corner_radius(CornerRadius::same(8));
-                                                    let resp = ui.add_enabled(can_join, join_btn);
-                                                    if !quick_play_ok {
-                                                        resp.on_disabled_hover_text(
-                                                            "Direct server Quick Play requires Minecraft 1.20 or newer.",
-                                                        );
-                                                    } else if resp.clicked() {
-                                                        join_ip = Some(srv.ip.clone());
-                                                    } else if !has_account {
-                                                        resp.on_hover_text(&auth_notice_hint);
+                                                    if quick_play_ok {
+                                                        if ui.button("Shortcut").clicked() {
+                                                            shortcut_ip = Some(srv.ip.clone());
+                                                        }
+                                                        let can_join = !busy;
+                                                        let join_btn = Button::new(
+                                                            RichText::new("Join")
+                                                                .color(p.accent_text)
+                                                                .strong(),
+                                                        )
+                                                        .fill(p.accent)
+                                                        .corner_radius(CornerRadius::same(8));
+                                                        let resp =
+                                                            ui.add_enabled(can_join, join_btn);
+                                                        if resp.clicked() {
+                                                            join_ip = Some(srv.ip.clone());
+                                                        } else if !has_account {
+                                                            resp.on_hover_text(&auth_notice_hint);
+                                                        }
                                                     }
                                                 },
                                             );
