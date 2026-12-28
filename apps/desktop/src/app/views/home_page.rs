@@ -430,7 +430,12 @@ impl McwApp {
             let mut open_library_grid = false;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
-                ui.label(RichText::new("Library").size(20.0).strong().color(p.text));
+                ui.label(
+                    RichText::new(self.t("navigation.library"))
+                        .size(20.0)
+                        .strong()
+                        .color(p.text),
+                );
                 ui.add(
                     TextEdit::singleline(&mut self.home_grid_search)
                         .hint_text("Filter instances...")
@@ -756,9 +761,11 @@ impl McwApp {
             .cloned()
         {
             ui.add_space(6.0);
-            if let Some(keep) =
-                super::tournament_page::render_retired_tournament_warning_card(ui, p, &retired, busy)
-            {
+            let keep_lbl = self.t("tournament.retired.keep").to_string();
+            let del_lbl = self.t("tournament.retired.delete_now").to_string();
+            if let Some(keep) = super::tournament_page::render_retired_tournament_warning_card(
+                ui, p, &retired, busy, &keep_lbl, &del_lbl,
+            ) {
                 if keep {
                     self.keep_retired_tournament_instance(&retired.instance_id);
                 } else {
@@ -1259,12 +1266,15 @@ impl McwApp {
                 ));
                 tabs.push((
                     DetailTab::ResourcePacks,
-                    tab_lbl("Resource packs".to_string(), DetailTab::ResourcePacks),
+                    tab_lbl(
+                        self.t("tab.resource_packs").to_string(),
+                        DetailTab::ResourcePacks,
+                    ),
                 ));
                 if !is_vanilla {
                     tabs.push((
                         DetailTab::Shaders,
-                        tab_lbl("Shaders".to_string(), DetailTab::Shaders),
+                        tab_lbl(self.t("tab.shaders").to_string(), DetailTab::Shaders),
                     ));
                 }
                 tabs.push((
@@ -1276,8 +1286,11 @@ impl McwApp {
                     tab_lbl(self.t("Backups").to_string(), DetailTab::Backups),
                 ));
                 tabs.push((DetailTab::Logs, self.t("navigation.logs").to_string()));
-                tabs.push((DetailTab::Servers, "Servers & LAN".to_string()));
-                tabs.push((DetailTab::Settings, self.t("Settings").to_string()));
+                tabs.push((
+                    DetailTab::Servers,
+                    self.t("tab.servers_lan").to_string(),
+                ));
+                tabs.push((DetailTab::Settings, self.t("tab.settings").to_string()));
 
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);

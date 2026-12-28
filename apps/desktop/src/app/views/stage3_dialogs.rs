@@ -1682,9 +1682,11 @@ impl McwApp {
                                             ui.add_space(6.0);
                                             ui.horizontal_wrapped(|ui| {
                                                 let pkce_btn = Button::new(
-                                                    RichText::new("Sign in with Microsoft (Browser)")
-                                                        .color(p.accent_text)
-                                                        .strong(),
+                                                    RichText::new(
+                                                        self.t("accounts.sign_in_browser"),
+                                                    )
+                                                    .color(p.accent_text)
+                                                    .strong(),
                                                 )
                                                 .fill(p.accent);
                                                 if ui
@@ -1700,7 +1702,9 @@ impl McwApp {
                                                 if ui
                                                     .add_enabled(
                                                         !self.ms_login_in_progress,
-                                                        Button::new("Sign in with Code / QR"),
+                                                        Button::new(
+                                                            self.t("accounts.sign_in_code"),
+                                                        ),
                                                     )
                                                     .on_hover_text("Uses Microsoft Device Code flow + QR code")
                                                     .clicked()

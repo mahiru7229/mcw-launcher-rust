@@ -52,11 +52,15 @@ impl McwApp {
 
                 // Retired tournament instance 3-day countdown warning banners
                 let retired_list = self.tournament_retired_pending.clone();
+                let keep_lbl = self.t("tournament.retired.keep").to_string();
+                let del_lbl = self.t("tournament.retired.delete_now").to_string();
                 let mut retired_keep_id: Option<String> = None;
                 let mut retired_delete: Option<(String, String)> = None;
                 for item in &retired_list {
                     let busy = self.is_instance_busy(&item.instance_id);
-                    if let Some(keep) = render_retired_tournament_warning_card(ui, p, item, busy) {
+                    if let Some(keep) = render_retired_tournament_warning_card(
+                        ui, p, item, busy, &keep_lbl, &del_lbl,
+                    ) {
                         if keep {
                             retired_keep_id = Some(item.instance_id.clone());
                         } else {
@@ -1246,7 +1250,7 @@ impl McwApp {
                 ui.add_space(14.0);
                 ui.horizontal_wrapped(|ui| {
                     let keep_btn = Button::new(
-                        RichText::new("Keep as Normal Instance")
+                        RichText::new(self.t("tournament.retired.keep"))
                             .color(p.accent_text)
                             .strong(),
                     )
@@ -1254,8 +1258,9 @@ impl McwApp {
                     if ui.add(keep_btn).clicked() {
                         keep_clicked = true;
                     }
-                    let del_btn = Button::new(RichText::new("Delete Now").color(p.danger))
-                        .stroke(Stroke::new(1.0_f32, p.danger));
+                    let del_btn =
+                        Button::new(RichText::new(self.t("tournament.retired.delete_now")).color(p.danger))
+                            .stroke(Stroke::new(1.0_f32, p.danger));
                     if ui
                         .add_enabled(!busy, del_btn)
                         .on_disabled_hover_text("Stop the instance before deleting")
@@ -1292,6 +1297,8 @@ pub(crate) fn render_retired_tournament_warning_card(
     p: ThemePalette,
     item: &RetiredTournamentInstance,
     busy: bool,
+    keep_lbl: &str,
+    delete_lbl: &str,
 ) -> Option<bool> {
     let mut action = None;
     let remaining = format_retirement_remaining(item.remaining_secs);
@@ -1323,7 +1330,7 @@ pub(crate) fn render_retired_tournament_warning_card(
                 );
                 ui.label(RichText::new(body).size(12.0).color(p.text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let del_btn = Button::new(RichText::new("Delete Now").color(p.danger))
+                    let del_btn = Button::new(RichText::new(delete_lbl).color(p.danger))
                         .stroke(Stroke::new(1.0_f32, p.danger));
                     if ui
                         .add_enabled(!busy, del_btn)
@@ -1333,7 +1340,7 @@ pub(crate) fn render_retired_tournament_warning_card(
                         action = Some(false);
                     }
                     let keep_btn = Button::new(
-                        RichText::new("Keep as Normal Instance")
+                        RichText::new(keep_lbl)
                             .color(p.accent_text)
                             .strong(),
                     )

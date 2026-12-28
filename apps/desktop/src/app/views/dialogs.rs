@@ -2035,9 +2035,11 @@ impl McwApp {
                                             if ui
                                                 .add(
                                                     Button::new(
-                                                        RichText::new("Confirm Remove")
-                                                            .color(Color32::WHITE)
-                                                            .strong(),
+                                                        RichText::new(
+                                                            self.t("accounts.confirm_remove"),
+                                                        )
+                                                        .color(Color32::WHITE)
+                                                        .strong(),
                                                     )
                                                     .fill(p.danger)
                                                     .small(),
@@ -2085,7 +2087,7 @@ impl McwApp {
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             let pkce_btn = Button::new(
-                                RichText::new("Sign in with Microsoft (Browser)")
+                                RichText::new(self.t("accounts.sign_in_browser"))
                                     .color(p.accent_text)
                                     .strong(),
                             )
@@ -2109,7 +2111,7 @@ impl McwApp {
                             if ui
                                 .add_enabled(
                                     !self.ms_login_in_progress,
-                                    Button::new("Sign in with Code / QR"),
+                                    Button::new(self.t("accounts.sign_in_code")),
                                 )
                                 .on_hover_text("Uses Microsoft Device Code flow + QR code")
                                 .clicked()
@@ -2222,7 +2224,7 @@ impl McwApp {
                             );
                             let enter =
                                 te.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
-                            if ui.button("Add Offline").clicked() || enter {
+                            if ui.button(self.t("accounts.add_offline")).clicked() || enter {
                                 match OfflineAuth::authenticate(&self.offline_username_input) {
                                     Ok(auth) => {
                                         let stored = StoredAccount {

@@ -173,7 +173,10 @@ impl McwApp {
         let items = [
             (NavTarget::Home, home_lbl),
             (NavTarget::Mods, mods_lbl),
-            (NavTarget::Versions, self.t("Versions").to_string()),
+            (
+                NavTarget::Versions,
+                self.t("navigation.versions").to_string(),
+            ),
             (
                 NavTarget::Tournament,
                 self.t("navigation.tournament").to_string(),
@@ -357,7 +360,10 @@ impl McwApp {
                                         }
                                     }
                                     ui.separator();
-                                    if ui.selectable_label(false, "Skins & Capes...").clicked() {
+                                    if ui
+                                        .selectable_label(false, self.t("accounts.skins_capes"))
+                                        .clicked()
+                                    {
                                         open_skins = true;
                                     }
                                     if ui.selectable_label(false, "Manage Accounts...").clicked() {
@@ -632,18 +638,23 @@ impl McwApp {
                                 RichText::new("?").strong().size(15.0).color(p.text_muted),
                                 |ui| {
                                     ui.set_min_width(196.0);
-                                    if ui.button("Report Issue...").clicked() {
+                                    if ui.button(self.t("issue.report_button")).clicked() {
                                         help_report_issue = true;
                                         ui.close_menu();
                                     }
                                     if selected_inst_for_diag.is_some()
-                                        && ui.button("Export Diagnostics (.zip)...").clicked()
+                                        && ui
+                                            .button(format!(
+                                                "{}...",
+                                                self.t("issue.export_diagnostics")
+                                            ))
+                                            .clicked()
                                     {
                                         help_export_diag = true;
                                         ui.close_menu();
                                     }
                                     ui.separator();
-                                    if ui.button("Changelog").clicked() {
+                                    if ui.button(self.t("navigation.changelog")).clicked() {
                                         help_changelog = true;
                                         ui.close_menu();
                                     }
@@ -658,7 +669,7 @@ impl McwApp {
                                 },
                             )
                             .response
-                            .on_hover_text("Help & Support");
+                            .on_hover_text(self.t("navigation.help"));
                             ui.add_space(4.0);
                             ui.separator();
                             ui.with_layout(Layout::top_down(Align::Center), |ui| {

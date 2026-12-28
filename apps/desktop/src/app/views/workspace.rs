@@ -1884,13 +1884,16 @@ impl McwApp {
                             if ui.small_button("Dismiss").clicked() {
                                 dismiss_crash = true;
                             }
-                            if ui.small_button("Export Diagnostics (.zip)").clicked() {
+                            if ui
+                                .small_button(self.t("issue.export_diagnostics"))
+                                .clicked()
+                            {
                                 export_diag = true;
                             }
                             if ui
                                 .add(
                                     Button::new(
-                                        RichText::new("Report Issue...")
+                                        RichText::new(self.t("issue.report_button"))
                                             .size(11.5)
                                             .color(p.accent_text)
                                             .strong(),
@@ -1934,7 +1937,7 @@ impl McwApp {
                     "Zip Archive (*.zip)|*.zip|All Files (*.*)|*.*",
                     &default_name,
                 ) {
-                    self.start_export_diagnostics_bundle(&inst, out_zip, ctx);
+                    self.start_export_diagnostics_bundle(inst, out_zip, ctx);
                 }
             }
             if dismiss_crash {
@@ -2329,7 +2332,7 @@ impl McwApp {
                         ui.add_space(10.0);
 
                         ui.label(RichText::new("Memory & Window").strong());
-                        let ram_cap = self.pc_ram_mb.max(4096).min(65536);
+                        let ram_cap = self.pc_ram_mb.clamp(4096, 65536);
                         ui.label(
                             RichText::new(format!("System RAM: {} MB", self.pc_ram_mb))
                                 .size(11.0)
