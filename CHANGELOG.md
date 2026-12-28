@@ -2,6 +2,38 @@
 
 All notable changes to **MCW Launcher: Rust Edition** are documented in this file.
 
+## [1.4.0] - 2026-12-28
+
+Consolidates `v1.4.0-beta.1`, `v1.4.0-beta.2`, and `v1.4.0-beta.3` into the stable `v1.4.0` release.
+
+### Added
+- **UI/UX Overhaul & Navigation Reflexes (`mcw-desktop`, `lang/`)**:
+  - Added top **Library (`⊞`)** grid button, bottom **`?` Help & Support** menu (**Report Issue...**, **Export Diagnostics (.zip)...**, **Changelog**, **Open Data Folder**, **About**), clickable Left Rail version label, **Tournament** in `Ctrl+K` Quick Search, **Skins & Capes...** inside the Account Switcher dropdown, and **Open Instance** jump button in **Installed Content Library**.
+  - Added launcher-wide `Enter`-to-submit support (`submitted_on_enter`) across confirmable single-line inputs and shared inline 2-step delete confirmation (`inline_danger_confirm_button` / `pending_inline_confirm`).
+  - Added **Tournament Retired-Instance 3-Day Grace Period & Safe Auto-Cleanup** (`mcw-providers`, `mcw-desktop`) with live-only manifest reconciliation, countdown warning banners, first-detection modal, **Keep as Normal Instance**, and **Delete Now**.
+- **Legacy Fabric-Family Modloaders, Prism `OneSixPatch` & `JarModMerger` (`mcw-models`, `mcw-minecraft`, `mcw-mods`, `mcw-providers`, `mcw-desktop`)**:
+  - Added **Babric** (`meta.babric.glass-launcher.net/v2`), **OrnitheMC** (`meta.ornithemc.net/v3`, `fabric-loader` endpoint), and **Legacy Fabric** (`meta.legacyfabric.net/v2`), preserving LWJGL `natives`/`downloads.classifiers`, synthesizing hybrid legacy JVM/game args, and allowing Fabric-format mods across all three loaders.
+  - Added `prism_patch.rs` (`mmc-pack.json`, `patches/*.json`, `mainJar`, `libraries` replacement vs `+libraries`, `MMC-hint: local`, `MMC-absoluteUrl`, `+tweakers`, `+jvmArgs`, `+agents`, `traits`/`+traits`, `compatibleJavaMajors`, `jarMods`, `appletClass` launchwrapper fallback, and `assetIndex` protection restricted to `net.minecraft`).
+  - Added deterministic SHA-256 cached `merge_jarmods` (`jarmod-merge-v2`) preserving directory entries and jarmod manifests/services while stripping base `META-INF/*` and signature files.
+  - Added `virtual` and `map_to_resources` legacy asset virtualization (`assets/virtual/<index_id>/` and `<game_dir>/resources/`) plus `${game_assets}` and `${auth_session}` placeholders.
+  - Upgraded `install_prism_zip` to detect Babric/OrnitheMC/Legacy Fabric UIDs (retaining `vanilla` when local `patches/<loader_uid>.json` is bundled), preserve `mmc-pack.json`/`patches/`/`jarmods/`/`libraries/`, import `instance.cfg` `iconKey` artwork, and disable mod repair/launch checks for patched/jarmod packs.
+  - Added legacy loader pickers (with **Show Snapshots / Beta** support in Instance Settings) and a collapsible **Patches & JarMods** card in the **Mods** tab.
+- **Smart Drag & Drop ZIP Recognition (`mcw-minecraft`, `mcw-desktop`)**:
+  - Added `inspect_zip_archive` recognizing **Modrinth**, **CurseForge**, **MCW Portable**, and **Prism / MultiMC** modpacks (including BTA archives), **Worlds**, **Shader Packs**, **Resource Packs**, and **Data Packs**, plus a live hover card (`READY TO IMPORT` / `CANNOT IMPORT` with exact reason) cached per hovered path.
+
+### Changed & Improved
+- **Workspace Declutter & Modals (`mcw-desktop`)**:
+  - Decluttered the Top Bar, moved **Instance Settings** into an explicit **`Settings`** sub-tab (with RAM sliders, sticky `Save`/`Discard`, and Linux-only GameMode/MangoHud gating), collapsed `SecurityStatus::Protected` to a compact Hero badge, rebuilt **Create Instance** with `Custom | Modpacks | Import` and version search filter, removed the duplicate detail panel in **Content Browser**, unified instance tab toolbars, raised **Launcher Settings** modal height cap to `820px`, shortened Startup Splash to `0.95s`, updated English/Vietnamese localization keys, and added **Report Issue...** / **Export Diagnostics (.zip)** on Crash Summary and error notices.
+- **Download Engine Throughput (`mcw-net`, `mcw-minecraft`, `mcw-providers`)**:
+  - Replaced `.seg.*` temp files and merge copy passes with zero-copy direct-offset writes into a single pre-allocated `.part` file (`set_len`).
+  - Added `compute_adaptive_segments`, skipped SHA-1 hashing when `expected_sha1` is absent, enabled `HEAD` range probing for unknown-size single-file downloads, widened HTTP/2 windows (`8 MiB` stream / `32 MiB` connection, 20s keep-alive, 64 idle pool/host), switched `download_batch` to largest-first (LPT) scheduling, and raised batch concurrency defaults (assets `32`, libraries `24`, modpacks `24`).
+
+### Fixed
+- **Modal-Scoped Notice & Error Banners (`mcw-desktop`)**:
+  - Scoped notices and errors strictly to their originating modal (`notice_banner_scope`, `reconcile_notice_scope`) so modal errors (e.g. **Accounts**) never leak onto the main launcher after closing.
+- **Better than Adventure! 8.0.1 & Legacy Launch Compatibility (`mcw-minecraft`, `mcw-desktop`)**:
+  - Replaced Mojang base libraries when `patches/net.minecraft.json` declares `"libraries"`, resolved `mainClass` from jarmod `META-INF/MANIFEST.MF` or `noapplet`/`legacyLaunch` traits, handled `FirstThreadOnMacOS`, matched Prism OS-arch rules (`windows-arm64`, `osx-arm64`, `linux-arm64`, `linux-arm32`), strictly enforced `compatibleJavaMajors`, ordered legacy `minecraftArguments` before dimension flags, handled omitted `assetIndex` gracefully, and fixed Library Grid click-to-open navigation.
+
 ## [1.4.0-beta.3] - 2026-12-28
 
 ### Added
@@ -156,8 +188,8 @@ All notable changes to **MCW Launcher: Rust Edition** are documented in this fil
   - Updated `Screenshot Preview` modal image height (`render_screenshot_preview_modal`) to scale proportionally with available modal height so the bottom rename and action bar remains visible on compact windows.
 
 ### Security
-- **Minecraft2Shell Protection Scope (`1.20.5`–`1.21.11`) (`mcw-minecraft`, `mcw-desktop`, `docs/security`)**:
-  - Added version scope classification (`classify_minecraft2shell_version` / `is_minecraft2shell_affected_version`) restricting automatic `MCW Security Agent` injection, pre-launch `MojangLibrarySync`, and the Pre-Launch Server Resource Pack RCE Guard strictly to **Minecraft `1.20.5`–`1.21.11`** (including `24w03a`–`25w53z` snapshots and modloader profiles) following Mojang's official FreeType `2.15.0+` patches across `26.1+` (`3.4.1-mojang-2.15.0` and `3.4.3-mojang-2.15.0`).
+- **Minecraft2Shell Protection Scope (`1.20.5`-`1.21.11`) (`mcw-minecraft`, `mcw-desktop`, `docs/security`)**:
+  - Added version scope classification (`classify_minecraft2shell_version` / `is_minecraft2shell_affected_version`) restricting automatic `MCW Security Agent` injection, pre-launch `MojangLibrarySync`, and the Pre-Launch Server Resource Pack RCE Guard strictly to **Minecraft `1.20.5`-`1.21.11`** (including `24w03a`-`25w53z` snapshots and modloader profiles) following Mojang's official FreeType `2.15.0+` patches across `26.1+` (`3.4.1-mojang-2.15.0` and `3.4.3-mojang-2.15.0`).
   - Versions `<= 1.20.4` and `> 1.21.11` (`26.1+`) now assess immediately as **`PROTECTED`** in the Workspace Security Bar and launch cleanly without runtime agent attachment, manifest sync delay, or Server RP RCE warnings.
 
 ---
@@ -181,7 +213,7 @@ All notable changes to **MCW Launcher: Rust Edition** are documented in this fil
   - Added an inline **`Sync & Verify`** button directly on the Workspace Security Status bar (auto-hidden when `PROTECTED`), removed duplicated status label prefixes, and cached SHA-1-verified Mojang version metadata immediately during sync so unlaunched instances transition out of `UNKNOWN` right away.
   - Added Windows PE `VERSIONINFO` metadata in `apps/desktop/build.rs` and `apps/updater/build.rs`, generated `SHA256SUMS.txt` release manifests, wired optional SignPath Foundation Authenticode signing + `Get-AuthenticodeSignature` verification for both **`MCW-Launcher.exe`** and **`mcw-updater.exe`** in `.github/workflows/release.yml`, and documented Windows SmartScreen / Authenticode trust preparation in `docs/security/WINDOWS_SIGNING.md`.
 - **Transactional Repair Center Rebuild (`mcw-minecraft`, `mcw-desktop`)**:
-  - Rebuilt `RepairService::repair_instance` with transactional backup/rollback staging across Vanilla, Fabric, Quilt, Forge, and NeoForge—re-verifying client JARs, libraries, and assets, clearing `last_launch_crashed`, and strictly preserving `saves/`, `mods/`, and `options.txt`—alongside the restored footer **`Repair`** button and live progress bar inside *Repair Center & Health*.
+  - Rebuilt `RepairService::repair_instance` with transactional backup/rollback staging across Vanilla, Fabric, Quilt, Forge, and NeoForge-re-verifying client JARs, libraries, and assets, clearing `last_launch_crashed`, and strictly preserving `saves/`, `mods/`, and `options.txt`-alongside the restored footer **`Repair`** button and live progress bar inside *Repair Center & Health*.
 
 ---
 
@@ -189,12 +221,12 @@ All notable changes to **MCW Launcher: Rust Edition** are documented in this fil
 
 ### Security
 - **Two-Layer Minecraft2Shell Security Hotfix (`mcw-runtime`, `mcw-minecraft`, `mcw-desktop`, `tools/mcw_security_agent`)**:
-  - **Layer 1 — Mojang FreeType Library Sync (`MojangLibrarySync`, `LibraryManager`, `VersionManifestService`)**: Refreshes official `version_manifest_v2.json` and verifies SHA-1 checksums to detect and apply Mojang's patched **`org.lwjgl:lwjgl-freetype:3.4.3-mojang-2.15.0`** (`FreeType 2.15.0`, shipped on `26.3` and `26.4-pre-1`), cleaning stale FreeType natives while leaving unrelated dependencies untouched and providing full transactional backup + automatic rollback on failure or offline interruption.
-  - **Layer 2 — Independent Runtime Mitigation (`MCW Security Agent` / `mcw-security-agent.jar`)**: Pure-Java `--release 8` instrumentation agent attached automatically **only** to instances with unpatched `lwjgl-freetype` (`1.20.5`–`1.21.11`, `26.1`–`26.2`), forcing `FT_LOAD_NO_HINTING` (`0x2`) across `nFT_Load_Glyph`, `nFT_Load_Char`, `FT_Load_Glyph`, and `FT_Load_Char` to block `Ins_SHZ` hinting bytecode exploits. Emits a verified runtime status handshake (`mcw-security-agent-status.json`: `INITIALIZED` -> `ACTIVE_VERIFIED` / `INCOMPATIBLE` / `FAILED`), validates Java 8+ compatibility, omits automatically once patched Mojang FreeType is verified on disk, and supports clean independent uninstallation.
+  - **Layer 1 - Mojang FreeType Library Sync (`MojangLibrarySync`, `LibraryManager`, `VersionManifestService`)**: Refreshes official `version_manifest_v2.json` and verifies SHA-1 checksums to detect and apply Mojang's patched **`org.lwjgl:lwjgl-freetype:3.4.3-mojang-2.15.0`** (`FreeType 2.15.0`, shipped on `26.3` and `26.4-pre-1`), cleaning stale FreeType natives while leaving unrelated dependencies untouched and providing full transactional backup + automatic rollback on failure or offline interruption.
+  - **Layer 2 - Independent Runtime Mitigation (`MCW Security Agent` / `mcw-security-agent.jar`)**: Pure-Java `--release 8` instrumentation agent attached automatically **only** to instances with unpatched `lwjgl-freetype` (`1.20.5`-`1.21.11`, `26.1`-`26.2`), forcing `FT_LOAD_NO_HINTING` (`0x2`) across `nFT_Load_Glyph`, `nFT_Load_Char`, `FT_Load_Glyph`, and `FT_Load_Char` to block `Ins_SHZ` hinting bytecode exploits. Emits a verified runtime status handshake (`mcw-security-agent-status.json`: `INITIALIZED` -> `ACTIVE_VERIFIED` / `INCOMPATIBLE` / `FAILED`), validates Java 8+ compatibility, omits automatically once patched Mojang FreeType is verified on disk, and supports clean independent uninstallation.
 - **MCW Security Manager (`SecurityManager`)**:
   - Evaluates merged dependencies, on-disk SHA-1s, Java runtime compatibility, runtime verification status, and policy into 4 transparent states (**`PROTECTED`**, **`PARTIALLY_PROTECTED`**, **`UNPROTECTED`**, **`UNKNOWN`**) always accompanied by a clear human-readable description in Workspace, *Launcher Settings -> Security*, Launch Logs, and Pre-Launch confirmation prompts.
 - **Signed Remote Security Policy (`SecurityPolicyService`, `ring` Ed25519)**:
-  - Verifies remote policy metadata envelopes with Ed25519 signatures and explicit expiration checks (pure declarative metadata—no remote code execution) with offline baseline fallback (`3.4.3-mojang-2.15.0` verified SHA-1s).
+  - Verifies remote policy metadata envelopes with Ed25519 signatures and explicit expiration checks (pure declarative metadata-no remote code execution) with offline baseline fallback (`3.4.3-mojang-2.15.0` verified SHA-1s).
 - **Pre-Launch Server Resource Pack Warning Modal (`mcw_modal_security_rp_confirm`)**:
   - Scans `servers.dat` before launching FreeType-enabled versions for `acceptTextures = 1` auto-accept servers and shows the instance's full security assessment description, per-server **Delete Server**, **I know what I'm doing (Trust & Don't Ask Again)**, and **Cancel Launch** controls.
 
@@ -314,7 +346,7 @@ All notable changes to **MCW Launcher: Rust Edition** are documented in this fil
   - Added an independent **`Disable pre-launch dependency checking`** option (checked by default) when exporting `.mcwpack` archives and in per-instance *Instance Settings* (`disable_launch_checking`).
 - **Safe `C:` / `os error 5` Handling & World Migration in `mcw-updater.exe` & Desktop**:
   - Updated standalone `mcw-updater.exe` (`apps/updater`) to detect non-writable install folders (such as protected `C:` locations) and `os error 5 (Access is Denied)` during binary replacement, redirecting into `%LOCALAPPDATA%\MCWLauncher` (`~/.local/share/mcw-launcher` on Linux).
-  - Added a 5-second safety countdown dialog before actions unlock, offering **`Backup & Move (Recommended)`** (ZIP backup + user data & `saves/` worlds migration), **`Move Directly (Faster, risky)`**, and **`Cancel (Move Manually)`** when existing user data/worlds are found, or a single **`OK`** button when clean — mirrored by a startup write-probe In-App Modal guard in `mcw-desktop`.
+  - Added a 5-second safety countdown dialog before actions unlock, offering **`Backup & Move (Recommended)`** (ZIP backup + user data & `saves/` worlds migration), **`Move Directly (Faster, risky)`**, and **`Cancel (Move Manually)`** when existing user data/worlds are found, or a single **`OK`** button when clean - mirrored by a startup write-probe In-App Modal guard in `mcw-desktop`.
 - **Thorough Online / Offline Detection (`ConnectivityMonitor` v2)**:
   - Upgraded connectivity probing to race 4 independent endpoints concurrently (`api.modrinth.com`, `sessionserver.mojang.com`, `piston-meta.mojang.com`, `api.adoptium.net`) with a `3.5s` timeout and periodic background polling (`15s` while `Offline`, `45s` while `Online`).
   - Added an always-visible clickable **`Online`** / **`Offline`** indicator pill in the top bar and guarded network-only actions (manual update check, Microsoft login, Changelog refresh) when offline while allowing offline-account launches.
@@ -342,7 +374,7 @@ All notable changes to **MCW Launcher: Rust Edition** are documented in this fil
   - Added `ModScanner::scan_dir_cached` (`cache/mod_metadata/<instance_id>.json`) to eliminate redundant `.jar` ZIP parsing across restarts.
   - Enabled automatic SHA-256 `ContentStore::try_hardlink_from_store` in `.mrpack` modpack installs and `ContentStore::adopt` for downloaded mods `>= 64 KiB`.
 - **Runtime Security, Custom Lifecycle Hooks & Real-Time Folder Watcher**:
-  - Automatically injected Log4Shell mitigation (`-Dlog4j2.formatMsgNoLookups=true`) for vulnerable Minecraft `1.7`–`1.18.1` versions.
+  - Automatically injected Log4Shell mitigation (`-Dlog4j2.formatMsgNoLookups=true`) for vulnerable Minecraft `1.7`-`1.18.1` versions.
   - Added per-instance `Pre-launch command`, `Wrapper command`, `Post-exit command`, `KEY=VALUE` environment variables (`$INST_NAME`, `$INST_ID`, `$INST_DIR`, `$INST_MC_DIR`, `$INST_JAVA`), and Linux **GameMode** (`gamemoderun`) / **MangoHud** (`mangohud`) toggles in **Instance Settings**.
   - Added debounced real-time directory watching (`notify`) on the active instance's visible `mods/`, `resourcepacks/`, `shaderpacks/`, or `screenshots/` folder.
 - **Bundled `JetBrains Mono` Font (`SIL OFL-1.1`)**: Embedded static `JetBrainsMono-Regular.ttf` as the default `Monospace` font across logs and paths, plus `"JetBrains Mono (Bundled)"` selectable in **Appearance -> Font**, with attribution in **About** and `assets/fonts/JetBrainsMono-OFL.txt`.
@@ -363,7 +395,7 @@ All notable changes to **MCW Launcher: Rust Edition** are documented in this fil
 - **Sticky Tab Counts Across Instance Tabs**: Preserved loaded item counts (`Mods (306)`, `Worlds (...)`, `Resource packs (...)`, `Shaders (...)`, `Screenshots (...)`, `Backups (...)`) when switching to other tabs within the same instance, updating live on asynchronous tab reloads and clearing automatically when switching to a different instance.
 - **Single Active-Window Notification Banner**: Removed duplicate notice rendering in `Mod & Modpacks`, gated the main `CentralPanel` banner when any modal is open, scoped in-app modal notice display to the single highest-priority active modal (`topmost_notice_modal`), and added unified notice display inside *Launcher Settings* so notifications only appear once in the currently active window.
 - **Immediate Download Speed Hiding When Idle**: Snapped `current_download_bps` immediately to `0.0` when sampled network byte delta is zero and suppressed the speed indicator whenever no unpaused/unfinished download task is actively running.
-- **Rendered Markdown Release Notes in Update Dialog**: Replaced raw Markdown text in the Update Dialog with formatted rich-text Markdown rendering supporting headings (`#`–`####`), horizontal rules, fenced code blocks, blockquotes, nested bullet/numbered lists, bold, italic, inline code, and styled links.
+- **Rendered Markdown Release Notes in Update Dialog**: Replaced raw Markdown text in the Update Dialog with formatted rich-text Markdown rendering supporting headings (`#`-`####`), horizontal rules, fenced code blocks, blockquotes, nested bullet/numbered lists, bold, italic, inline code, and styled links.
 - **Comprehensive Global Launcher Event Log**: Expanded Global Log retention to 2,000 entries with `[HH:MM:SS]` UTC timestamps and recorded full lifecycle diagnostics (version manifest loads, deduplicated download/launch stages, update checks & installs, modpack/mod/content pack operations, Java/repair/backup actions, and notification banners).
 
 ---
@@ -414,7 +446,7 @@ All notable changes to **MCW Launcher: Rust Edition** are documented in this fil
 ## [0.15.0-beta.1] - 2026-11-21
 
 ### Added
-- **Custom System Font, UI Scale & Font Size Controls**: Added SFNT font discovery (`scan_system_fonts()`), `UI Font` `ComboBox` selector (`Default (System UI)` + installed `.ttf`/`.otf` fonts), live `UI Scale` (`75%`–`175%`), `Font Size` (`10`–`22 px`) controls, and English/Vietnamese preview in *Launcher Settings -> Appearance*, persisted in `LauncherPrefs`.
+- **Custom System Font, UI Scale & Font Size Controls**: Added SFNT font discovery (`scan_system_fonts()`), `UI Font` `ComboBox` selector (`Default (System UI)` + installed `.ttf`/`.otf` fonts), live `UI Scale` (`75%`-`175%`), `Font Size` (`10`-`22 px`) controls, and English/Vietnamese preview in *Launcher Settings -> Appearance*, persisted in `LauncherPrefs`.
 - **Safe Import / Migration from MCW Launcher Python (`mcw_vp_python_import`)**: Added read-only `inspect_python_launcher` and copy-only `migrate_from_python_launcher` in `mcw-storage`, supporting both modern Python 2.x/v0.5+ flat instances (UUID `id` remapping, nested `settings.json`, `icon_origin` objects, `.mcw/*-pack.json` and `mod-provenance.json` schema normalization, Java runtime path sanitization) and legacy 1.8.x `.minecraft/` layouts, plus optional global settings, Java runtimes (`runtimes/java-*`), custom themes, conflict strategy (`Skip` / `RenameImported`), and clear DPAPI `accounts.db` re-login warning. Accessible from *Launcher Settings -> Storage* and *Create Instance -> Modpacks*.
 - **Full English i18n Key Coverage & Language Completion Indicator**: Populated all missing desktop UI keys in `lang/en-US.json` (while preserving `lang/vi-VN.json` for manual translation) and added dynamic translation completeness calculation (`LanguageManager::translation_completion`) displaying completion `%` and incomplete-translation guidance inside First-Run Setup Step 1 and *Launcher Settings -> General*.
 
