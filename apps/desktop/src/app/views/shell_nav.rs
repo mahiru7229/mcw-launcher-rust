@@ -80,6 +80,7 @@ impl McwApp {
         }
         self.create_tab = CreateInstanceTab::Custom;
         self.create_name.clear();
+        self.create_version_search.clear();
         self.create_error = None;
         self.create_enable_lan_agent = false;
         self.archive_enable_lan_agent = false;

@@ -80,7 +80,7 @@ impl McwApp {
         let vp_ctx = ctx;
         let screen = ctx.screen_rect();
         let modal_w = (screen.width() - 80.0).clamp(420.0, 900.0);
-        let modal_h = (screen.height() - 90.0).clamp(320.0, 620.0);
+        let modal_h = (screen.height() - 90.0).clamp(320.0, 820.0);
         let opened_at = *self.settings_open_since.get_or_insert_with(Instant::now);
         let fade_secs = self.motion_secs(0.15);
         let fade = if fade_secs <= 0.0 {

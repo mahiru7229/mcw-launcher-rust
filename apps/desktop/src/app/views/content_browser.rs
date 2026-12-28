@@ -238,6 +238,18 @@ impl McwApp {
                         close_requested = true;
                     }
                 });
+            } else {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(
+                            Button::new("Installed Library...")
+                                .corner_radius(CornerRadius::same(10)),
+                        )
+                        .clicked()
+                    {
+                        self.open_content_library_window(key_ctx);
+                    }
+                });
             }
         });
 
@@ -520,10 +532,19 @@ impl McwApp {
 
         ui.add_space(10.0);
 
-        // Split Body: Master Result List (left) + Detail Card (right)
+        // Split Body: Master Result List (left) + Detail Card (right, hidden when inline detail is open)
         let avail = ui.available_size();
-        let detail_w = (avail.x * 0.34).clamp(280.0, 340.0);
-        let list_w = (avail.x - detail_w - 12.0).max(260.0);
+        let show_side_detail = !self.browser_inline_detail_open;
+        let detail_w = if show_side_detail {
+            (avail.x * 0.34).clamp(280.0, 340.0)
+        } else {
+            0.0
+        };
+        let list_w = if show_side_detail {
+            (avail.x - detail_w - 12.0).max(260.0)
+        } else {
+            avail.x.max(260.0)
+        };
         let body_h = avail.y.max(200.0);
 
         ui.horizontal_top(|ui| {
@@ -959,9 +980,9 @@ impl McwApp {
                                                             );
                                                             ui.add_space(6.0);
                                                             let right_reserve = if has_cart_btn {
-                                                                245.0
+                                                                210.0
                                                             } else {
-                                                                170.0
+                                                                145.0
                                                             };
                                                             let text_w =
                                                                 (card_w - 40.0 - 16.0 - right_reserve)
@@ -1192,6 +1213,7 @@ impl McwApp {
                             },
                         );
 
+                        if show_side_detail {
                         ui.add_space(10.0);
 
                         // Right Detail Panel (explicit top-down layout)
@@ -1430,6 +1452,7 @@ impl McwApp {
                                     });
                             },
                         );
+                        }
                     });
 
         ContentBrowserActions {

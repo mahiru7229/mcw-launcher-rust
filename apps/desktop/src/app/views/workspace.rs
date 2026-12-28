@@ -2077,18 +2077,21 @@ impl McwApp {
         let mut dirty_discard_now = false;
         let mut apply_runtime = false;
         let mut install_java_major: Option<u32> = None;
+        let mut open_java_mgr = false;
         let mut optifine_install_mods = false;
         let mut optifine_launch_installer = false;
         let mut optifine_uninstall = false;
 
         if self.instance_settings_dirty {
-            Frame::new()
-                .fill(p.surface)
-                .stroke(Stroke::new(1.0_f32, p.warning))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(egui::Margin::symmetric(12, 8))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+            egui::TopBottomPanel::bottom("inst_settings_sticky_footer")
+                .frame(
+                    Frame::new()
+                        .fill(p.surface)
+                        .stroke(Stroke::new(1.0_f32, p.warning))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(12, 8)),
+                )
+                .show_inside(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new("Unsaved changes in Instance Settings.")
@@ -2108,7 +2111,6 @@ impl McwApp {
                         });
                     });
                 });
-            ui.add_space(6.0);
         }
 
         let is_pack_default = self.cached_is_modpack(inst);
@@ -2327,14 +2329,35 @@ impl McwApp {
                         ui.add_space(10.0);
 
                         ui.label(RichText::new("Memory & Window").strong());
-                        ui.add_space(6.0);
+                        let ram_cap = self.pc_ram_mb.max(4096).min(65536);
+                        ui.label(
+                            RichText::new(format!("System RAM: {} MB", self.pc_ram_mb))
+                                .size(11.0)
+                                .color(p.text_muted),
+                        );
+                        ui.add_space(4.0);
 
-                        ui.horizontal(|ui| {
-                            ui.label("Min RAM (MB):");
-                            ui.add(egui::DragValue::new(&mut settings.min_memory).range(256..=32768));
-                            ui.label("Max RAM (MB):");
-                            ui.add(egui::DragValue::new(&mut settings.max_memory).range(512..=65536));
-                        });
+                        ui.add(
+                            egui::Slider::new(&mut settings.min_memory, 256..=ram_cap)
+                                .step_by(256.0)
+                                .suffix(" MB")
+                                .text("Min RAM"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut settings.max_memory, 512..=ram_cap)
+                                .step_by(256.0)
+                                .suffix(" MB")
+                                .text("Max RAM"),
+                        );
+                        if settings.min_memory > settings.max_memory {
+                            ui.label(
+                                RichText::new(
+                                    "Warning: Min RAM is higher than Max RAM.",
+                                )
+                                .size(11.5)
+                                .color(p.warning),
+                            );
+                        }
 
                         ui.horizontal(|ui| {
                             ui.label("Width:");
@@ -2357,29 +2380,35 @@ impl McwApp {
                             .map(|p| p.display().to_string())
                             .unwrap_or_else(|| "Automatic (recommended)".to_string());
 
-                        egui::ComboBox::from_label("Java Executable")
-                            .selected_text(current_java_label)
-                            .width(420.0)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut settings.java_path,
-                                    None,
-                                    "Automatic (recommended)",
-                                );
-                                for j in &self.java_installations {
-                                    let label = format!(
-                                        "Java {} ({}) - {}",
-                                        j.major,
-                                        j.version_string,
-                                        j.path.display()
-                                    );
+                        ui.horizontal_wrapped(|ui| {
+                            egui::ComboBox::from_label("Java Executable")
+                                .selected_text(current_java_label)
+                                .width(360.0)
+                                .truncate()
+                                .show_ui(ui, |ui| {
                                     ui.selectable_value(
                                         &mut settings.java_path,
-                                        Some(j.path.clone()),
-                                        label,
+                                        None,
+                                        "Automatic (recommended)",
                                     );
-                                }
-                            });
+                                    for j in &self.java_installations {
+                                        let label = format!(
+                                            "Java {} ({}) - {}",
+                                            j.major,
+                                            j.version_string,
+                                            j.path.display()
+                                        );
+                                        ui.selectable_value(
+                                            &mut settings.java_path,
+                                            Some(j.path.clone()),
+                                            label,
+                                        );
+                                    }
+                                });
+                            if ui.button("Manage Java Runtimes...").clicked() {
+                                open_java_mgr = true;
+                            }
+                        });
 
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
@@ -2487,21 +2516,20 @@ impl McwApp {
                                 );
                                 ui.end_row();
                             });
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            let gm_lbl = if cfg!(target_os = "linux") {
-                                "Enable GameMode (gamemoderun)"
-                            } else {
-                                "Enable GameMode (gamemoderun, Linux)"
-                            };
-                            let mh_lbl = if cfg!(target_os = "linux") {
-                                "Enable MangoHud (mangohud)"
-                            } else {
-                                "Enable MangoHud (mangohud, Linux)"
-                            };
-                            ui.checkbox(&mut settings.enable_gamemode, gm_lbl);
-                            ui.checkbox(&mut settings.enable_mangohud, mh_lbl);
-                        });
+                        #[cfg(target_os = "linux")]
+                        {
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(
+                                    &mut settings.enable_gamemode,
+                                    "Enable GameMode (gamemoderun)",
+                                );
+                                ui.checkbox(
+                                    &mut settings.enable_mangohud,
+                                    "Enable MangoHud (mangohud)",
+                                );
+                            });
+                        }
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new("Environment variables (KEY=VALUE, one per line):")
@@ -2715,6 +2743,9 @@ impl McwApp {
         }
         if let Some(major) = install_java_major {
             self.start_java_install(major, ctx);
+        }
+        if open_java_mgr {
+            self.open_java_manager_window(ctx);
         }
     }
 }

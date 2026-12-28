@@ -157,23 +157,77 @@ impl McwApp {
     pub(crate) fn render_modals(&mut self, ctx: &egui::Context) {
         let p = self.palette;
 
-        // 1. Create Instance (2 tabs: Custom | Modpacks) In-App Centered Modal
+        // 1. Create Instance (3 tabs: Custom | Modpacks | Import) In-App Centered Modal
         if self.show_create_modal {
             let mut open = self.show_create_modal;
             let mut browse_modpacks_clicked = false;
             let mut open_py_import = false;
             let mut open_universal_import = false;
+            let mut do_create_custom = false;
+            let mut do_import_archive = false;
             let notice = self.modal_notice_for("mcw_modal_create_instance");
             let (keep_open, dismiss_notice) = render_in_app_modal(
                 ctx,
                 "mcw_modal_create_instance",
                 "Create Instance",
-                [600.0, 510.0],
+                [600.0, 520.0],
                 [460.0, 380.0],
                 p,
                 notice.as_ref(),
                 |ui| {
-                    let is_custom = matches!(self.create_tab, CreateInstanceTab::Custom);
+                    let active_tab = self.create_tab;
+                    egui::TopBottomPanel::bottom("create_instance_footer")
+                        .frame(
+                            Frame::new()
+                                .fill(p.surface)
+                                .stroke(Stroke::new(1.0_f32, p.border))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(egui::Margin::symmetric(10, 8)),
+                        )
+                        .show_inside(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                match active_tab {
+                                    CreateInstanceTab::Custom => {
+                                        let create_btn = Button::new(
+                                            RichText::new(self.t("instance.create.title"))
+                                                .color(p.accent_text)
+                                                .strong(),
+                                        )
+                                        .fill(p.accent);
+                                        if ui.add(create_btn).clicked() {
+                                            do_create_custom = true;
+                                        }
+                                        if ui.button(self.t("common.cancel")).clicked() {
+                                            open = false;
+                                        }
+                                    }
+                                    CreateInstanceTab::Modpacks => {
+                                        if ui.button(self.t("common.close")).clicked() {
+                                            open = false;
+                                        }
+                                    }
+                                    CreateInstanceTab::ImportArchive => {
+                                        let import_btn = Button::new(
+                                            RichText::new(if self.installing_archive_count > 0 {
+                                                "Import Another Modpack"
+                                            } else {
+                                                "Import Archive"
+                                            })
+                                            .color(p.accent_text)
+                                            .strong(),
+                                        )
+                                        .fill(p.accent);
+                                        if ui.add(import_btn).clicked() {
+                                            do_import_archive = true;
+                                        }
+                                        if ui.button(self.t("common.close")).clicked() {
+                                            open = false;
+                                        }
+                                    }
+                                }
+                            });
+                        });
+
                     Frame::new()
                         .fill(p.surface)
                         .stroke(Stroke::new(1.0_f32, p.border))
@@ -181,8 +235,12 @@ impl McwApp {
                         .inner_margin(egui::Margin::symmetric(5, 4))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                for (custom_tab, lbl) in [(true, "Custom"), (false, "Modpacks")] {
-                                    let active = is_custom == custom_tab;
+                                for (tab_val, lbl) in [
+                                    (CreateInstanceTab::Custom, "Custom"),
+                                    (CreateInstanceTab::Modpacks, "Modpacks"),
+                                    (CreateInstanceTab::ImportArchive, "Import"),
+                                ] {
+                                    let active = self.create_tab == tab_val;
                                     let pill = Button::new(
                                         RichText::new(lbl).strong().size(12.5).color(if active {
                                             p.text
@@ -202,355 +260,387 @@ impl McwApp {
                                     })
                                     .corner_radius(CornerRadius::same(8));
                                     if ui.add(pill).clicked() {
-                                        self.create_tab = if custom_tab {
-                                            CreateInstanceTab::Custom
-                                        } else {
-                                            CreateInstanceTab::ImportArchive
-                                        };
+                                        self.create_tab = tab_val;
                                     }
                                 }
                             });
                         });
                     ui.add_space(10.0);
 
-                    if is_custom {
-                        ui.label(self.t("common.name"));
-                        ui.text_edit_singleline(&mut self.create_name);
-                        ui.add_space(6.0);
-
-                        ui.label(self.t("instance.minecraft_version"));
-                        let snap_label = self.t("instance.create.show_non_release").to_string();
-                        ui.checkbox(&mut self.create_show_snapshots, snap_label);
-                        egui::ComboBox::from_id_salt("create_mc_version")
-                            .selected_text(&self.create_version)
-                            .width(260.0)
-                            .show_ui(ui, |ui| {
-                                for (ver_id, ver_type) in &self.available_versions {
-                                    if !self.create_show_snapshots && ver_type != "release" {
-                                        continue;
-                                    }
-                                    let label = if ver_type == "release" {
-                                        ver_id.clone()
-                                    } else {
-                                        format!("{ver_id} ({})", display_version_type(ver_type))
-                                    };
-                                    ui.selectable_value(
-                                        &mut self.create_version,
-                                        ver_id.clone(),
-                                        label,
-                                    );
-                                }
-                            });
-                        ui.add_space(6.0);
-
-                        ui.label(self.t("instance.mod_loader"));
-                        let create_loader_disp = display_loader_name(&self.create_loader);
-                        egui::ComboBox::from_id_salt("create_mod_loader_combo")
-                            .selected_text(&create_loader_disp)
-                            .width(200.0)
-                            .show_ui(ui, |ui| {
-                                for loader in ["vanilla", "fabric", "quilt", "forge", "neoforge"] {
-                                    ui.selectable_value(
-                                        &mut self.create_loader,
-                                        loader.to_string(),
-                                        display_loader_name(loader),
-                                    );
-                                }
-                            });
-
-                        ui.add_space(6.0);
-                        let lan_lbl = self.t("instance.create.enable_lan_agent").to_string();
-                        ui.checkbox(&mut self.create_enable_lan_agent, &lan_lbl);
-
-                        if let Some(ref err) = self.create_error {
-                            ui.add_space(4.0);
-                            ui.label(RichText::new(err).color(p.danger));
-                        }
-
-                        ui.add_space(12.0);
-                        ui.horizontal(|ui| {
-                            let create_btn = Button::new(
-                                RichText::new(self.t("instance.create.title"))
-                                    .color(p.accent_text)
-                                    .strong(),
-                            )
-                            .fill(p.accent);
-                            if ui.add(create_btn).clicked() {
-                                let store = InstanceStore::new(&self.paths);
-                                let mod_loader = ModLoader {
-                                    name: self.create_loader.clone(),
-                                    version: if self.create_loader == "vanilla" {
-                                        "-1".to_string()
-                                    } else {
-                                        "latest".to_string()
-                                    },
-                                };
-                                match store.create_instance(
-                                    &self.create_name,
-                                    &self.create_version,
-                                    mod_loader,
-                                ) {
-                                    Ok((created, mut inst_settings)) => {
-                                        inst_settings.min_memory = self.prefs.default_min_memory;
-                                        inst_settings.max_memory = self.prefs.default_max_memory;
-                                        inst_settings.width = self.prefs.default_width;
-                                        inst_settings.height = self.prefs.default_height;
-                                        inst_settings.fullscreen = self.prefs.default_fullscreen;
-                                        if !self.prefs.default_java_path.trim().is_empty() {
-                                            inst_settings.java_path = Some(PathBuf::from(
-                                                self.prefs.default_java_path.trim(),
-                                            ));
-                                        }
-                                        apply_lan_agent_option(
-                                            &mut inst_settings,
-                                            self.create_enable_lan_agent,
-                                        );
-                                        let _ = store
-                                            .save_settings(&created.instance_id, &inst_settings);
-                                        open = false;
-                                        self.selected_instance_id = Some(created.instance_id);
-                                        self.reload_instances();
-                                        self.notice_banner = Some((
-                                            format!("Created instance '{}'.", created.name),
-                                            false,
-                                        ));
-                                    }
-                                    Err(e) => {
-                                        self.create_error = Some(e.to_string());
-                                    }
-                                }
-                            }
-                            if ui.button(self.t("common.cancel")).clicked() {
-                                open = false;
-                            }
-                        });
-                    } else {
-                        // Modpacks tab: Navigate to Mod & Modpacks -> Modpacks or Import Local Archive
-                        Frame::new()
-                                .fill(p.surface)
-                                .stroke(Stroke::new(1.0_f32, p.border))
-                                .corner_radius(CornerRadius::same(12))
-                                .inner_margin(egui::Margin::same(12))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.label(
-                                        RichText::new("Browse Online Modpacks")
-                                            .strong()
-                                            .color(p.text),
-                                    );
-                                    ui.label(
-                                        RichText::new(
-                                            "Open the Mod & Modpacks -> Modpacks page to browse Modrinth, CurseForge, FTB, ATLauncher, and Technic modpacks.",
-                                        )
-                                        .size(11.5)
-                                        .color(p.text_muted),
-                                    );
-                                    ui.add_space(8.0);
-                                    let browse_btn = Button::new(
-                                        RichText::new("Browse Modpacks...")
-                                            .color(p.accent_text)
-                                            .strong(),
-                                    )
-                                    .fill(p.accent);
-                                    if ui.add(browse_btn).clicked() {
-                                        browse_modpacks_clicked = true;
-                                        open = false;
-                                    }
-                                });
-
-                        ui.add_space(10.0);
-
-                        Frame::new()
-                                .fill(p.surface)
-                                .stroke(Stroke::new(1.0_f32, p.border))
-                                .corner_radius(CornerRadius::same(12))
-                                .inner_margin(egui::Margin::same(12))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.label(
-                                        RichText::new(
-                                            "Import Local Archive (.mcwpack, .mrpack, or CurseForge .zip)",
-                                        )
-                                        .strong()
-                                        .color(p.text),
-                                    );
+                    ScrollArea::vertical()
+                        .id_salt("create_instance_body_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            match self.create_tab {
+                                CreateInstanceTab::Custom => {
+                                    ui.label(self.t("common.name"));
+                                    ui.text_edit_singleline(&mut self.create_name);
                                     ui.add_space(6.0);
+
+                                    ui.label(self.t("instance.minecraft_version"));
+                                    let snap_label =
+                                        self.t("instance.create.show_non_release").to_string();
                                     ui.horizontal_wrapped(|ui| {
-                                        let te_w = (ui.available_width() - 96.0).clamp(180.0, 390.0);
-                                        if ui
-                                            .add(
-                                                TextEdit::singleline(&mut self.modpack_path_input)
-                                                    .hint_text(
-                                                        "Select or paste path to .mcwpack / .mrpack / .zip...",
-                                                    )
-                                                    .desired_width(te_w),
-                                            )
-                                            .changed()
-                                        {
-                                            self.inspect_local_archive_optional_files();
-                                        }
-                                        if ui.button(self.t("instance_defaults.java.browse")).clicked() {
-                                            if let Some(p) = pick_file_dialog(
-                                                "Select Modpack / Instance Package",
-                                                "MCW & Modpack Archives (*.mcwpack;*.mrpack;*.zip)|*.mcwpack;*.mrpack;*.zip|All Files (*.*)|*.*",
-                                            ) {
-                                                self.modpack_path_input = p.display().to_string();
-                                                self.modpack_name_input.clear();
-                                                self.inspect_local_archive_optional_files();
-                                            }
-                                        }
+                                        ui.checkbox(&mut self.create_show_snapshots, snap_label);
+                                        ui.add(
+                                            TextEdit::singleline(&mut self.create_version_search)
+                                                .hint_text("Filter versions...")
+                                                .desired_width(170.0),
+                                        );
                                     });
+                                    let ver_q =
+                                        self.create_version_search.trim().to_ascii_lowercase();
+                                    egui::ComboBox::from_id_salt("create_mc_version")
+                                        .selected_text(&self.create_version)
+                                        .width(260.0)
+                                        .show_ui(ui, |ui| {
+                                            for (ver_id, ver_type) in &self.available_versions {
+                                                if !self.create_show_snapshots
+                                                    && ver_type != "release"
+                                                {
+                                                    continue;
+                                                }
+                                                if !ver_q.is_empty()
+                                                    && !ver_id
+                                                        .to_ascii_lowercase()
+                                                        .contains(&ver_q)
+                                                {
+                                                    continue;
+                                                }
+                                                let label = if ver_type == "release" {
+                                                    ver_id.clone()
+                                                } else {
+                                                    format!(
+                                                        "{ver_id} ({})",
+                                                        display_version_type(ver_type)
+                                                    )
+                                                };
+                                                ui.selectable_value(
+                                                    &mut self.create_version,
+                                                    ver_id.clone(),
+                                                    label,
+                                                );
+                                            }
+                                        });
                                     ui.add_space(6.0);
-                                    ui.label("Instance Name Override (optional):");
-                                    ui.add(
-                                        TextEdit::singleline(&mut self.modpack_name_input)
-                                            .hint_text("Leave blank to use modpack name")
-                                            .desired_width(300.0),
-                                    );
+
+                                    ui.label(self.t("instance.mod_loader"));
+                                    let create_loader_disp =
+                                        display_loader_name(&self.create_loader);
+                                    egui::ComboBox::from_id_salt("create_mod_loader_combo")
+                                        .selected_text(&create_loader_disp)
+                                        .width(200.0)
+                                        .show_ui(ui, |ui| {
+                                            for loader in
+                                                ["vanilla", "fabric", "quilt", "forge", "neoforge"]
+                                            {
+                                                ui.selectable_value(
+                                                    &mut self.create_loader,
+                                                    loader.to_string(),
+                                                    display_loader_name(loader),
+                                                );
+                                            }
+                                        });
+
                                     ui.add_space(6.0);
                                     let lan_lbl =
                                         self.t("instance.create.enable_lan_agent").to_string();
-                                    ui.checkbox(&mut self.archive_enable_lan_agent, &lan_lbl);
-                                    if !self.archive_optional_files.is_empty() {
-                                        ui.add_space(6.0);
-                                        let opt_hdr = self
-                                            .t("modrinth.modpack.optional_files")
-                                            .to_string();
-                                        ui.checkbox(&mut self.archive_include_optional, &opt_hdr);
-                                        if self.archive_include_optional {
-                                            ui.horizontal(|ui| {
-                                                if ui.small_button("Select All").clicked() {
-                                                    self.archive_selected_optional_ids = self
-                                                        .archive_optional_files
-                                                        .iter()
-                                                        .map(|f| f.id.clone())
-                                                        .collect();
+                                    ui.checkbox(&mut self.create_enable_lan_agent, &lan_lbl);
+
+                                    if let Some(ref err) = self.create_error {
+                                        ui.add_space(4.0);
+                                        ui.label(RichText::new(err).color(p.danger));
+                                    }
+                                }
+                                CreateInstanceTab::Modpacks => {
+                                    Frame::new()
+                                        .fill(p.surface)
+                                        .stroke(Stroke::new(1.0_f32, p.border))
+                                        .corner_radius(CornerRadius::same(12))
+                                        .inner_margin(egui::Margin::same(12))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.label(
+                                                RichText::new("Browse Online Modpacks")
+                                                    .strong()
+                                                    .color(p.text),
+                                            );
+                                            ui.label(
+                                                RichText::new(
+                                                    "Open the Mod & Modpacks -> Modpacks page to browse Modrinth, CurseForge, FTB, ATLauncher, and Technic modpacks.",
+                                                )
+                                                .size(11.5)
+                                                .color(p.text_muted),
+                                            );
+                                            ui.add_space(8.0);
+                                            let browse_btn = Button::new(
+                                                RichText::new("Browse Modpacks...")
+                                                    .color(p.accent_text)
+                                                    .strong(),
+                                            )
+                                            .fill(p.accent);
+                                            if ui.add(browse_btn).clicked() {
+                                                browse_modpacks_clicked = true;
+                                                open = false;
+                                            }
+                                        });
+                                }
+                                CreateInstanceTab::ImportArchive => {
+                                    Frame::new()
+                                        .fill(p.surface)
+                                        .stroke(Stroke::new(1.0_f32, p.border))
+                                        .corner_radius(CornerRadius::same(12))
+                                        .inner_margin(egui::Margin::same(12))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.label(
+                                                RichText::new(
+                                                    "Import Local Archive (.mcwpack, .mrpack, or CurseForge .zip)",
+                                                )
+                                                .strong()
+                                                .color(p.text),
+                                            );
+                                            ui.add_space(6.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                let te_w = (ui.available_width() - 96.0)
+                                                    .clamp(180.0, 390.0);
+                                                if ui
+                                                    .add(
+                                                        TextEdit::singleline(
+                                                            &mut self.modpack_path_input,
+                                                        )
+                                                        .hint_text(
+                                                            "Select or paste path to .mcwpack / .mrpack / .zip...",
+                                                        )
+                                                        .desired_width(te_w),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    self.inspect_local_archive_optional_files();
                                                 }
-                                                if ui.small_button("Select None").clicked() {
-                                                    self.archive_selected_optional_ids.clear();
+                                                if ui
+                                                    .button(self.t("instance_defaults.java.browse"))
+                                                    .clicked()
+                                                {
+                                                    if let Some(p) = pick_file_dialog(
+                                                        "Select Modpack / Instance Package",
+                                                        "MCW & Modpack Archives (*.mcwpack;*.mrpack;*.zip)|*.mcwpack;*.mrpack;*.zip|All Files (*.*)|*.*",
+                                                    ) {
+                                                        self.modpack_path_input =
+                                                            p.display().to_string();
+                                                        self.modpack_name_input.clear();
+                                                        self.inspect_local_archive_optional_files();
+                                                    }
                                                 }
                                             });
-                                            ScrollArea::vertical()
-                                                .id_salt("archive_optional_files_scroll")
-                                                .max_height(110.0)
-                                                .auto_shrink([false, false])
-                                                .show(ui, |ui| {
-                                                    for opt in &self.archive_optional_files {
-                                                        let mut checked = self
-                                                            .archive_selected_optional_ids
-                                                            .contains(&opt.id);
-                                                        if ui
-                                                            .checkbox(&mut checked, &opt.name)
-                                                            .changed()
-                                                        {
-                                                            if checked {
-                                                                self.archive_selected_optional_ids
-                                                                    .insert(opt.id.clone());
-                                                            } else {
-                                                                self.archive_selected_optional_ids
-                                                                    .remove(&opt.id);
-                                                            }
-                                                        }
-                                                    }
-                                                });
-                                        }
-                                    }
-
-                                    if !self.modpack_manual_downloads.is_empty() {
-                                        ui.add_space(8.0);
-                                        Frame::new()
-                                            .fill(p.elevated)
-                                            .stroke(Stroke::new(1.0_f32, p.warning))
-                                            .corner_radius(CornerRadius::same(10))
-                                            .inner_margin(egui::Margin::same(10))
-                                            .show(ui, |ui| {
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "Manual downloads required ({} files):",
-                                                        self.modpack_manual_downloads.len()
-                                                    ))
-                                                    .strong()
-                                                    .color(p.warning),
+                                            ui.add_space(6.0);
+                                            ui.label("Instance Name Override (optional):");
+                                            ui.add(
+                                                TextEdit::singleline(&mut self.modpack_name_input)
+                                                    .hint_text("Leave blank to use modpack name")
+                                                    .desired_width(300.0),
+                                            );
+                                            ui.add_space(6.0);
+                                            let lan_lbl = self
+                                                .t("instance.create.enable_lan_agent")
+                                                .to_string();
+                                            ui.checkbox(
+                                                &mut self.archive_enable_lan_agent,
+                                                &lan_lbl,
+                                            );
+                                            if !self.archive_optional_files.is_empty() {
+                                                ui.add_space(6.0);
+                                                let opt_hdr = self
+                                                    .t("modrinth.modpack.optional_files")
+                                                    .to_string();
+                                                ui.checkbox(
+                                                    &mut self.archive_include_optional,
+                                                    &opt_hdr,
                                                 );
-                                                ScrollArea::vertical()
-                                                    .max_height(130.0)
-                                                    .auto_shrink([false, false])
-                                                    .show(ui, |ui| {
-                                                        for item in &self.modpack_manual_downloads {
-                                                            ui.with_layout(
-                                                                Layout::right_to_left(Align::Center),
-                                                                |ui| {
-                                                                    if ui.button("Open URL").clicked()
-                                                                    {
-                                                                        open_external(
-                                                                            &item.website_url,
-                                                                        );
+                                                if self.archive_include_optional {
+                                                    ui.horizontal(|ui| {
+                                                        if ui.small_button("Select All").clicked() {
+                                                            self.archive_selected_optional_ids =
+                                                                self.archive_optional_files
+                                                                    .iter()
+                                                                    .map(|f| f.id.clone())
+                                                                    .collect();
+                                                        }
+                                                        if ui.small_button("Select None").clicked()
+                                                        {
+                                                            self.archive_selected_optional_ids
+                                                                .clear();
+                                                        }
+                                                    });
+                                                    ScrollArea::vertical()
+                                                        .id_salt("archive_optional_files_scroll")
+                                                        .max_height(110.0)
+                                                        .auto_shrink([false, false])
+                                                        .show(ui, |ui| {
+                                                            for opt in &self.archive_optional_files
+                                                            {
+                                                                let mut checked = self
+                                                                    .archive_selected_optional_ids
+                                                                    .contains(&opt.id);
+                                                                if ui
+                                                                    .checkbox(
+                                                                        &mut checked,
+                                                                        &opt.name,
+                                                                    )
+                                                                    .changed()
+                                                                {
+                                                                    if checked {
+                                                                        self.archive_selected_optional_ids
+                                                                            .insert(opt.id.clone());
+                                                                    } else {
+                                                                        self.archive_selected_optional_ids
+                                                                            .remove(&opt.id);
                                                                     }
+                                                                }
+                                                            }
+                                                        });
+                                                }
+                                            }
+
+                                            if !self.modpack_manual_downloads.is_empty() {
+                                                ui.add_space(8.0);
+                                                Frame::new()
+                                                    .fill(p.elevated)
+                                                    .stroke(Stroke::new(1.0_f32, p.warning))
+                                                    .corner_radius(CornerRadius::same(10))
+                                                    .inner_margin(egui::Margin::same(10))
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "Manual downloads required ({} files):",
+                                                                self.modpack_manual_downloads.len()
+                                                            ))
+                                                            .strong()
+                                                            .color(p.warning),
+                                                        );
+                                                        ScrollArea::vertical()
+                                                            .max_height(130.0)
+                                                            .auto_shrink([false, false])
+                                                            .show(ui, |ui| {
+                                                                for item in
+                                                                    &self.modpack_manual_downloads
+                                                                {
                                                                     ui.with_layout(
-                                                                        Layout::top_down(
-                                                                            Align::LEFT,
+                                                                        Layout::right_to_left(
+                                                                            Align::Center,
                                                                         ),
                                                                         |ui| {
-                                                                            ui.set_width(
-                                                                                ui.available_width(),
-                                                                            );
-                                                                            ui.add(
-                                                                                egui::Label::new(
-                                                                                    RichText::new(
-                                                                                        &item.file_name,
-                                                                                    )
-                                                                                    .monospace()
-                                                                                    .size(11.0),
-                                                                                )
-                                                                                .wrap(),
+                                                                            if ui
+                                                                                .button("Open URL")
+                                                                                .clicked()
+                                                                            {
+                                                                                open_external(
+                                                                                    &item.website_url,
+                                                                                );
+                                                                            }
+                                                                            ui.with_layout(
+                                                                                Layout::top_down(
+                                                                                    Align::LEFT,
+                                                                                ),
+                                                                                |ui| {
+                                                                                    ui.set_width(
+                                                                                        ui.available_width(),
+                                                                                    );
+                                                                                    ui.add(
+                                                                                        egui::Label::new(
+                                                                                            RichText::new(
+                                                                                                &item.file_name,
+                                                                                            )
+                                                                                            .monospace()
+                                                                                            .size(11.0),
+                                                                                        )
+                                                                                        .wrap(),
+                                                                                    );
+                                                                                },
                                                                             );
                                                                         },
                                                                     );
-                                                                },
-                                                            );
-                                                            ui.add_space(2.0);
-                                                        }
+                                                                    ui.add_space(2.0);
+                                                                }
+                                                            });
                                                     });
-                                            });
-                                    }
+                                            }
+                                        });
 
                                     ui.add_space(10.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        let import_btn = Button::new(
-                                            RichText::new(if self.installing_archive_count > 0 {
-                                                "Import Another Modpack"
-                                            } else {
-                                                "Import Archive"
-                                            })
-                                            .color(p.accent_text)
-                                            .strong(),
-                                        )
-                                        .fill(p.accent);
-                                        if ui.add(import_btn).clicked() {
-                                            self.start_modpack_install(ctx);
-                                        }
-                                        if ui
-                                            .button(self.t("python_import.open_button"))
-                                            .clicked()
-                                        {
-                                            open_py_import = true;
-                                            open = false;
-                                        }
-                                        if ui
-                                            .button("Import from Other Launchers...")
-                                            .clicked()
-                                        {
-                                            open_universal_import = true;
-                                            open = false;
-                                        }
-                                        if ui.button(self.t("common.close")).clicked() {
-                                            open = false;
-                                        }
-                                    });
-                                });
-                    }
+                                    Frame::new()
+                                        .fill(p.surface)
+                                        .stroke(Stroke::new(1.0_f32, p.border))
+                                        .corner_radius(CornerRadius::same(12))
+                                        .inner_margin(egui::Margin::same(12))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.label(
+                                                RichText::new("Import from Another Launcher")
+                                                    .strong()
+                                                    .color(p.text),
+                                            );
+                                            ui.add_space(6.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                if ui
+                                                    .button("Import from Other Launchers...")
+                                                    .clicked()
+                                                {
+                                                    open_universal_import = true;
+                                                    open = false;
+                                                }
+                                                if ui
+                                                    .button(self.t("python_import.open_button"))
+                                                    .clicked()
+                                                {
+                                                    open_py_import = true;
+                                                    open = false;
+                                                }
+                                            });
+                                        });
+                                }
+                            }
+                        });
                 },
             );
+            if do_create_custom {
+                let store = InstanceStore::new(&self.paths);
+                let mod_loader = ModLoader {
+                    name: self.create_loader.clone(),
+                    version: if self.create_loader == "vanilla" {
+                        "-1".to_string()
+                    } else {
+                        "latest".to_string()
+                    },
+                };
+                match store.create_instance(&self.create_name, &self.create_version, mod_loader) {
+                    Ok((created, mut inst_settings)) => {
+                        inst_settings.min_memory = self.prefs.default_min_memory;
+                        inst_settings.max_memory = self.prefs.default_max_memory;
+                        inst_settings.width = self.prefs.default_width;
+                        inst_settings.height = self.prefs.default_height;
+                        inst_settings.fullscreen = self.prefs.default_fullscreen;
+                        if !self.prefs.default_java_path.trim().is_empty() {
+                            inst_settings.java_path =
+                                Some(PathBuf::from(self.prefs.default_java_path.trim()));
+                        }
+                        apply_lan_agent_option(&mut inst_settings, self.create_enable_lan_agent);
+                        let _ = store.save_settings(&created.instance_id, &inst_settings);
+                        open = false;
+                        self.selected_instance_id = Some(created.instance_id);
+                        self.reload_instances();
+                        self.notice_banner =
+                            Some((format!("Created instance '{}'.", created.name), false));
+                    }
+                    Err(e) => {
+                        self.create_error = Some(e.to_string());
+                    }
+                }
+            }
+            if do_import_archive {
+                self.start_modpack_install(ctx);
+            }
             if !keep_open {
                 open = false;
             }
@@ -1916,6 +2006,7 @@ impl McwApp {
                         } else {
                             let mut set_active: Option<StoredAccount> = None;
                             let mut remove_uuid: Option<String> = None;
+                            let mut next_pending_remove = self.pending_remove_account_uuid.clone();
                             for acc in &self.accounts {
                                 ui.horizontal(|ui| {
                                     self.render_account_avatar(ui, &acc.uuid, 22.0);
@@ -1935,15 +2026,37 @@ impl McwApp {
                                         set_active = Some(acc.clone());
                                     }
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui
+                                        if next_pending_remove.as_deref()
+                                            == Some(acc.uuid.as_str())
+                                        {
+                                            if ui.small_button("Cancel").clicked() {
+                                                next_pending_remove = None;
+                                            }
+                                            if ui
+                                                .add(
+                                                    Button::new(
+                                                        RichText::new("Confirm Remove")
+                                                            .color(Color32::WHITE)
+                                                            .strong(),
+                                                    )
+                                                    .fill(p.danger)
+                                                    .small(),
+                                                )
+                                                .clicked()
+                                            {
+                                                remove_uuid = Some(acc.uuid.clone());
+                                                next_pending_remove = None;
+                                            }
+                                        } else if ui
                                             .button(RichText::new("Remove").color(p.danger))
                                             .clicked()
                                         {
-                                            remove_uuid = Some(acc.uuid.clone());
+                                            next_pending_remove = Some(acc.uuid.clone());
                                         }
                                     });
                                 });
                             }
+                            self.pending_remove_account_uuid = next_pending_remove;
                             if let Some(acc) = set_active {
                                 let _ = AccountStore::new(&self.paths).upsert(acc, true);
                                 self.reload_accounts();
@@ -1972,13 +2085,14 @@ impl McwApp {
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             let pkce_btn = Button::new(
-                                RichText::new("Sign in with Browser (PKCE)")
+                                RichText::new("Sign in with Microsoft (Browser)")
                                     .color(p.accent_text)
                                     .strong(),
                             )
                             .fill(p.accent);
                             if ui
                                 .add_enabled(!self.ms_login_in_progress, pkce_btn)
+                                .on_hover_text("Opens your browser with Microsoft OAuth (PKCE)")
                                 .clicked()
                             {
                                 self.start_microsoft_login(true, ctx);
@@ -1995,8 +2109,9 @@ impl McwApp {
                             if ui
                                 .add_enabled(
                                     !self.ms_login_in_progress,
-                                    Button::new("Sign in with Device Code"),
+                                    Button::new("Sign in with Code / QR"),
                                 )
+                                .on_hover_text("Uses Microsoft Device Code flow + QR code")
                                 .clicked()
                             {
                                 self.start_microsoft_login(false, ctx);
@@ -2100,12 +2215,14 @@ impl McwApp {
 
                         ui.label(RichText::new("Add Offline Account").strong());
                         ui.horizontal_wrapped(|ui| {
-                            ui.add(
+                            let te = ui.add(
                                 TextEdit::singleline(&mut self.offline_username_input)
                                     .hint_text("Username")
                                     .desired_width(220.0),
                             );
-                            if ui.button("Add Offline").clicked() {
+                            let enter =
+                                te.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+                            if ui.button("Add Offline").clicked() || enter {
                                 match OfflineAuth::authenticate(&self.offline_username_input) {
                                     Ok(auth) => {
                                         let stored = StoredAccount {
@@ -2152,6 +2269,7 @@ impl McwApp {
                 if self.ms_login_in_progress {
                     self.cancel_microsoft_login();
                 }
+                self.pending_remove_account_uuid = None;
                 self.show_account_modal = false;
             }
         }

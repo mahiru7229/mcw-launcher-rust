@@ -180,6 +180,7 @@ impl DetailTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CreateInstanceTab {
     Custom,
+    Modpacks,
     ImportArchive,
 }
 
@@ -316,6 +317,7 @@ pub struct McwApp {
     create_name: String,
     create_version: String,
     create_show_snapshots: bool,
+    create_version_search: String,
     create_loader: String,
     create_error: Option<String>,
     modpack_path_input: String,
@@ -376,6 +378,7 @@ pub struct McwApp {
     // Account modal
     show_account_modal: bool,
     offline_username_input: String,
+    pending_remove_account_uuid: Option<String>,
     ms_login_in_progress: bool,
     ms_login_mode: Option<&'static str>,
     ms_login_task: Option<tokio::task::JoinHandle<()>>,
@@ -922,6 +925,7 @@ impl McwApp {
             create_name: String::new(),
             create_version: String::new(),
             create_show_snapshots: init_show_snapshots,
+            create_version_search: String::new(),
             create_loader: "vanilla".to_string(),
             create_error: None,
             modpack_path_input: String::new(),
@@ -970,6 +974,7 @@ impl McwApp {
             edit_env_vars_text: String::new(),
             show_account_modal: false,
             offline_username_input: String::new(),
+            pending_remove_account_uuid: None,
             ms_login_in_progress: false,
             ms_login_mode: None,
             ms_login_task: None,
