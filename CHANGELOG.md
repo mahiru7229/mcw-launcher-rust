@@ -2,6 +2,45 @@
 
 All notable changes to **MCW Launcher: Rust Edition** are documented in this file.
 
+## [1.4.0-beta.1] - 2026-12-28
+
+### Added
+- **Tournament Retired-Instance 3-Day Grace Period & Safe Auto-Cleanup (`mcw-providers`, `mcw-desktop`)**:
+  - Added `TournamentService::reconcile_retired_instances`, `keep_retired_instance`, `clear_retirement_entry`, and `format_retirement_remaining` with a 3-day (`TOURNAMENT_RETIREMENT_GRACE_SECS = 72h`) grace window persisted in `cache/tournament/retirement-state.json`.
+  - Strictly skips reconciliation while offline or using cached manifests (`from_offline_cache`), automatically cancels retirement if an instance ID reappears in a live manifest, defers auto-deletion while an instance is running or preparing, and automatically checks on startup whenever any local instance carries the `tournament` tag.
+  - Added countdown warning banners on both the **Tournament** page and **Home Workspace**, a first-detection In-App Centered Modal, and a delete confirmation modal with **Keep as Normal Instance** (removes `tournament`/`vanilla-fallback` tags, `"Tournament"` group, and `.mcc-sync-state.json`) and **Delete Now** actions.
+- **Launcher-Wide `Enter`-to-Submit Support (`mcw-desktop`)**:
+  - Added shared `submitted_on_enter` helper across all confirmable single-line inputs: **Create Instance** (`name`, archive path, archive name override), **Rename**, **Clone**, **Edit Group & Tags**, **Accounts** & **First-Run** offline username, **Manual Downloads**, **Color Picker**, **Custom Accent**, **Universal Import**, **Python Import**, **Modpack Install**, **Install Target**, **Screenshot Preview Rename**, **Servers & LAN** (`Name` & `Address`), **Launcher Settings** (Proxy fields & CurseForge API key), **Tournament Source**, **Backups** note, and **Content Browser** search.
+- **Inline 2-Step Delete Confirmation (`mcw-desktop`)**:
+  - Added shared `inline_danger_confirm_button` and `pending_inline_confirm` state (automatically cleared on tab or instance switches) guarding destructive `Remove` / `Delete` / `Del` actions in **Mods** (single and bulk), **Resource Packs**, **Shaders**, **Data Packs**, **Screenshots**, **Backups**, and **Servers & LAN**.
+- **Reflex Navigation & Support Triggers (`mcw-desktop`)**:
+  - Added a top **Library (`⊞`)** grid button, a bottom **`?` Help & Support** menu (`Report Issue...`, `Export Diagnostics (.zip)...`, `Changelog`, `Open Data Folder`, `About`), and a clickable version label on the Left Rail (opens Update dialog if an update is available, otherwise Changelog).
+  - Added **Tournament** to `Ctrl+K` Quick Search, surfaced **Skins & Capes...** directly in the top-right Account Switcher dropdown, moved global **Installed Library...** triggers to **Library Grid** and **Mod & Modpacks**, and added an **Open Instance** jump button inside **Installed Content Library**.
+
+### Changed
+- **Top Bar, Hero Header & Startup Splash (`mcw-desktop`)**:
+  - Decluttered the Top Bar by removing the duplicate version label, `Changelog`, `About`, and default `Online` pill (connectivity pill now appears only when `Offline` or checking), narrowing the Account `ComboBox`, and collapsing `Ctrl+K` to a compact magnifying-glass icon below `1180px`.
+  - Moved **Instance Settings** into an explicit **`Settings`** sub-tab (keeping the bottom-left Rail gear strictly for **Launcher Settings**), collapsed `SecurityStatus::Protected` to a compact Hero Header badge (expanding the full banner only on `PartiallyProtected`/`Unprotected`), removed redundant Hero Action Bar icons and duplicate `•••` entries, clarified `Quick Repair Files` vs `Repair Center / Health Check...`, and shortened Startup Splash to `0.95s` (skippable after `0.15s`, skipped when `MotionMode::Off`).
+- **Create Instance, Content Browser, Instance Settings & Accounts (`mcw-desktop`)**:
+  - Rebuilt **Create Instance** with 3 tabs (`Custom | Modpacks | Import`), `ScrollArea::vertical()`, sticky footer actions, and a Minecraft version quick search filter.
+  - Removed the duplicate right detail panel in **Content Browser** when inline detail is open and tightened row button reserves for wider titles and summaries.
+  - Added a sticky `Save` / `Discard` footer, RAM sliders with system RAM readout and `min > max` warning, a **Manage Java Runtimes...** button, and Linux-only `#[cfg(target_os = "linux")]` gating for GameMode/MangoHud in **Instance Settings**.
+  - Updated Microsoft sign-in button labels to **Sign in with Microsoft (Browser)** and **Sign in with Code / QR** (with OAuth/QR tooltips), added inline 2-step confirmation before removing saved accounts, and raised **Launcher Settings** modal max height from `620px` to `820px`.
+- **Unified Instance Tabs (`mcw-desktop`)**:
+  - Collapsed the 9-button row in **Worlds** into `Quick Play` + `Data Packs` + `•••` menu; bounded and truncated long **Mods** rows; switched **Resource Packs** / **Shaders** to right-side toggle switches with search filter and `More ▾`; grouped secondary actions in **Mods**, **Data Packs**, and **Logs** under `More ▾`; removed the redundant `Stderr / Errors only` checkbox in the **Logs** tab; wrapped the **Backups** creation bar; disabled `+ Add Server` when Address is empty and replaced disabled `Join`/`Shortcut` buttons on MC `< 1.20` with a single caption in **Servers & LAN**.
+
+### Improved
+- **Contextual Error Reporting, Modals & i18n (`mcw-desktop`, `lang/`)**:
+  - Added **Report Issue...** and **Export Diagnostics (.zip)** directly on the **Crash Summary** card and a quick **Report** button on error notice banners (fixing long-message wrapping).
+  - Standardized top-right modal close buttons to `×` across `render_in_app_modal` and **Launcher Settings**; added `ScrollArea` / sticky footers to **About**, **Issue Report** (disabling diagnostics export when no instance is selected), and **Modpack Update** (showing instance display name and renaming `"I know what I'm doing"` to **Update Without Backup**); collapsed technical FreeType RCE details inside **Security RP Confirm**; fixed **Repair Center** `"Refresh"` hint text; hid the duplicate `Install Latest` button in **Java Runtimes** when already selected.
+  - Added English and Vietnamese localization keys in `lang/en-US.json` and `lang/vi-VN.json` for new navigation, tabs, accounts, reporting, updates (`settings.section.updates`), and tournament retirement controls.
+
+### Fixed
+- **Library Grid Selection Flow (`mcw-desktop`)**:
+  - Clicking an instance icon on the Left Rail or picking an instance in `Ctrl+K` Quick Search while in `Library Grid` mode now switches `home_view_mode` back to `workspace`, and clicking anywhere on an instance card body in `Library Grid` opens the instance.
+
+---
+
 ## [1.3.6] - 2026-12-24
 
 ### Fixed
