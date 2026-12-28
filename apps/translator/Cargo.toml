@@ -1,0 +1,18 @@
+[package]
+name = "mcw-translator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mcw-translator"
+path = "src/main.rs"
+
+[dependencies]
+eframe.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

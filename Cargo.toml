@@ -12,6 +12,7 @@ members = [
     "crates/mcw-updater",
     "apps/cli",
     "apps/desktop",
+    "apps/translator",
     "apps/updater",
 ]
 
