@@ -695,11 +695,24 @@ impl ModpackInstaller {
             };
 
             let mut icon_bytes = None;
-            for icon_rel in [
-                format!("{prefix}icon.png"),
-                format!("{prefix}.minecraft/icon.png"),
-                format!("{prefix}minecraft/icon.png"),
-            ] {
+            let mut icon_candidates: Vec<String> = Vec::new();
+            if let Some(ref key) = cfg_parsed.icon_key {
+                let clean = key.trim();
+                if !clean.is_empty()
+                    && !clean.contains(['/', '\\', ':'])
+                    && clean != "."
+                    && clean != ".."
+                {
+                    for ext in ["png", "jpg", "jpeg", "webp", "ico"] {
+                        icon_candidates.push(format!("{prefix}{clean}.{ext}"));
+                    }
+                    icon_candidates.push(format!("{prefix}{clean}"));
+                }
+            }
+            icon_candidates.push(format!("{prefix}icon.png"));
+            icon_candidates.push(format!("{prefix}.minecraft/icon.png"));
+            icon_candidates.push(format!("{prefix}minecraft/icon.png"));
+            for icon_rel in icon_candidates {
                 if let Ok(mut entry) = archive.by_name(&icon_rel) {
                     let mut buf = Vec::new();
                     if io::Read::read_to_end(&mut entry, &mut buf).is_ok() && !buf.is_empty() {
@@ -2170,6 +2183,7 @@ pub(crate) fn extract_overrides_filtered(
 struct PrismInstanceCfg {
     name: Option<String>,
     notes: Option<String>,
+    icon_key: Option<String>,
     intended_version: Option<String>,
     min_mem_mb: Option<u32>,
     max_mem_mb: Option<u32>,
@@ -2228,6 +2242,7 @@ fn parse_prism_instance_cfg(raw: &str) -> PrismInstanceCfg {
         let val = v.trim();
         match key {
             "name" if !val.is_empty() => out.name = Some(val.to_string()),
+            "iconKey" if !val.is_empty() => out.icon_key = Some(val.to_string()),
             "notes" if !val.is_empty() => {
                 out.notes = Some(val.replace("\\n", "\n").replace("\\\\", "\\"));
             }
@@ -2752,7 +2767,12 @@ mod tests {
             for (name, data) in [
                 (
                     "BTA-7.2_01/instance.cfg",
-                    b"name=Better Than Adventure 7.2\nIntendedVersion=b1.7.3\n".as_slice(),
+                    b"name=Better Than Adventure 7.2\nIntendedVersion=b1.7.3\niconKey=v8_0_1\n"
+                        .as_slice(),
+                ),
+                (
+                    "BTA-7.2_01/v8_0_1.png",
+                    b"\x89PNG\r\n\x1a\nfake-icon".as_slice(),
                 ),
                 (
                     "BTA-7.2_01/mmc-pack.json",
@@ -2798,6 +2818,11 @@ mod tests {
             .unwrap();
         assert_eq!(settings.disable_mod_repair_and_updates, Some(true));
         assert_eq!(settings.disable_launch_checking, Some(true));
+        let inst_loaded = InstanceStore::new(&paths)
+            .load_instance(&report.instance_id)
+            .unwrap();
+        assert_eq!(inst_loaded.icon_origin, "embedded");
+        assert!(inst_dir.join(&inst_loaded.icon).is_file() || inst_loaded.icon.ends_with(".png"));
     }
 
     #[tokio::test]
