@@ -1673,6 +1673,12 @@ impl eframe::App for McwApp {
         self.render_active_page(ctx);
         self.render_modals(ctx);
         self.render_quick_search_modal(ctx);
+        if ctx
+            .data_mut(|d| d.remove_temp::<bool>(egui::Id::new("mcw_open_issue_report_req")))
+            .unwrap_or(false)
+        {
+            self.open_issue_report_window(ctx);
+        }
         if !self.startup_splash_done {
             self.render_startup_splash(ctx);
         }

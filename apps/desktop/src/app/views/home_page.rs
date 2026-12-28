@@ -13,29 +13,12 @@ fn quick_icon_button(
     tooltip: &str,
     paint_icon: impl FnOnce(&egui::Painter, egui::Rect, Color32),
 ) -> egui::Response {
-    quick_icon_button_active(ui, p, motion_secs, false, tooltip, paint_icon)
-}
-
-fn quick_icon_button_active(
-    ui: &mut egui::Ui,
-    p: ThemePalette,
-    motion_secs: f32,
-    active: bool,
-    tooltip: &str,
-    paint_icon: impl FnOnce(&egui::Painter, egui::Rect, Color32),
-) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
     let t = ui
         .ctx()
         .animate_bool_with_time(resp.id.with("hover"), resp.hovered(), motion_secs);
-    let fill = if active {
-        with_alpha(p.accent, 64)
-    } else if t > 0.01 {
-        p.elevated
-    } else {
-        p.surface
-    };
-    let stroke = if active || resp.hovered() {
+    let fill = if t > 0.01 { p.elevated } else { p.surface };
+    let stroke = if resp.hovered() {
         Stroke::new(1.0_f32, p.accent)
     } else {
         Stroke::new(1.0_f32, p.border)
@@ -47,8 +30,7 @@ fn quick_icon_button_active(
         stroke,
         egui::StrokeKind::Inside,
     );
-    let icon_col = if active { p.accent } else { p.text };
-    paint_icon(ui.painter(), rect, icon_col);
+    paint_icon(ui.painter(), rect, p.text);
     resp.on_hover_text(tooltip)
 }
 
@@ -85,8 +67,13 @@ impl McwApp {
 
                 if self.topmost_notice_modal().is_none() {
                     if let Some((msg, is_err)) = self.notice_banner.clone() {
-                        if super::dialogs::render_notice_banner_box(ui, p, &msg, is_err) {
+                        let (dismiss, report) =
+                            super::dialogs::render_notice_banner_with_report(ui, p, &msg, is_err);
+                        if dismiss {
                             self.notice_banner = None;
+                        }
+                        if report {
+                            self.open_issue_report_window(ctx);
                         }
                         ui.add_space(8.0);
                     }
@@ -582,6 +569,7 @@ impl McwApp {
         };
 
         // 1. Hero Header over the background image
+        let sec = self.assess_instance_security(&inst);
         ui.horizontal_top(|ui| {
             self.render_instance_icon(ui, &inst, 52.0);
             ui.add_space(10.0);
@@ -657,6 +645,23 @@ impl McwApp {
                             );
                         });
                     });
+                if sec.status == SecurityStatus::Protected {
+                    Frame::new()
+                        .fill(with_alpha(p.accent, 26))
+                        .stroke(Stroke::new(1.0_f32, p.accent.gamma_multiply(0.75)))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(9, 6))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(sec.status.display_title())
+                                    .strong()
+                                    .size(11.5)
+                                    .color(p.accent),
+                            );
+                        })
+                        .response
+                        .on_hover_text(&sec.description);
+                }
                 Frame::new()
                     .fill(p.surface)
                     .stroke(Stroke::new(1.0_f32, p.border))
@@ -677,56 +682,46 @@ impl McwApp {
             });
         });
 
-        // Security assessment pill + clear human-readable description (never bare status alone)
-        let sec = self.assess_instance_security(&inst);
-        let (sec_bg, sec_fg) = match sec.status {
-            SecurityStatus::Protected => (
-                Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 26),
-                p.accent,
-            ),
-            SecurityStatus::PartiallyProtected => (
-                Color32::from_rgba_unmultiplied(p.warning.r(), p.warning.g(), p.warning.b(), 28),
-                p.warning,
-            ),
-            SecurityStatus::Unprotected => (
-                Color32::from_rgba_unmultiplied(p.danger.r(), p.danger.g(), p.danger.b(), 30),
-                p.danger,
-            ),
-            SecurityStatus::Unknown => (p.surface, p.text_muted),
-        };
-        ui.add_space(6.0);
+        // Show full security banner only when attention is required (Protected stays compact in Hero).
         let mut sync_verify_clicked = false;
-        let syncing_sec = self.security_sync_busy || self.security_policy_refreshing;
-        Frame::new()
-            .fill(sec_bg)
-            .stroke(Stroke::new(1.0_f32, sec_fg.gamma_multiply(0.75)))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(10, 6))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        let reserve = if sec.status == SecurityStatus::Protected {
-                            0.0
-                        } else {
-                            132.0
-                        };
-                        ui.set_max_width((ui.available_width() - reserve).max(160.0));
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(sec.status.display_title())
-                                    .strong()
-                                    .size(11.5)
-                                    .color(sec_fg),
-                            );
-                            ui.label(
-                                RichText::new(format!("— {}", sec.description))
-                                    .size(11.5)
-                                    .color(p.text),
-                            );
+        if sec.status != SecurityStatus::Protected {
+            let (sec_bg, sec_fg) = match sec.status {
+                SecurityStatus::PartiallyProtected => (
+                    Color32::from_rgba_unmultiplied(p.warning.r(), p.warning.g(), p.warning.b(), 28),
+                    p.warning,
+                ),
+                SecurityStatus::Unprotected => (
+                    Color32::from_rgba_unmultiplied(p.danger.r(), p.danger.g(), p.danger.b(), 30),
+                    p.danger,
+                ),
+                SecurityStatus::Unknown | SecurityStatus::Protected => (p.surface, p.text_muted),
+            };
+            ui.add_space(6.0);
+            let syncing_sec = self.security_sync_busy || self.security_policy_refreshing;
+            Frame::new()
+                .fill(sec_bg)
+                .stroke(Stroke::new(1.0_f32, sec_fg.gamma_multiply(0.75)))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_max_width((ui.available_width() - 132.0).max(160.0));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(sec.status.display_title())
+                                        .strong()
+                                        .size(11.5)
+                                        .color(sec_fg),
+                                );
+                                ui.label(
+                                    RichText::new(format!("— {}", sec.description))
+                                        .size(11.5)
+                                        .color(p.text),
+                                );
+                            });
                         });
-                    });
-                    if sec.status != SecurityStatus::Protected {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let btn_lbl = if syncing_sec {
                                 "Verifying..."
@@ -747,9 +742,9 @@ impl McwApp {
                                 sync_verify_clicked = true;
                             }
                         });
-                    }
+                    });
                 });
-            });
+        }
         if sync_verify_clicked {
             self.start_sync_and_verify_security(&inst, ctx);
         }
@@ -779,13 +774,11 @@ impl McwApp {
         let mut trigger_repair = false;
         let mut open_repair_center = false;
         let mut open_modpack_update = false;
-        let mut open_content_library = false;
         let mut open_export = false;
         let mut create_shortcut = false;
         let mut export_loader_diag = false;
         let mut change_icon_clicked = false;
         let mut reset_icon_clicked = false;
-        let mut open_content_cat: Option<BrowserCategory> = None;
         let has_official_modpack = tracked_pack.is_some();
 
         let export_label = self.t("modpack_package.export.title").to_string();
@@ -937,12 +930,6 @@ impl McwApp {
                         RichText::new("•••").strong().size(13.0).color(p.text),
                         |ui| {
                             ui.set_min_width(220.0);
-                            let open_f_lbl = self.t("workspace.action.open_folder").to_string();
-                            if ui.button(format!("{open_f_lbl} (.minecraft)")).clicked() {
-                                let _ = std::fs::create_dir_all(&mc_dir);
-                                open_external(&mc_dir.display().to_string());
-                                ui.close_menu();
-                            }
                             if ui
                                 .add_enabled(!busy, Button::new(&export_label))
                                 .on_disabled_hover_text("Stop the instance before exporting")
@@ -955,9 +942,8 @@ impl McwApp {
                                 create_shortcut = true;
                                 ui.close_menu();
                             }
-                            let rep_lbl = self.t("workspace.action.repair").to_string();
                             if ui
-                                .add_enabled(!busy, Button::new(&rep_lbl))
+                                .add_enabled(!busy, Button::new("Quick Repair Files"))
                                 .on_disabled_hover_text("Stop the instance before repairing")
                                 .clicked()
                             {
@@ -975,10 +961,6 @@ impl McwApp {
                                     .clicked()
                             {
                                 open_modpack_update = true;
-                                ui.close_menu();
-                            }
-                            if ui.button("Installed Content Library...").clicked() {
-                                open_content_library = true;
                                 ui.close_menu();
                             }
                             if is_diag_loader && ui.button(&export_diag_lbl).clicked() {
@@ -1042,43 +1024,6 @@ impl McwApp {
                     );
                 });
 
-            // Quick icon: Add Mods / Content (puzzle / plus box vector icon)
-            if quick_icon_button(
-                ui,
-                p,
-                motion_hover,
-                "Browse & Install Content...",
-                |painter, r, col| {
-                    let st = Stroke::new(1.6_f32, col);
-                    let inner = r.shrink(11.0);
-                    painter.rect_stroke(inner, CornerRadius::same(3), st, egui::StrokeKind::Inside);
-                    painter.line_segment(
-                        [
-                            egui::pos2(r.center().x - 4.0, r.center().y),
-                            egui::pos2(r.center().x + 4.0, r.center().y),
-                        ],
-                        st,
-                    );
-                    painter.line_segment(
-                        [
-                            egui::pos2(r.center().x, r.center().y - 4.0),
-                            egui::pos2(r.center().x, r.center().y + 4.0),
-                        ],
-                        st,
-                    );
-                },
-            )
-            .clicked()
-            {
-                let cat = match self.active_tab {
-                    DetailTab::ResourcePacks => BrowserCategory::ResourcePacks,
-                    DetailTab::Shaders => BrowserCategory::ShaderPacks,
-                    _ if inst.mod_loader.is_vanilla() => BrowserCategory::ResourcePacks,
-                    _ => BrowserCategory::Mods,
-                };
-                open_content_cat = Some(cat);
-            }
-
             // Quick icon: Open .minecraft Folder (clean vector folder outline)
             if quick_icon_button(
                 ui,
@@ -1110,40 +1055,6 @@ impl McwApp {
                 let _ = std::fs::create_dir_all(&mc_dir);
                 open_external(&mc_dir.display().to_string());
             }
-
-            // Quick icon: Instance Settings (8-tooth gear vector)
-            let settings_active = self.active_tab == DetailTab::Settings;
-            if quick_icon_button_active(
-                ui,
-                p,
-                motion_hover,
-                settings_active,
-                "Instance Settings",
-                |painter, r, col| {
-                    let c = r.center();
-                    painter.circle_stroke(c, 5.4, Stroke::new(2.0_f32, col));
-                    painter.circle_stroke(c, 2.1, Stroke::new(1.5_f32, col));
-                    for i in 0..8 {
-                        let a = (i as f32) * std::f32::consts::FRAC_PI_4;
-                        let p1 = c + Vec2::new(a.cos() * 6.0, a.sin() * 6.0);
-                        let p2 = c + Vec2::new(a.cos() * 8.6, a.sin() * 8.6);
-                        painter.line_segment([p1, p2], Stroke::new(2.0_f32, col));
-                    }
-                },
-            )
-            .clicked()
-            {
-                if settings_active {
-                    let fallback = if inst.mod_loader.is_vanilla() {
-                        DetailTab::Worlds
-                    } else {
-                        DetailTab::Mods
-                    };
-                    self.request_tab_switch(fallback, ctx);
-                } else {
-                    self.request_tab_switch(DetailTab::Settings, ctx);
-                }
-            }
         });
 
         if trigger_repair {
@@ -1155,9 +1066,6 @@ impl McwApp {
         if open_modpack_update {
             self.open_modpack_update_window(inst.instance_id.clone(), ctx);
         }
-        if open_content_library {
-            self.open_content_library_window(ctx);
-        }
         if open_export {
             self.open_export_modpack_window(ctx);
         }
@@ -1166,9 +1074,6 @@ impl McwApp {
         }
         if export_loader_diag {
             self.export_loader_diagnostics(&inst);
-        }
-        if let Some(cat) = open_content_cat {
-            self.open_content_browser_mode(cat, None, false, ctx);
         }
         if change_icon_clicked {
             if let Some(chosen) = pick_file_dialog(
@@ -1372,6 +1277,7 @@ impl McwApp {
                 ));
                 tabs.push((DetailTab::Logs, self.t("navigation.logs").to_string()));
                 tabs.push((DetailTab::Servers, "Servers & LAN".to_string()));
+                tabs.push((DetailTab::Settings, self.t("Settings").to_string()));
 
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);

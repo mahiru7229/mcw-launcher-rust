@@ -8,7 +8,23 @@ pub(crate) fn render_notice_banner_box(
     msg: &str,
     is_err: bool,
 ) -> bool {
+    let (dismiss, report) = render_notice_banner_with_report(ui, p, msg, is_err);
+    if report {
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(egui::Id::new("mcw_open_issue_report_req"), true);
+        });
+    }
+    dismiss
+}
+
+pub(crate) fn render_notice_banner_with_report(
+    ui: &mut egui::Ui,
+    p: ThemePalette,
+    msg: &str,
+    is_err: bool,
+) -> (bool, bool) {
     let mut dismiss = false;
+    let mut report = false;
     Frame::new()
         .fill(if is_err {
             Color32::from_rgba_unmultiplied(p.danger.r(), p.danger.g(), p.danger.b(), 26)
@@ -23,20 +39,30 @@ pub(crate) fn render_notice_banner_box(
         .inner_margin(egui::Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(msg).size(12.0).color(if is_err {
-                    p.danger
-                } else {
-                    p.text
-                }));
+            let actions_w = if is_err { 132.0 } else { 70.0 };
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_max_width((ui.available_width() - actions_w).max(120.0));
+                    ui.add(
+                        egui::Label::new(RichText::new(msg).size(12.0).color(if is_err {
+                            p.danger
+                        } else {
+                            p.text
+                        }))
+                        .wrap(),
+                    );
+                });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.small_button("Dismiss").clicked() {
                         dismiss = true;
                     }
+                    if is_err && ui.small_button("Report").clicked() {
+                        report = true;
+                    }
                 });
             });
         });
-    dismiss
+    (dismiss, report)
 }
 
 #[allow(clippy::too_many_arguments)]

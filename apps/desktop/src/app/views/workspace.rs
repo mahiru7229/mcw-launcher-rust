@@ -197,56 +197,64 @@ impl McwApp {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Open mods/ Folder").clicked() {
-                    let _ = std::fs::create_dir_all(&mods_dir);
-                    open_external(&mods_dir.display().to_string());
-                }
-                if ui.button("Export Modlist...").clicked() {
-                    let default_name = format!("{}-modlist.md", inst.instance_id);
-                    if let Some(dest_path) = save_file_dialog(
-                        "Export Modlist",
-                        "Markdown (*.md)|*.md|Text File (*.txt)|*.txt|All Files (*.*)|*.*",
-                        &default_name,
-                    ) {
-                        let as_md = !dest_path
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|e| e.eq_ignore_ascii_case("txt"));
-                        let body = format_modlist_export(
-                            &inst.name,
-                            &inst.version_id,
-                            &inst.mod_loader.name,
-                            &self.selected_mods,
-                            as_md,
-                        );
-                        match std::fs::write(&dest_path, body) {
-                            Ok(()) => {
-                                self.notice_banner = Some((
-                                    format!("Exported modlist to {}", dest_path.display()),
-                                    false,
-                                ));
-                            }
-                            Err(e) => {
-                                self.notice_banner =
-                                    Some((format!("Failed to export modlist: {e}"), true));
+                ui.menu_button("More ▾", |ui| {
+                    ui.set_min_width(180.0);
+                    if ui
+                        .add_enabled(can_install, Button::new("Import Local .jar..."))
+                        .clicked()
+                    {
+                        if let Some(chosen) = pick_file_dialog(
+                            "Import Mod JAR",
+                            "Mod JAR (*.jar;*.jar.disabled)|*.jar;*.jar.disabled|All Files (*.*)|*.*",
+                        ) {
+                            self.import_local_mod_files(&inst.instance_id, &[chosen], ctx);
+                        }
+                        ui.close_menu();
+                    }
+                    if ui.button("Export Modlist...").clicked() {
+                        let default_name = format!("{}-modlist.md", inst.instance_id);
+                        if let Some(dest_path) = save_file_dialog(
+                            "Export Modlist",
+                            "Markdown (*.md)|*.md|Text File (*.txt)|*.txt|All Files (*.*)|*.*",
+                            &default_name,
+                        ) {
+                            let as_md = !dest_path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("txt"));
+                            let body = format_modlist_export(
+                                &inst.name,
+                                &inst.version_id,
+                                &inst.mod_loader.name,
+                                &self.selected_mods,
+                                as_md,
+                            );
+                            match std::fs::write(&dest_path, body) {
+                                Ok(()) => {
+                                    self.notice_banner = Some((
+                                        format!("Exported modlist to {}", dest_path.display()),
+                                        false,
+                                    ));
+                                }
+                                Err(e) => {
+                                    self.notice_banner =
+                                        Some((format!("Failed to export modlist: {e}"), true));
+                                }
                             }
                         }
+                        ui.close_menu();
                     }
-                }
-                if ui
-                    .add_enabled(can_install, Button::new("Import Local .jar..."))
-                    .clicked()
-                {
-                    if let Some(chosen) = pick_file_dialog(
-                        "Import Mod JAR",
-                        "Mod JAR (*.jar;*.jar.disabled)|*.jar;*.jar.disabled|All Files (*.*)|*.*",
-                    ) {
-                        self.import_local_mod_files(&inst.instance_id, &[chosen], ctx);
+                    ui.separator();
+                    if ui.button("Open mods/ Folder").clicked() {
+                        let _ = std::fs::create_dir_all(&mods_dir);
+                        open_external(&mods_dir.display().to_string());
+                        ui.close_menu();
                     }
-                }
-                if ui.button("Refresh Local").clicked() {
-                    self.load_mods_async(&inst.instance_id, ctx, true);
-                }
+                    if ui.button("Refresh Local").clicked() {
+                        self.load_mods_async(&inst.instance_id, ctx, true);
+                        ui.close_menu();
+                    }
+                });
             });
         });
         let mut open_compat_repair = false;
@@ -1857,6 +1865,8 @@ impl McwApp {
 
         if let Some(summary) = self.crash_summaries.get(&inst.instance_id).cloned() {
             let mut dismiss_crash = false;
+            let mut open_report = false;
+            let mut export_diag = false;
             Frame::new()
                 .fill(p.elevated)
                 .stroke(Stroke::new(1.0_f32, p.danger))
@@ -1873,6 +1883,24 @@ impl McwApp {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.small_button("Dismiss").clicked() {
                                 dismiss_crash = true;
+                            }
+                            if ui.small_button("Export Diagnostics (.zip)").clicked() {
+                                export_diag = true;
+                            }
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("Report Issue...")
+                                            .size(11.5)
+                                            .color(p.accent_text)
+                                            .strong(),
+                                    )
+                                    .fill(p.accent)
+                                    .small(),
+                                )
+                                .clicked()
+                            {
+                                open_report = true;
                             }
                         });
                     });
@@ -1895,6 +1923,20 @@ impl McwApp {
                         );
                     }
                 });
+            if open_report {
+                self.open_issue_report_window(ctx);
+            }
+            if export_diag {
+                let epoch = unix_now_secs();
+                let default_name = format!("mcw-diagnostics-{}-{epoch}.zip", inst.instance_id);
+                if let Some(out_zip) = save_file_dialog(
+                    "Export Diagnostic Bundle (.zip)",
+                    "Zip Archive (*.zip)|*.zip|All Files (*.*)|*.*",
+                    &default_name,
+                ) {
+                    self.start_export_diagnostics_bundle(&inst, out_zip, ctx);
+                }
+            }
             if dismiss_crash {
                 self.crash_summaries.remove(&inst.instance_id);
             }
