@@ -7,7 +7,7 @@ mod skin_render;
 mod state;
 mod theme;
 
-use app::{McwApp, StartupLaunchRequest};
+use app::{McwApp, PreviewLangOptions, StartupLaunchRequest};
 use eframe::egui;
 use mcw_storage::LauncherPaths;
 use tracing_subscriber::EnvFilter;
@@ -67,6 +67,47 @@ pub(crate) fn parse_startup_launch_args<I: IntoIterator<Item = String>>(
     })
 }
 
+pub(crate) fn parse_preview_lang_args<I: IntoIterator<Item = String>>(
+    args: I,
+) -> PreviewLangOptions {
+    let mut iter = args.into_iter().skip(1);
+    let mut lang_dir = None;
+    let mut locale_override = None;
+
+    while let Some(arg) = iter.next() {
+        if let Some(val) = arg.strip_prefix("--lang-dir=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                lang_dir = Some(std::path::PathBuf::from(trimmed));
+            }
+        } else if arg == "--lang-dir" {
+            if let Some(val) = iter.next() {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    lang_dir = Some(std::path::PathBuf::from(trimmed));
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--locale=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                locale_override = Some(trimmed.to_string());
+            }
+        } else if arg == "--locale" {
+            if let Some(val) = iter.next() {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    locale_override = Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+
+    PreviewLangOptions {
+        lang_dir,
+        locale_override,
+    }
+}
+
 fn main() -> eframe::Result {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -77,7 +118,9 @@ fn main() -> eframe::Result {
 
     app::platform::enable_windows_dpi_awareness();
 
-    let startup_launch = parse_startup_launch_args(std::env::args());
+    let raw_args: Vec<String> = std::env::args().collect();
+    let startup_launch = parse_startup_launch_args(raw_args.iter().cloned());
+    let preview_lang = parse_preview_lang_args(raw_args);
 
     let raw_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let (root, relocated_from) = if LauncherPaths::probe_dir_writable(&raw_root) {
@@ -132,6 +175,7 @@ fn main() -> eframe::Result {
                 init_size,
                 relocated_from,
                 startup_launch,
+                preview_lang,
             )))
         }),
     )

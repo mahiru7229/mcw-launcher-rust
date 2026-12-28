@@ -2,7 +2,7 @@ use mcw_storage::LauncherPaths;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const EMBEDDED_EN_US: &str = include_str!("../../../lang/en-US.json");
 const EMBEDDED_VI_VN: &str = include_str!("../../../lang/vi-VN.json");
@@ -46,7 +46,16 @@ pub struct LanguageManager {
 }
 
 impl LanguageManager {
+    #[cfg(test)]
     pub fn load(paths: &LauncherPaths, preferred_locale: &str) -> Self {
+        Self::load_with_lang_dir(paths, None, preferred_locale)
+    }
+
+    pub fn load_with_lang_dir(
+        paths: &LauncherPaths,
+        lang_dir_override: Option<&Path>,
+        preferred_locale: &str,
+    ) -> Self {
         let mut languages = HashMap::new();
 
         // 1. Load embedded official packs
@@ -57,8 +66,9 @@ impl LanguageManager {
         }
 
         // 2. Load/override with external `lang/*.json` files (matching Python LanguageManager)
-        let external_dir = paths.project_root.join("lang");
-        if let Ok(entries) = fs::read_dir(&external_dir) {
+        let default_dir = paths.project_root.join("lang");
+        let external_dir = lang_dir_override.unwrap_or(&default_dir);
+        if let Ok(entries) = fs::read_dir(external_dir) {
             let mut files: Vec<PathBuf> = entries
                 .flatten()
                 .map(|e| e.path())
@@ -155,8 +165,13 @@ impl LanguageManager {
 
     /// Re-scans embedded + external `lang/*.json` files while keeping the active locale if available.
     pub fn reload(&mut self, paths: &LauncherPaths) {
+        self.reload_from_dir(paths, None);
+    }
+
+    /// Re-scans embedded + external `lang/*.json` files (from `lang_dir_override` if set).
+    pub fn reload_from_dir(&mut self, paths: &LauncherPaths, lang_dir_override: Option<&Path>) {
         let current = self.current_locale.clone();
-        *self = Self::load(paths, &current);
+        *self = Self::load_with_lang_dir(paths, lang_dir_override, &current);
     }
 
     pub fn available_languages(&self) -> Vec<(&str, &str)> {
@@ -635,8 +650,8 @@ mod tests {
         assert_eq!(en_pct, 100);
         let (vi_tr, vi_tot, vi_pct) = mgr.translation_completion("vi-VN");
         assert_eq!(vi_tot, en_tot);
-        assert!(vi_tr < vi_tot);
-        assert!(vi_pct < 100);
+        assert_eq!(vi_tr, vi_tot);
+        assert_eq!(vi_pct, 100);
     }
 
     #[test]
@@ -726,5 +741,31 @@ mod tests {
         let persisted = fs::read_to_string(&legacy_path).unwrap();
         assert!(persisted.contains("\"$schema\""));
         assert!(persisted.contains(LAUNCHER_SETTINGS_SCHEMA_URL));
+    }
+
+    #[test]
+    fn loads_and_hot_reloads_external_lang_dir_override() {
+        let tmp = tempdir().unwrap();
+        let paths = LauncherPaths::portable(tmp.path().join("launcher"));
+        paths.initialize().unwrap();
+        let ext_lang = tmp.path().join("custom_lang");
+        fs::create_dir_all(&ext_lang).unwrap();
+        let vi_path = ext_lang.join("vi-VN.json");
+        fs::write(
+            &vi_path,
+            r#"{"meta":{"locale":"vi-VN","name":"Tiếng Việt"},"translations":{"navigation.home":"Trang chủ V1"}}"#,
+        )
+        .unwrap();
+
+        let mut mgr = LanguageManager::load_with_lang_dir(&paths, Some(&ext_lang), "vi-VN");
+        assert_eq!(mgr.tr("navigation.home"), "Trang chủ V1");
+
+        fs::write(
+            &vi_path,
+            r#"{"meta":{"locale":"vi-VN","name":"Tiếng Việt"},"translations":{"navigation.home":"Trang chủ V2"}}"#,
+        )
+        .unwrap();
+        mgr.reload_from_dir(&paths, Some(&ext_lang));
+        assert_eq!(mgr.tr("navigation.home"), "Trang chủ V2");
     }
 }

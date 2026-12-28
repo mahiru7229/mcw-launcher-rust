@@ -106,6 +106,12 @@ pub struct StartupLaunchRequest {
     pub quick_play_server: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PreviewLangOptions {
+    pub lang_dir: Option<PathBuf>,
+    pub locale_override: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct StorageRelocationPrompt {
     pub(crate) old_root: PathBuf,
@@ -757,6 +763,9 @@ pub struct McwApp {
     tournament_retired_pending: Vec<RetiredTournamentInstance>,
     tournament_retired_modal_seen: HashSet<String>,
     tournament_retired_delete_confirm: Option<(String, String)>,
+    lang_dir_override: Option<PathBuf>,
+    lang_watch_last_check: Instant,
+    lang_watch_last_mtime: Option<std::time::SystemTime>,
 }
 
 impl McwApp {
@@ -766,6 +775,7 @@ impl McwApp {
         init_size: [f32; 2],
         relocated_from: Option<(PathBuf, bool)>,
         startup_launch: Option<StartupLaunchRequest>,
+        preview_lang: PreviewLangOptions,
     ) -> Self {
         let mut prefs = LauncherPrefs::load(&paths);
         prefs.home_view_mode = if startup_launch.is_some()
@@ -835,7 +845,25 @@ impl McwApp {
         if !custom_accent_input.trim().is_empty() {
             let _ = apply_custom_accent(&mut active_pal, &custom_accent_input);
         }
-        let lang = LanguageManager::load(&paths, &prefs.normalized_locale());
+        let initial_locale = preview_lang
+            .locale_override
+            .clone()
+            .unwrap_or_else(|| prefs.normalized_locale());
+        let lang_dir_override = preview_lang.lang_dir.clone();
+        let skip_splash_for_preview =
+            preview_lang.locale_override.is_some() || preview_lang.lang_dir.is_some();
+        let lang = LanguageManager::load_with_lang_dir(
+            &paths,
+            lang_dir_override.as_deref(),
+            &initial_locale,
+        );
+        let active_lang_file = lang_dir_override
+            .clone()
+            .unwrap_or_else(|| paths.project_root.join("lang"))
+            .join(format!("{}.json", lang.current_locale()));
+        let lang_watch_last_mtime = std::fs::metadata(&active_lang_file)
+            .and_then(|m| m.modified())
+            .ok();
         let palette = apply_theme_palette(
             &cc.egui_ctx,
             theme_mode,
@@ -1126,6 +1154,9 @@ impl McwApp {
             notice_banner_last_text: None,
             notice_banner_since: None,
             hovered_drop_cache: None,
+            lang_dir_override,
+            lang_watch_last_check: Instant::now(),
+            lang_watch_last_mtime,
             show_group_tags_modal: false,
             account_avatars: HashMap::new(),
             account_avatars_loading: HashSet::new(),
@@ -1274,7 +1305,7 @@ impl McwApp {
             archive_enable_lan_agent: false,
             install_target_enable_lan_agent: false,
             startup_splash_started_at: Instant::now(),
-            startup_splash_done: motion_mode == MotionMode::Off,
+            startup_splash_done: motion_mode == MotionMode::Off || skip_splash_for_preview,
             revealed_tab_counts: HashMap::new(),
             revealed_tab_counts_instance: None,
             last_task_log_msg: HashMap::new(),
@@ -1661,6 +1692,29 @@ impl eframe::App for McwApp {
         self.poll_events(ctx);
         self.sync_active_folder_watcher(ctx);
         self.ensure_account_avatars_loaded(ctx);
+
+        // Live hot-reload for external `lang/<locale>.json` (used by MCW Localization Studio).
+        if self.lang_watch_last_check.elapsed() >= Duration::from_millis(350) {
+            self.lang_watch_last_check = Instant::now();
+            let default_dir = self.paths.project_root.join("lang");
+            let lang_dir = self.lang_dir_override.as_deref().unwrap_or(&default_dir);
+            let active_file = lang_dir.join(format!("{}.json", self.lang.current_locale()));
+            if let Ok(mtime) = std::fs::metadata(&active_file).and_then(|m| m.modified()) {
+                if self.lang_watch_last_mtime != Some(mtime) {
+                    if let Ok(raw) = std::fs::read_to_string(&active_file) {
+                        if serde_json::from_str::<serde_json::Value>(&raw).is_ok() {
+                            self.lang_watch_last_mtime = Some(mtime);
+                            self.lang
+                                .reload_from_dir(&self.paths, self.lang_dir_override.as_deref());
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+        }
+        if self.lang_dir_override.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(400));
+        }
 
         if !self.connectivity_checking {
             let probe_interval = if self.connectivity_status == ConnectivityStatus::Offline {
