@@ -591,16 +591,28 @@ pub enum ZipContentKind {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZipArchiveInspection {
+    pub kind: ZipContentKind,
+    pub format_label: &'static str,
+}
+
 /// Inspect archive entry names (without full extraction) to classify dropped `.zip` archives.
-pub fn inspect_zip_content_kind(path: &Path) -> ZipContentKind {
+pub fn inspect_zip_archive(path: &Path) -> ZipArchiveInspection {
     let Ok(file) = fs::File::open(path) else {
-        return ZipContentKind::Unknown;
+        return ZipArchiveInspection {
+            kind: ZipContentKind::Unknown,
+            format_label: "Unreadable ZIP",
+        };
     };
     let reader = BufReader::with_capacity(64 * 1024, file);
     let Ok(zip) = zip::ZipArchive::new(reader) else {
-        return ZipContentKind::Unknown;
+        return ZipArchiveInspection {
+            kind: ZipContentKind::Unknown,
+            format_label: "Invalid ZIP",
+        };
     };
-    let mut has_modpack_manifest = false;
+    let mut modpack_label: Option<&'static str> = None;
     let mut has_level_dat = false;
     let mut has_shaders = false;
     let mut has_pack_mcmeta = false;
@@ -612,19 +624,32 @@ pub fn inspect_zip_content_kind(path: &Path) -> ZipContentKind {
         let trimmed = norm.trim_start_matches("./");
         let file_name = trimmed.rsplit('/').next().unwrap_or("");
         let depth = trimmed.matches('/').count();
-        if depth <= 1 && (file_name == "modrinth.index.json" || file_name == "manifest.json") {
-            has_modpack_manifest = true;
-            break;
-        }
-        if depth <= 1 && file_name == "level.dat" {
-            has_level_dat = true;
+        if depth <= 1 {
+            match file_name {
+                "modrinth.index.json" => {
+                    modpack_label = Some("Modrinth Modpack");
+                    break;
+                }
+                "manifest.json" => {
+                    modpack_label = Some("CurseForge Modpack");
+                    break;
+                }
+                "mcw_package.json" => {
+                    modpack_label = Some("MCW Portable Package");
+                    break;
+                }
+                "mmc-pack.json" | "instance.cfg" => {
+                    modpack_label = Some("Prism / MultiMC Modpack");
+                    break;
+                }
+                "level.dat" => has_level_dat = true,
+                "pack.mcmeta" => has_pack_mcmeta = true,
+                _ => {}
+            }
         }
         if trimmed == "shaders/" || trimmed.starts_with("shaders/") || trimmed.contains("/shaders/")
         {
             has_shaders = true;
-        }
-        if depth <= 1 && file_name == "pack.mcmeta" {
-            has_pack_mcmeta = true;
         }
         if trimmed.starts_with("data/") || trimmed.contains("/data/") {
             has_data_dir = true;
@@ -634,19 +659,42 @@ pub fn inspect_zip_content_kind(path: &Path) -> ZipContentKind {
         }
     }
 
-    if has_modpack_manifest {
-        ZipContentKind::Modpack
+    if let Some(label) = modpack_label {
+        ZipArchiveInspection {
+            kind: ZipContentKind::Modpack,
+            format_label: label,
+        }
     } else if has_level_dat {
-        ZipContentKind::World
+        ZipArchiveInspection {
+            kind: ZipContentKind::World,
+            format_label: "Minecraft World",
+        }
     } else if has_shaders {
-        ZipContentKind::ShaderPack
+        ZipArchiveInspection {
+            kind: ZipContentKind::ShaderPack,
+            format_label: "Shader Pack",
+        }
     } else if has_pack_mcmeta && has_data_dir && !has_assets_dir {
-        ZipContentKind::DataPack
+        ZipArchiveInspection {
+            kind: ZipContentKind::DataPack,
+            format_label: "Data Pack",
+        }
     } else if has_pack_mcmeta || has_assets_dir {
-        ZipContentKind::ResourcePack
+        ZipArchiveInspection {
+            kind: ZipContentKind::ResourcePack,
+            format_label: "Resource Pack",
+        }
     } else {
-        ZipContentKind::Unknown
+        ZipArchiveInspection {
+            kind: ZipContentKind::Unknown,
+            format_label: "Unrecognized ZIP",
+        }
     }
+}
+
+/// Inspect archive entry names (without full extraction) to classify dropped `.zip` archives.
+pub fn inspect_zip_content_kind(path: &Path) -> ZipContentKind {
+    inspect_zip_archive(path).kind
 }
 
 #[derive(Debug, Default)]
@@ -1027,6 +1075,22 @@ mod tests {
             inspect_zip_content_kind(&make_zip("pack.zip", &["modrinth.index.json"])),
             ZipContentKind::Modpack
         );
+        let prism = inspect_zip_archive(&make_zip("bta.mmc.zip", &["mmc-pack.json"]));
+        assert_eq!(prism.kind, ZipContentKind::Modpack);
+        assert_eq!(prism.format_label, "Prism / MultiMC Modpack");
+
+        let prism_nested = inspect_zip_archive(&make_zip("bta-nested.zip", &["BTA/instance.cfg"]));
+        assert_eq!(prism_nested.kind, ZipContentKind::Modpack);
+        assert_eq!(prism_nested.format_label, "Prism / MultiMC Modpack");
+
+        let cf = inspect_zip_archive(&make_zip("cf.zip", &["manifest.json"]));
+        assert_eq!(cf.kind, ZipContentKind::Modpack);
+        assert_eq!(cf.format_label, "CurseForge Modpack");
+
+        let mcw = inspect_zip_archive(&make_zip("portable.zip", &["mcw_package.json"]));
+        assert_eq!(mcw.kind, ZipContentKind::Modpack);
+        assert_eq!(mcw.format_label, "MCW Portable Package");
+
         assert_eq!(
             inspect_zip_content_kind(&make_zip("world.zip", &["MyWorld/level.dat"])),
             ZipContentKind::World
@@ -1048,6 +1112,10 @@ mod tests {
         assert_eq!(
             inspect_zip_content_kind(&make_zip("shader.zip", &["shaders/gbuffers_terrain.fsh"])),
             ZipContentKind::ShaderPack
+        );
+        assert_eq!(
+            inspect_zip_archive(&make_zip("random.zip", &["notes/readme.txt"])).kind,
+            ZipContentKind::Unknown
         );
     }
 }

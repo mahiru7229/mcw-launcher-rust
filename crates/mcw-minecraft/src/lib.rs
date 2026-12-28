@@ -55,8 +55,8 @@ pub use security_policy::{
 };
 pub use servers::{SavedServer, ServerManager};
 pub use worlds::{
-    inspect_zip_content_kind, is_quick_play_supported, WorldDataPackInfo, WorldInfo, WorldManager,
-    ZipContentKind,
+    inspect_zip_archive, inspect_zip_content_kind, is_quick_play_supported, WorldDataPackInfo,
+    WorldInfo, WorldManager, ZipArchiveInspection, ZipContentKind,
 };
 
 use thiserror::Error;

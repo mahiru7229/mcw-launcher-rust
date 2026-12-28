@@ -7002,11 +7002,238 @@ impl McwApp {
         copied
     }
 
+    fn classify_drop_preview(&mut self, path: &std::path::Path) -> (String, String, bool) {
+        if let Some((ref cached_path, ref title, ref detail, can_import)) = self.hovered_drop_cache
+        {
+            if cached_path.as_path() == path {
+                return (title.clone(), detail.clone(), can_import);
+            }
+        }
+        let lower = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let has_inst = self.selected_instance().cloned();
+        let (title, detail, can_import) = if !path.is_file() {
+            (
+                "Folder / Unreadable".to_string(),
+                "Drop a supported archive, JAR, or 64×64 skin PNG.".to_string(),
+                false,
+            )
+        } else if lower.ends_with(".mrpack") {
+            (
+                "Modrinth Modpack (.mrpack)".to_string(),
+                "Can import — drop to open Create Instance → Import.".to_string(),
+                true,
+            )
+        } else if lower.ends_with(".mcwpack") {
+            (
+                "MCW Portable Package (.mcwpack)".to_string(),
+                "Can import — drop to open Create Instance → Import.".to_string(),
+                true,
+            )
+        } else if lower.ends_with(".jar") || lower.ends_with(".jar.disabled") {
+            match has_inst {
+                Some(ref inst) if inst.mod_loader.is_vanilla() => (
+                    "Mod JAR (.jar)".to_string(),
+                    "Cannot import — selected instance is Vanilla. Switch to a modloader first."
+                        .to_string(),
+                    false,
+                ),
+                Some(ref inst) => (
+                    "Mod JAR (.jar)".to_string(),
+                    format!("Can import into '{}' mods/.", inst.name),
+                    true,
+                ),
+                None => (
+                    "Mod JAR (.jar)".to_string(),
+                    "Cannot import — select an instance first.".to_string(),
+                    false,
+                ),
+            }
+        } else if lower.ends_with(".png") {
+            match image::image_dimensions(path).ok() {
+                Some((64, 64)) | Some((64, 32)) => (
+                    "Minecraft Skin (.png)".to_string(),
+                    "Can import — drop to save into Skins Library.".to_string(),
+                    true,
+                ),
+                _ => (
+                    "PNG Image".to_string(),
+                    "Cannot import — Minecraft skins must be 64×64 or 64×32 px.".to_string(),
+                    false,
+                ),
+            }
+        } else if lower.ends_with(".zip") || lower.ends_with(".zip.disabled") {
+            let info = mcw_minecraft::inspect_zip_archive(path);
+            match info.kind {
+                mcw_minecraft::ZipContentKind::Modpack => (
+                    info.format_label.to_string(),
+                    "Can import — drop to open Create Instance → Import.".to_string(),
+                    true,
+                ),
+                mcw_minecraft::ZipContentKind::World => match has_inst {
+                    Some(ref inst) => (
+                        info.format_label.to_string(),
+                        format!("Can import world into '{}'.", inst.name),
+                        true,
+                    ),
+                    None => (
+                        info.format_label.to_string(),
+                        "Cannot import — select an instance first.".to_string(),
+                        false,
+                    ),
+                },
+                mcw_minecraft::ZipContentKind::ShaderPack => match has_inst {
+                    Some(ref inst) => (
+                        info.format_label.to_string(),
+                        format!("Can import shader pack into '{}'.", inst.name),
+                        true,
+                    ),
+                    None => (
+                        info.format_label.to_string(),
+                        "Cannot import — select an instance first.".to_string(),
+                        false,
+                    ),
+                },
+                mcw_minecraft::ZipContentKind::ResourcePack => match has_inst {
+                    Some(ref inst) => (
+                        info.format_label.to_string(),
+                        format!("Can import resource pack into '{}'.", inst.name),
+                        true,
+                    ),
+                    None => (
+                        info.format_label.to_string(),
+                        "Cannot import — select an instance first.".to_string(),
+                        false,
+                    ),
+                },
+                mcw_minecraft::ZipContentKind::DataPack => {
+                    if self.active_tab == DetailTab::Worlds
+                        && self.selected_world_datapacks_folder.is_some()
+                    {
+                        (
+                            info.format_label.to_string(),
+                            "Can import into selected world's datapacks/.".to_string(),
+                            true,
+                        )
+                    } else {
+                        (
+                            info.format_label.to_string(),
+                            "Cannot import here — open World → Data Packs first.".to_string(),
+                            false,
+                        )
+                    }
+                }
+                mcw_minecraft::ZipContentKind::Unknown => (
+                    info.format_label.to_string(),
+                    "Cannot import — unsupported ZIP structure (expected Modpack, World, Resource/Shader/Data Pack)."
+                        .to_string(),
+                    false,
+                ),
+            }
+        } else {
+            (
+                "Unsupported File".to_string(),
+                "Supported: .mrpack, .mcwpack, .zip, .jar, .png (64×64 skin).".to_string(),
+                false,
+            )
+        };
+        self.hovered_drop_cache = Some((
+            path.to_path_buf(),
+            title.clone(),
+            detail.clone(),
+            can_import,
+        ));
+        (title, detail, can_import)
+    }
+
     pub(crate) fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let hovered = ctx.input(|i| i.raw.hovered_files.clone());
+        if !hovered.is_empty() {
+            let p = self.palette;
+            let first_path = hovered.iter().find_map(|f| f.path.clone());
+            let (file_name, title, detail, can_import) = if let Some(ref path) = first_path {
+                let fname = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file")
+                    .to_string();
+                let (t, d, ok) = self.classify_drop_preview(path);
+                (fname, t, d, ok)
+            } else {
+                (
+                    format!("{} item(s)", hovered.len()),
+                    "Drop to inspect".to_string(),
+                    "Release mouse button to check and import supported file(s).".to_string(),
+                    true,
+                )
+            };
+            let accent = if can_import { p.accent } else { p.danger };
+            let screen = ctx.screen_rect();
+            egui::Area::new(egui::Id::new("mcw_drag_drop_backdrop"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(0.0, 0.0))
+                .interactable(false)
+                .show(ctx, |ui| {
+                    ui.painter().rect_filled(
+                        screen,
+                        0.0,
+                        Color32::from_rgba_unmultiplied(10, 14, 22, 180),
+                    );
+                });
+            egui::Area::new(egui::Id::new("mcw_dnd_hover_overlay"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .interactable(false)
+                .show(ctx, |ui| {
+                    Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(
+                            p.surface.r(),
+                            p.surface.g(),
+                            p.surface.b(),
+                            245,
+                        ))
+                        .stroke(Stroke::new(2.0_f32, accent))
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(egui::Margin::symmetric(24, 18))
+                        .show(ui, |ui| {
+                            ui.set_max_width(440.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new(if can_import {
+                                        "READY TO IMPORT"
+                                    } else {
+                                        "CANNOT IMPORT"
+                                    })
+                                    .strong()
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(accent),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(title).strong().size(16.0).color(p.text));
+                                ui.label(RichText::new(file_name).size(12.0).color(p.text_muted));
+                                ui.add_space(6.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(detail).size(12.0).color(p.text),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        });
+                });
+        } else if self.hovered_drop_cache.is_some() {
+            self.hovered_drop_cache = None;
+        }
+
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         if dropped.is_empty() {
             return;
         }
+        self.hovered_drop_cache = None;
         let paths: Vec<PathBuf> = dropped.into_iter().filter_map(|f| f.path).collect();
         if paths.is_empty() {
             return;
@@ -7118,13 +7345,19 @@ impl McwApp {
         }
 
         for zp in &zip_files {
-            let kind = mcw_minecraft::inspect_zip_content_kind(zp);
+            let inspection = mcw_minecraft::inspect_zip_archive(zp);
+            let kind = inspection.kind;
             if kind == mcw_minecraft::ZipContentKind::Modpack {
                 self.modpack_path_input = zp.display().to_string();
                 self.modpack_name_input.clear();
                 self.inspect_local_archive_optional_files();
                 self.create_tab = CreateInstanceTab::ImportArchive;
                 self.show_create_modal = true;
+                self.push_global_log(format!(
+                    "[DND] Detected {} '{}'.",
+                    inspection.format_label,
+                    zp.display()
+                ));
                 return;
             }
             let Some(inst) = self.selected_instance().cloned() else {
@@ -7215,8 +7448,10 @@ impl McwApp {
                         }
                     } else {
                         self.notice_banner = Some((
-                            "Unrecognized .zip archive. Drop in Shaders / Resource Packs / Worlds or use .mrpack."
-                                .to_string(),
+                            format!(
+                                "{}: unsupported ZIP. Supported: Prism/MultiMC, Modrinth, CurseForge, MCW modpacks, Worlds, Resource/Shader/Data Packs.",
+                                inspection.format_label
+                            ),
                             true,
                         ));
                     }
