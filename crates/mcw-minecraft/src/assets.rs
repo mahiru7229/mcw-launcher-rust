@@ -43,12 +43,23 @@ impl<'a> AssetManager<'a> {
         game_dir: Option<&Path>,
         progress: Arc<dyn ProgressSink>,
     ) -> Result<PreparedAssets> {
-        let index_info = version.asset_index.as_ref().ok_or_else(|| {
-            MinecraftError::InvalidMetadata(format!(
-                "Version '{}' is missing assetIndex metadata",
-                version.id
-            ))
-        })?;
+        let Some(index_info) = version.asset_index.as_ref() else {
+            let fallback_id = version
+                .assets
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "legacy".to_string());
+            progress.on_progress(ProgressEvent {
+                stage: ProgressStage::DownloadingAssets,
+                message: "No asset index declared (using bundled/legacy resources)".to_string(),
+                current: 1,
+                total: 1,
+            });
+            return Ok(PreparedAssets {
+                index_id: fallback_id,
+                game_assets_dir: self.paths.assets_dir().join("virtual").join("legacy"),
+            });
+        };
 
         let index_path = self.paths.asset_index_path(&index_info.id);
         let index_req = DownloadRequest::new(&index_info.url, &index_path)

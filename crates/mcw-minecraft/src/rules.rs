@@ -61,7 +61,7 @@ impl LibraryRules {
             return true;
         };
         if let Some(ref name) = os.name {
-            if name != Self::current_os() {
+            if !Self::matches_os_name(name) {
                 return false;
             }
         }
@@ -87,6 +87,27 @@ impl LibraryRules {
             }
         }
         true
+    }
+
+    fn matches_os_name(rule_os: &str) -> bool {
+        let low = rule_os.trim().to_ascii_lowercase();
+        if low == Self::current_os() {
+            return true;
+        }
+        // Support Prism/MultiMC arch-suffixed OS names (e.g. `windows-arm64`, `osx-arm64`, `linux-arm64`).
+        let Some((os_part, arch_part)) = low.split_once('-') else {
+            return false;
+        };
+        let os_matches =
+            os_part == Self::current_os() || (os_part == "macos" && Self::current_os() == "osx");
+        let arch_matches = match arch_part {
+            "arm64" | "aarch64" => Self::current_arch() == "arm64",
+            "arm32" | "arm" => Self::current_arch() == "arm",
+            "x64" | "amd64" | "x86_64" => Self::current_arch() == "x64",
+            "x86" | "i386" | "i686" => Self::current_arch() == "x86",
+            _ => false,
+        };
+        os_matches && arch_matches
     }
 
     fn matches_features(required: &HashMap<String, bool>, active: &HashMap<String, bool>) -> bool {
@@ -144,5 +165,26 @@ mod tests {
         let mut active = HashMap::new();
         active.insert("is_demo_user".to_string(), true);
         assert!(LibraryRules::is_allowed_with_features(&rules, &active));
+    }
+
+    #[test]
+    fn evaluates_prism_arch_suffixed_os_names() {
+        assert!(LibraryRules::matches_os_name(LibraryRules::current_os()));
+        let expected_combo = format!(
+            "{}-{}",
+            LibraryRules::current_os(),
+            LibraryRules::current_arch()
+        );
+        assert!(LibraryRules::matches_os_name(&expected_combo));
+        // Non-matching arch or OS must be rejected.
+        assert!(!LibraryRules::matches_os_name("solaris-sparc"));
+        if LibraryRules::current_os() == "windows" {
+            assert!(!LibraryRules::matches_os_name("linux-arm64"));
+            assert!(!LibraryRules::matches_os_name("osx-arm64"));
+            if LibraryRules::current_arch() == "x64" {
+                assert!(!LibraryRules::matches_os_name("windows-arm64"));
+                assert!(!LibraryRules::matches_os_name("windows-x86"));
+            }
+        }
     }
 }

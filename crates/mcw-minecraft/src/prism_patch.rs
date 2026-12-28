@@ -71,6 +71,10 @@ struct OneSixPatchFile {
     plus_jvm_args: Vec<String>,
     #[serde(rename = "+agents", default)]
     plus_agents: Vec<PrismAgent>,
+    #[serde(default)]
+    traits: Vec<String>,
+    #[serde(rename = "+traits", default)]
+    plus_traits: Vec<String>,
     #[serde(rename = "compatibleJavaMajors", default)]
     compatible_java_majors: Vec<u32>,
 }
@@ -144,6 +148,7 @@ pub struct JarModEntry {
 pub struct PrismPatchSet {
     pub summaries: Vec<PatchSummary>,
     pub has_net_minecraft_patch: bool,
+    pub replaces_base_libraries: bool,
     pub base_version: Option<String>,
     pub version_type: Option<String>,
     pub main_class: Option<String>,
@@ -154,6 +159,7 @@ pub struct PrismPatchSet {
     pub libraries: Vec<LibraryEntry>,
     pub jar_mod_paths: Vec<PathBuf>,
     pub tweakers: Vec<String>,
+    pub traits: Vec<String>,
     pub extra_jvm_args: Vec<String>,
     pub compatible_java_majors: Vec<u32>,
     pub local_library_dirs: Vec<PathBuf>,
@@ -254,6 +260,9 @@ impl PrismPatchSet {
             let is_mc = uid == "net.minecraft";
             if is_mc {
                 set.has_net_minecraft_patch = true;
+                if !patch.libraries.is_empty() {
+                    set.replaces_base_libraries = true;
+                }
                 if !patch.version.trim().is_empty() {
                     set.base_version = Some(patch.version.trim().to_string());
                 }
@@ -262,6 +271,12 @@ impl PrismPatchSet {
                 }
                 if patch.asset_index.is_some() {
                     set.asset_index = patch.asset_index.clone();
+                }
+            }
+            for tr in patch.traits.iter().chain(patch.plus_traits.iter()) {
+                let t = tr.trim();
+                if !t.is_empty() && !set.traits.iter().any(|existing| existing == t) {
+                    set.traits.push(t.to_string());
                 }
             }
             if let Some(mc) = patch
@@ -362,6 +377,19 @@ impl PrismPatchSet {
             }
         }
 
+        if cfg!(target_os = "macos")
+            && set
+                .traits
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case("FirstThreadOnMacOS"))
+            && !set
+                .extra_jvm_args
+                .iter()
+                .any(|a| a == "-XstartOnFirstThread")
+        {
+            set.extra_jvm_args.push("-XstartOnFirstThread".to_string());
+        }
+
         set.jar_mod_paths = resolve_ordered_jarmods(instance_dir, &declared_jarmods);
         Ok(set)
     }
@@ -391,6 +419,13 @@ impl PrismPatchSet {
             minecraft_arguments: None,
         });
 
+        if self.replaces_base_libraries {
+            // Prism's `net.minecraft` patch with `"libraries"` replaces Mojang's base
+            // library graph (e.g. swapping LWJGL 2 for LWJGL 3 in BTA v8.0.1).
+            meta.libraries.clear();
+            meta.arguments = None;
+            meta.main_class.clear();
+        }
         if let Some(ref ai) = self.asset_index {
             meta.asset_index = Some(ai.clone());
             meta.assets = Some(ai.id.clone());
@@ -408,34 +443,48 @@ impl PrismPatchSet {
         meta.libraries.extend(self.libraries.iter().cloned());
 
         let mut tweakers = self.tweakers.clone();
-        if meta.main_class.trim().is_empty() && self.applet_class.is_some() {
-            meta.main_class = LAUNCHWRAPPER_MAIN_CLASS.to_string();
-            if tweakers.is_empty() {
-                tweakers.push(ALPHA_TWEAKER.to_string());
-            }
-            let has_lw = meta
-                .libraries
+        if meta.main_class.trim().is_empty() {
+            if let Some(manifest_main) = self
+                .jar_mod_paths
                 .iter()
-                .any(|l| l.name.to_ascii_lowercase().contains("launchwrapper"));
-            if !has_lw {
-                meta.libraries.push(LibraryEntry {
-                    name: LAUNCHWRAPPER_COORD.to_string(),
-                    url: Some("https://libraries.minecraft.net/".to_string()),
-                    downloads: Some(LibraryDownloads {
-                        artifact: Some(DownloadArtifact {
-                            path: Some(
-                                "net/minecraft/launchwrapper/1.5/launchwrapper-1.5.jar".to_string(),
-                            ),
-                            sha1: None,
-                            size: 0,
-                            url: LAUNCHWRAPPER_URL.to_string(),
+                .rev()
+                .find_map(|p| read_jar_manifest_main_class(p))
+            {
+                meta.main_class = manifest_main;
+            } else if self.traits.iter().any(|t| {
+                t.eq_ignore_ascii_case("noapplet") || t.eq_ignore_ascii_case("legacyLaunch")
+            }) {
+                meta.main_class = "net.minecraft.client.Minecraft".to_string();
+            } else if self.applet_class.is_some() {
+                meta.main_class = LAUNCHWRAPPER_MAIN_CLASS.to_string();
+                if tweakers.is_empty() {
+                    tweakers.push(ALPHA_TWEAKER.to_string());
+                }
+                let has_lw = meta
+                    .libraries
+                    .iter()
+                    .any(|l| l.name.to_ascii_lowercase().contains("launchwrapper"));
+                if !has_lw {
+                    meta.libraries.push(LibraryEntry {
+                        name: LAUNCHWRAPPER_COORD.to_string(),
+                        url: Some("https://libraries.minecraft.net/".to_string()),
+                        downloads: Some(LibraryDownloads {
+                            artifact: Some(DownloadArtifact {
+                                path: Some(
+                                    "net/minecraft/launchwrapper/1.5/launchwrapper-1.5.jar"
+                                        .to_string(),
+                                ),
+                                sha1: None,
+                                size: 0,
+                                url: LAUNCHWRAPPER_URL.to_string(),
+                            }),
+                            classifiers: HashMap::new(),
                         }),
-                        classifiers: HashMap::new(),
-                    }),
-                    rules: Vec::new(),
-                    natives: None,
-                    clientreq: None,
-                });
+                        rules: Vec::new(),
+                        natives: None,
+                        clientreq: None,
+                    });
+                }
             }
         }
 
@@ -489,6 +538,25 @@ impl PrismPatchSet {
             .copied()
             .find(|&m| m >= 8 && mcw_runtime::JavaMajorPolicy::resolve(m).is_ok())
     }
+}
+
+fn read_jar_manifest_main_class(jar_path: &Path) -> Option<String> {
+    let file = File::open(jar_path).ok()?;
+    let mut archive = ZipArchive::new(io::BufReader::new(file)).ok()?;
+    let mut entry = archive.by_name("META-INF/MANIFEST.MF").ok()?;
+    let mut raw = String::new();
+    entry.read_to_string(&mut raw).ok()?;
+    for line in raw.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("Main-Class") {
+                let main = v.trim();
+                if !main.is_empty() {
+                    return Some(main.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn sanitize_filename(raw: &str) -> Option<String> {
@@ -1180,5 +1248,123 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["a.jar"]
         );
+    }
+
+    #[test]
+    fn replaces_mojang_lwjgl2_and_resolves_bta_main_class_from_jarmod_manifest() {
+        let dir = tempdir().unwrap();
+        let inst = dir.path();
+        fs::create_dir_all(inst.join("patches")).unwrap();
+        write_zip(
+            &inst.join("jarmods/bta.jar"),
+            &[(
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nMain-Class: net.minecraft.client.Minecraft\r\n",
+            )],
+        );
+        fs::write(
+            inst.join("mmc-pack.json"),
+            r#"{
+                "components": [
+                    { "uid": "org.lwjgl", "version": "3.3.3", "cachedName": "LWJGL 3" },
+                    { "uid": "net.minecraft", "version": "b1.7.3", "cachedName": "Minecraft" },
+                    { "uid": "custom.jarmod.bta", "version": "8_0_1", "cachedName": "BTA" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            inst.join("patches/org.lwjgl.json"),
+            r#"{
+                "uid": "org.lwjgl",
+                "libraries": [
+                    {
+                        "name": "org.lwjgl:lwjgl:3.3.3",
+                        "downloads": {
+                            "artifact": { "url": "https://libraries.minecraft.net/org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3.jar" }
+                        }
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            inst.join("patches/net.minecraft.json"),
+            r#"{
+                "uid": "net.minecraft",
+                "version": "b1.7.3",
+                "type": "old_beta",
+                "+traits": ["texturepacks", "noapplet", "legacyLaunch"],
+                "compatibleJavaMajors": [17],
+                "minecraftArguments": "--username ${auth_player_name} --session ${auth_session} --gameDir ${game_directory} --uuid ${auth_uuid}",
+                "libraries": [
+                    { "name": "com.github.Better-than-Adventure:legacy-lwjgl3:1.0.6", "url": "https://jitpack.io/" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            inst.join("patches/custom.jarmod.bta.json"),
+            r#"{
+                "uid": "custom.jarmod.bta",
+                "jarMods": [
+                    { "name": "custom.jarmods:bta:1", "MMC-filename": "bta.jar", "MMC-hint": "local" }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let mojang_b173 = VersionMetadata {
+            id: "b1.7.3".to_string(),
+            version_type: "old_beta".to_string(),
+            main_class: "net.minecraft.launchwrapper.Launch".to_string(),
+            inherits_from: None,
+            asset_index: Some(AssetIndexInfo {
+                id: "pre-1.6".to_string(),
+                sha1: "abc".to_string(),
+                size: 123,
+                total_size: 456,
+                url: "https://example.invalid/pre-1.6.json".to_string(),
+            }),
+            assets: Some("pre-1.6".to_string()),
+            downloads: None,
+            libraries: vec![LibraryEntry {
+                name: "org.lwjgl.lwjgl:lwjgl:2.9.0".to_string(),
+                url: None,
+                downloads: None,
+                rules: Vec::new(),
+                natives: None,
+                clientreq: None,
+            }],
+            java_version: None,
+            arguments: None,
+            minecraft_arguments: Some("${auth_player_name} ${auth_session}".to_string()),
+        };
+
+        let patch_set = PrismPatchSet::load(inst).unwrap();
+        assert_eq!(patch_set.preferred_java_major(), Some(17));
+        assert!(patch_set.replaces_base_libraries);
+
+        let merged = patch_set.apply_to(Some(mojang_b173), "b1.7.3").unwrap();
+        assert_eq!(merged.main_class, "net.minecraft.client.Minecraft");
+        assert_eq!(
+            merged.asset_index.as_ref().map(|a| a.id.as_str()),
+            Some("pre-1.6")
+        );
+        assert!(
+            !merged
+                .libraries
+                .iter()
+                .any(|l| l.name.starts_with("org.lwjgl.lwjgl:")),
+            "Mojang LWJGL 2 must be replaced when net.minecraft patch declares libraries"
+        );
+        assert!(merged
+            .libraries
+            .iter()
+            .any(|l| l.name == "org.lwjgl:lwjgl:3.3.3"));
+        assert!(merged
+            .libraries
+            .iter()
+            .any(|l| l.name == "com.github.Better-than-Adventure:legacy-lwjgl3:1.0.6"));
     }
 }

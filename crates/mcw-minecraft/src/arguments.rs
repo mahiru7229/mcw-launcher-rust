@@ -59,36 +59,59 @@ impl ArgumentBuilder {
         ];
         jvm_args.extend(settings.jvm_arguments.iter().cloned());
 
-        let mut game_args = vec![
-            "--width".to_string(),
-            settings.width.to_string(),
-            "--height".to_string(),
-            settings.height.to_string(),
-        ];
-        if settings.fullscreen {
-            game_args.push("--fullscreen".to_string());
-        }
-        game_args.extend(settings.game_arguments.iter().cloned());
+        let mut game_args = Vec::new();
+        let has_modern_game_args = version
+            .arguments
+            .as_ref()
+            .is_some_and(|a| !a.game.is_empty());
 
         if let Some(ref arguments) = version.arguments {
             for entry in &arguments.jvm {
                 jvm_args.extend(Self::resolve_entry(entry, context));
             }
-            if arguments.game.is_empty() {
-                if let Some(ref legacy) = version.minecraft_arguments {
-                    for token in legacy.split_whitespace() {
-                        game_args.push(Self::substitute(token, &context.values));
-                    }
+            if has_modern_game_args {
+                game_args.push("--width".to_string());
+                game_args.push(settings.width.to_string());
+                game_args.push("--height".to_string());
+                game_args.push(settings.height.to_string());
+                if settings.fullscreen {
+                    game_args.push("--fullscreen".to_string());
                 }
-            } else {
+                game_args.extend(settings.game_arguments.iter().cloned());
                 for entry in &arguments.game {
                     game_args.extend(Self::resolve_entry(entry, context));
                 }
+            } else if let Some(ref legacy) = version.minecraft_arguments {
+                for token in legacy.split_whitespace() {
+                    game_args.push(Self::substitute(token, &context.values));
+                }
+                if legacy.trim_start().starts_with('-') {
+                    game_args.push("--width".to_string());
+                    game_args.push(settings.width.to_string());
+                    game_args.push("--height".to_string());
+                    game_args.push(settings.height.to_string());
+                    if settings.fullscreen {
+                        game_args.push("--fullscreen".to_string());
+                    }
+                }
+                game_args.extend(settings.game_arguments.iter().cloned());
+            } else {
+                game_args.extend(settings.game_arguments.iter().cloned());
             }
         } else if let Some(ref legacy) = version.minecraft_arguments {
             for token in legacy.split_whitespace() {
                 game_args.push(Self::substitute(token, &context.values));
             }
+            if legacy.trim_start().starts_with('-') {
+                game_args.push("--width".to_string());
+                game_args.push(settings.width.to_string());
+                game_args.push("--height".to_string());
+                game_args.push(settings.height.to_string());
+                if settings.fullscreen {
+                    game_args.push("--fullscreen".to_string());
+                }
+            }
+            game_args.extend(settings.game_arguments.iter().cloned());
             if let Some(natives) = context.values.get("natives_directory") {
                 jvm_args.push(format!("-Djava.library.path={natives}"));
             }
@@ -102,6 +125,15 @@ impl ArgumentBuilder {
                 jvm_args.push("-cp".to_string());
                 jvm_args.push(cp.clone());
             }
+        } else {
+            game_args.push("--width".to_string());
+            game_args.push(settings.width.to_string());
+            game_args.push("--height".to_string());
+            game_args.push(settings.height.to_string());
+            if settings.fullscreen {
+                game_args.push("--fullscreen".to_string());
+            }
+            game_args.extend(settings.game_arguments.iter().cloned());
         }
 
         if let Some(base_id) = version
@@ -478,5 +510,63 @@ mod tests {
             clientreq: None,
         });
         assert!(ArgumentBuilder::uses_lwjgl_freetype(&meta));
+    }
+
+    #[test]
+    fn preserves_positional_legacy_args_and_places_flags_before_dimensions() {
+        let mut values = HashMap::new();
+        values.insert("auth_player_name".to_string(), "Steve".to_string());
+        values.insert("auth_session".to_string(), "0".to_string());
+        values.insert("game_directory".to_string(), "/mc".to_string());
+        values.insert("auth_uuid".to_string(), "uuid123".to_string());
+        let auth = Authentication {
+            player_name: "Steve".to_string(),
+            uuid: "uuid123".to_string(),
+            access_token: "0".to_string(),
+            xuid: String::new(),
+            client_id: String::new(),
+            user_type: "legacy".to_string(),
+        };
+
+        let positional_meta = VersionMetadata {
+            id: "b1.7.3".to_string(),
+            version_type: "old_beta".to_string(),
+            main_class: "net.minecraft.client.Minecraft".to_string(),
+            inherits_from: None,
+            asset_index: None,
+            assets: None,
+            downloads: None,
+            libraries: vec![],
+            java_version: None,
+            arguments: None,
+            minecraft_arguments: Some("${auth_player_name} ${auth_session}".to_string()),
+        };
+        let (_, pos_game) = ArgumentBuilder::build(
+            &positional_meta,
+            &ArgumentContext::new(values.clone()),
+            &InstanceSettings::default(),
+            &auth,
+            AccountSource::Offline,
+        );
+        assert_eq!(pos_game, vec!["Steve", "0"]);
+
+        let bta_meta = VersionMetadata {
+            minecraft_arguments: Some(
+                "--username ${auth_player_name} --session ${auth_session} --gameDir ${game_directory} --uuid ${auth_uuid}"
+                    .to_string(),
+            ),
+            ..positional_meta
+        };
+        let (_, bta_game) = ArgumentBuilder::build(
+            &bta_meta,
+            &ArgumentContext::new(values),
+            &InstanceSettings::default(),
+            &auth,
+            AccountSource::Offline,
+        );
+        assert_eq!(bta_game[0], "--username");
+        assert_eq!(bta_game[1], "Steve");
+        assert!(bta_game.contains(&"--width".to_string()));
+        assert!(bta_game.contains(&"--height".to_string()));
     }
 }
