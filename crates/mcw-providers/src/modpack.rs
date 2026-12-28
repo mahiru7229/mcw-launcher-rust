@@ -25,7 +25,7 @@ fn adopt_downloaded_mods(paths: &LauncherPaths, outcomes: &[DownloadOutcome]) {
 
 pub type ModpackProgressCallback = Arc<dyn Fn(u64, u64, String) + Send + Sync>;
 
-const DOWNLOAD_CONCURRENCY: usize = 20;
+const DOWNLOAD_CONCURRENCY: usize = 24;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManualDownloadItem {

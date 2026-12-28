@@ -131,7 +131,7 @@ pub fn total_downloaded_bytes() -> u64 {
     GLOBAL_DOWNLOADED_BYTES.load(Ordering::Relaxed)
 }
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::time::sleep;
 use tracing::debug;
 
@@ -248,6 +248,13 @@ fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     Some(Duration::from_secs(secs.clamp(1, 15)))
 }
 
+pub fn compute_adaptive_segments(total_len: u64, max_segments: usize) -> usize {
+    if max_segments <= 1 || total_len < SEGMENT_MIN_BYTES {
+        return 1;
+    }
+    ((total_len / (2 * 1024 * 1024)) as usize).clamp(2, max_segments)
+}
+
 pub fn compute_byte_ranges(total: u64, segments: usize) -> Vec<(u64, u64)> {
     if total == 0 || segments <= 1 {
         return vec![(0, total.saturating_sub(1))];
@@ -273,10 +280,14 @@ impl DownloadClient {
             .connect_timeout(Duration::from_secs(15))
             .read_timeout(Duration::from_secs(30))
             .tcp_nodelay(true)
+            .tcp_keepalive(Some(Duration::from_secs(30)))
             .http2_adaptive_window(true)
-            .http2_initial_stream_window_size(Some(2 * 1024 * 1024))
-            .http2_initial_connection_window_size(Some(4 * 1024 * 1024))
-            .pool_max_idle_per_host(32);
+            .http2_initial_stream_window_size(Some(8 * 1024 * 1024))
+            .http2_initial_connection_window_size(Some(32 * 1024 * 1024))
+            .http2_keep_alive_interval(Some(Duration::from_secs(20)))
+            .http2_keep_alive_while_idle(true)
+            .pool_max_idle_per_host(64)
+            .pool_idle_timeout(Duration::from_secs(90));
         let http = apply_global_proxy(builder).build()?;
         Ok(Self {
             http,
@@ -425,12 +436,24 @@ impl DownloadClient {
     }
 
     pub async fn download_file(&self, req: &DownloadRequest) -> Result<DownloadOutcome> {
-        self.download_file_with_progress(req, |_, _| {}).await
+        self.download_file_inner(req, false, |_, _| {}).await
     }
 
     pub async fn download_file_with_progress<F>(
         &self,
         req: &DownloadRequest,
+        on_bytes: F,
+    ) -> Result<DownloadOutcome>
+    where
+        F: Fn(u64, u64) + Send + Sync + 'static,
+    {
+        self.download_file_inner(req, true, on_bytes).await
+    }
+
+    async fn download_file_inner<F>(
+        &self,
+        req: &DownloadRequest,
+        probe_unknown_size: bool,
         on_bytes: F,
     ) -> Result<DownloadOutcome>
     where
@@ -470,13 +493,20 @@ impl DownloadClient {
         let seg_count = global_segments_per_file();
 
         'urls: for url in urls {
-            let mut allow_segmented = seg_count >= 2 && req.expected_size >= SEGMENT_MIN_BYTES;
+            let mut allow_segmented = seg_count >= 2
+                && (req.expected_size >= SEGMENT_MIN_BYTES
+                    || (probe_unknown_size && req.expected_size == 0));
 
             if allow_segmented {
                 if let Some((total_len, resolved_url)) =
                     self.probe_range_length(url, req.expected_size).await
                 {
-                    if total_len >= SEGMENT_MIN_BYTES {
+                    let active_segments = compute_adaptive_segments(total_len, seg_count);
+                    if active_segments >= 2 {
+                        let need_sha1 = req
+                            .expected_sha1
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty());
                         for attempt in 0..=self.max_retries {
                             self.check_control().await?;
                             match self
@@ -484,7 +514,8 @@ impl DownloadClient {
                                     &resolved_url,
                                     &part_path,
                                     total_len,
-                                    seg_count,
+                                    active_segments,
+                                    need_sha1,
                                     Arc::clone(&on_bytes_cb),
                                 )
                                 .await
@@ -493,7 +524,7 @@ impl DownloadClient {
                                     match verify_downloaded_stats(
                                         &part_path,
                                         bytes_written,
-                                        Some(&actual_sha1),
+                                        actual_sha1.as_deref(),
                                         req.expected_sha1.as_deref(),
                                         req.expected_size,
                                     ) {
@@ -507,7 +538,9 @@ impl DownloadClient {
                                                 let _ = tokio::fs::remove_file(&part_path).await;
                                                 return Err(err);
                                             }
-                                            record_verified_file(&req.destination, &actual_sha1);
+                                            if let Some(ref sha1) = actual_sha1 {
+                                                record_verified_file(&req.destination, sha1);
+                                            }
                                             return Ok(DownloadOutcome {
                                                 destination: req.destination.clone(),
                                                 skipped: false,
@@ -533,29 +566,26 @@ impl DownloadClient {
                                     }
                                 }
                                 Err(SegmentAttemptError::Cancelled) => {
-                                    cleanup_segment_files_async(&part_path, seg_count).await;
                                     let _ = tokio::fs::remove_file(&part_path).await;
                                     return Err(NetError::Cancelled);
                                 }
                                 Err(SegmentAttemptError::Io { path, source }) => {
-                                    cleanup_segment_files_async(&part_path, seg_count).await;
                                     let _ = tokio::fs::remove_file(&part_path).await;
                                     return Err(NetError::Io { path, source });
                                 }
                                 Err(SegmentAttemptError::FallbackSingleStream(reason)) => {
-                                    cleanup_segment_files_async(&part_path, seg_count).await;
+                                    let _ = tokio::fs::remove_file(&part_path).await;
                                     debug!(url = %url, reason = %reason, "Falling back to single-stream download");
                                     allow_segmented = false;
                                     break;
                                 }
                                 Err(SegmentAttemptError::Permanent(reason)) => {
-                                    cleanup_segment_files_async(&part_path, seg_count).await;
                                     let _ = tokio::fs::remove_file(&part_path).await;
                                     last_err = reason;
                                     continue 'urls;
                                 }
                                 Err(SegmentAttemptError::Retryable(reason)) => {
-                                    cleanup_segment_files_async(&part_path, seg_count).await;
+                                    let _ = tokio::fs::remove_file(&part_path).await;
                                     last_err = reason;
                                     if attempt < self.max_retries {
                                         sleep(Duration::from_millis(250 * (1 << attempt.min(4))))
@@ -713,8 +743,9 @@ impl DownloadClient {
         part_path: &Path,
         total_len: u64,
         segments: usize,
+        need_sha1: bool,
         on_bytes: Arc<dyn Fn(u64, u64) + Send + Sync>,
-    ) -> std::result::Result<(u64, String), SegmentAttemptError> {
+    ) -> std::result::Result<(u64, Option<String>), SegmentAttemptError> {
         let ranges = compute_byte_ranges(total_len, segments);
         if ranges.len() <= 1 {
             return Err(SegmentAttemptError::FallbackSingleStream(
@@ -722,65 +753,69 @@ impl DownloadClient {
             ));
         }
 
+        // Pre-allocate target temp file once so every segment writes directly at its offset
+        // without creating `.seg.*` copies or a second full-file combine pass.
+        let alloc_path = part_path.to_path_buf();
+        tokio::task::spawn_blocking(move || -> io::Result<()> {
+            let file = File::create(&alloc_path)?;
+            file.set_len(total_len)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| SegmentAttemptError::Retryable(format!("Pre-allocation task panicked: {e}")))?
+        .map_err(|source| SegmentAttemptError::Io {
+            path: part_path.display().to_string(),
+            source,
+        })?;
+
         let shared_done = Arc::new(AtomicU64::new(0));
         let last_emitted = Arc::new(AtomicU64::new(0));
         on_bytes(0, total_len);
 
-        let jobs: Vec<_> = ranges
-            .into_iter()
-            .enumerate()
-            .map(|(idx, (start, end))| (idx, start, end))
-            .collect();
-        let seg_total = jobs.len();
+        let seg_total = ranges.len();
+        let results: Vec<std::result::Result<u64, SegmentAttemptError>> = stream::iter(ranges)
+            .map(|(start, end)| {
+                let client = self.clone();
+                let url = url.to_string();
+                let target_part = part_path.to_path_buf();
+                let shared_done = Arc::clone(&shared_done);
+                let last_emitted = Arc::clone(&last_emitted);
+                let on_bytes = Arc::clone(&on_bytes);
+                async move {
+                    client
+                        .download_segment_part(
+                            &url,
+                            &target_part,
+                            start,
+                            end,
+                            total_len,
+                            shared_done,
+                            last_emitted,
+                            on_bytes,
+                        )
+                        .await
+                }
+            })
+            .buffer_unordered(seg_total)
+            .collect()
+            .await;
 
-        let results: Vec<std::result::Result<(usize, PathBuf, u64), SegmentAttemptError>> =
-            stream::iter(jobs)
-                .map(|(idx, start, end)| {
-                    let client = self.clone();
-                    let url = url.to_string();
-                    let seg_path = segment_path_for(part_path, idx);
-                    let shared_done = Arc::clone(&shared_done);
-                    let last_emitted = Arc::clone(&last_emitted);
-                    let on_bytes = Arc::clone(&on_bytes);
-                    async move {
-                        client
-                            .download_segment_part(
-                                &url,
-                                &seg_path,
-                                start,
-                                end,
-                                total_len,
-                                shared_done,
-                                last_emitted,
-                                on_bytes,
-                            )
-                            .await
-                            .map(|len| (idx, seg_path, len))
-                    }
-                })
-                .buffer_unordered(seg_total)
-                .collect()
-                .await;
-
-        let mut seg_files = vec![None; seg_total];
         let mut combined_written = 0u64;
         for res in results {
-            let (idx, path, len) = res?;
-            combined_written += len;
-            seg_files[idx] = Some(path);
+            combined_written += res?;
         }
         on_bytes(total_len, total_len);
 
-        let ordered_paths: Vec<PathBuf> = seg_files.into_iter().flatten().collect();
-        let dest_part = part_path.to_path_buf();
-        let actual_sha1 =
-            tokio::task::spawn_blocking(move || combine_segment_files(&ordered_paths, &dest_part))
+        let actual_sha1 = if need_sha1 {
+            let hash_path = part_path.to_path_buf();
+            let digest = tokio::task::spawn_blocking(move || compute_sha1(&hash_path))
                 .await
-                .map_err(|e| SegmentAttemptError::Retryable(format!("Segment join panicked: {e}")))?
-                .map_err(|source| SegmentAttemptError::Io {
-                    path: part_path.display().to_string(),
-                    source,
-                })?;
+                .map_err(|e| SegmentAttemptError::Retryable(format!("SHA-1 task panicked: {e}")))?
+                .map_err(|e| SegmentAttemptError::Retryable(e.to_string()))?;
+            Some(digest)
+        } else {
+            None
+        };
 
         Ok((combined_written, actual_sha1))
     }
@@ -789,7 +824,7 @@ impl DownloadClient {
     async fn download_segment_part(
         &self,
         url: &str,
-        seg_path: &Path,
+        part_path: &Path,
         start: u64,
         end: u64,
         total_len: u64,
@@ -839,13 +874,21 @@ impl DownloadClient {
             };
         }
 
-        let raw_file =
-            tokio::fs::File::create(seg_path)
-                .await
-                .map_err(|source| SegmentAttemptError::Io {
-                    path: seg_path.display().to_string(),
-                    source,
-                })?;
+        let mut raw_file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(part_path)
+            .await
+            .map_err(|source| SegmentAttemptError::Io {
+                path: part_path.display().to_string(),
+                source,
+            })?;
+        raw_file
+            .seek(io::SeekFrom::Start(start))
+            .await
+            .map_err(|source| SegmentAttemptError::Io {
+                path: part_path.display().to_string(),
+                source,
+            })?;
         let mut writer = tokio::io::BufWriter::with_capacity(DISK_BUF_BYTES, raw_file);
         let mut seg_written = 0u64;
         let mut stream = response.bytes_stream();
@@ -859,7 +902,7 @@ impl DownloadClient {
                 .write_all(&chunk)
                 .await
                 .map_err(|source| SegmentAttemptError::Io {
-                    path: seg_path.display().to_string(),
+                    path: part_path.display().to_string(),
                     source,
                 })?;
             let n = chunk.len() as u64;
@@ -880,7 +923,7 @@ impl DownloadClient {
             .flush()
             .await
             .map_err(|source| SegmentAttemptError::Io {
-                path: seg_path.display().to_string(),
+                path: part_path.display().to_string(),
                 source,
             })?;
 
@@ -1034,10 +1077,12 @@ impl DownloadClient {
         F: Fn(u64, u64) + Send + Sync + 'static,
     {
         let mut seen_dests = HashSet::with_capacity(requests.len());
-        let unique_requests: Vec<DownloadRequest> = requests
+        let mut unique_requests: Vec<DownloadRequest> = requests
             .into_iter()
             .filter(|req| seen_dests.insert(req.destination.clone()))
             .collect();
+        // LPT (Largest Processing Time first) reduces tail latency when a batch mixes big JARs and tiny assets.
+        unique_requests.sort_by_key(|a| std::cmp::Reverse(a.expected_size));
 
         let total = unique_requests.len() as u64;
         if total == 0 {
@@ -1337,40 +1382,6 @@ fn part_path_for(dest: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn segment_path_for(part_path: &Path, idx: usize) -> PathBuf {
-    let mut s = part_path.as_os_str().to_os_string();
-    s.push(format!(".seg.{idx}"));
-    PathBuf::from(s)
-}
-
-async fn cleanup_segment_files_async(part_path: &Path, segments: usize) {
-    for idx in 0..segments {
-        let _ = tokio::fs::remove_file(segment_path_for(part_path, idx)).await;
-    }
-}
-
-fn combine_segment_files(seg_paths: &[PathBuf], dest_part: &Path) -> io::Result<String> {
-    let out = File::create(dest_part)?;
-    let mut writer = io::BufWriter::with_capacity(DISK_BUF_BYTES, out);
-    let mut hasher = Sha1::new();
-    let mut buf = [0u8; 64 * 1024];
-    for seg in seg_paths {
-        let mut reader = File::open(seg)?;
-        loop {
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-            io::Write::write_all(&mut writer, &buf[..n])?;
-        }
-        drop(reader);
-        let _ = fs::remove_file(seg);
-    }
-    io::Write::flush(&mut writer)?;
-    Ok(hex_encode(&hasher.finalize()))
-}
-
 fn etag_sidecar_path(cache_path: &Path) -> PathBuf {
     let mut s = cache_path.as_os_str().to_os_string();
     s.push(".etag");
@@ -1454,6 +1465,10 @@ mod tests {
             vec![(0, 2), (3, 5), (6, 7), (8, 9)]
         );
         assert_eq!(compute_byte_ranges(100, 1), vec![(0, 99)]);
+        assert_eq!(compute_adaptive_segments(1024, 6), 1);
+        assert_eq!(compute_adaptive_segments(4 * 1024 * 1024, 6), 2);
+        assert_eq!(compute_adaptive_segments(20 * 1024 * 1024, 6), 6);
+        assert_eq!(compute_adaptive_segments(10 * 1024 * 1024, 1), 1);
         assert!(!is_retryable_status(StatusCode::NOT_FOUND));
         assert!(!is_retryable_status(StatusCode::FORBIDDEN));
         assert!(is_retryable_status(StatusCode::TOO_MANY_REQUESTS));
@@ -1751,5 +1766,73 @@ mod tests {
 
         assert_eq!(written, payload.len() as u64);
         assert_eq!(fs::read(&part).unwrap(), *payload);
+    }
+
+    #[tokio::test]
+    async fn segmented_unknown_size_download_writes_exact_bytes_directly() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let payload_len = 5_000_000usize;
+        let payload = Arc::new(
+            (0..payload_len)
+                .map(|i| ((i * 7) % 251) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_payload = Arc::clone(&payload);
+        let range_hits = Arc::new(AtomicUsize::new(0));
+        let range_hits_srv = Arc::clone(&range_hits);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = Arc::clone(&server_payload);
+                let hits = Arc::clone(&range_hits_srv);
+                tokio::spawn(async move {
+                    let Some((method, _path, range)) = read_http_request(&mut sock).await else {
+                        return;
+                    };
+                    if method == "HEAD" {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                    } else if let Some(r) = range {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        let spec = r.trim_start_matches("bytes=");
+                        let (s, e) = spec.split_once('-').unwrap();
+                        let start: usize = s.parse().unwrap();
+                        let end: usize = e.parse().unwrap();
+                        let slice = &data[start..=end];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len(),
+                            slice.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(slice).await;
+                    }
+                });
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let dest = dir.path().join("unknown-size.jar");
+        let client = DownloadClient::new().unwrap();
+        let req = DownloadRequest::new(format!("http://127.0.0.1:{port}/large.jar"), &dest);
+        let out = client
+            .download_file_with_progress(&req, |_, _| {})
+            .await
+            .unwrap();
+        srv.abort();
+
+        assert_eq!(out.bytes_written, payload_len as u64);
+        assert!(range_hits.load(Ordering::Relaxed) >= 2);
+        assert_eq!(fs::read(&dest).unwrap(), *payload);
     }
 }

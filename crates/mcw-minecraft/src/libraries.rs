@@ -10,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use zip::ZipArchive;
 
-const DEFAULT_CONCURRENCY: usize = 20;
+const DEFAULT_CONCURRENCY: usize = 24;
 
 struct CollectedLibraries {
     requests: Vec<DownloadRequest>,

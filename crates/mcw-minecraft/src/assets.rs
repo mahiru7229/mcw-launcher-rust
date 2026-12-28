@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const DEFAULT_CONCURRENCY: usize = 20;
+const DEFAULT_CONCURRENCY: usize = 32;
 
 #[derive(Debug, Clone)]
 pub struct PreparedAssets {
