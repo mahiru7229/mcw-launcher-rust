@@ -269,6 +269,12 @@ private fun McwAndroidApp(dataRoot: String) {
     }
 }
 
+private fun formatDownloads(count: Long): String = when {
+    count >= 1_000_000L -> "${"%.1f".format(count / 1_000_000.0)}M"
+    count >= 1_000L -> "${"%.1f".format(count / 1_000.0)}K"
+    else -> count.toString()
+}
+
 @Composable
 private fun InstancesTab(
     dataRoot: String,
@@ -281,29 +287,190 @@ private fun InstancesTab(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     var showCreate by remember { mutableStateOf(false) }
+    var showModpacks by remember { mutableStateOf(false) }
+    var mpProvider by remember { mutableStateOf("modrinth") }
+    var mpLoader by remember { mutableStateOf("fabric") }
+    var mpQuery by remember { mutableStateOf("") }
+    var mpResults by remember { mutableStateOf(emptyList<JSONObject>()) }
+    var mpSearching by remember { mutableStateOf(false) }
+    var mpInstallingId by remember { mutableStateOf<String?>(null) }
+    var manualDownloadsDialog by remember { mutableStateOf<Pair<String, List<JSONObject>>?>(null) }
     var busyId by remember { mutableStateOf<String?>(null) }
     var progressMsg by remember { mutableStateOf("") }
     var progressFrac by remember { mutableStateOf(0f) }
     var planDialog by remember { mutableStateOf<JSONObject?>(null) }
     var logDialog by remember { mutableStateOf<Triple<String, String, Boolean>?>(null) }
 
+    suspend fun searchModpacks() {
+        mpSearching = true
+        val payload = JSONObject()
+            .put("provider", mpProvider)
+            .put("query", mpQuery)
+            .put("loader", mpLoader)
+            .put("limit", 20)
+        McwNative.callAsync("search_modpacks", payload)
+            .onSuccess { data ->
+                mpResults = (data as? JSONArray)?.toObjectList().orEmpty()
+            }
+            .onFailure {
+                mpResults = emptyList()
+                onStatus("Modpack search failed: ${it.message}")
+            }
+        mpSearching = false
+    }
+
+    LaunchedEffect(showModpacks, mpProvider, mpLoader) {
+        if (showModpacks) searchModpacks()
+    }
+
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text("Instances", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-        Button(onClick = { showCreate = true }) { Text("+ New") }
-    }
-
-    if (busyId != null) {
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(progressMsg, style = MaterialTheme.typography.bodySmall)
-            LinearProgressIndicator(progress = { progressFrac }, modifier = Modifier.fillMaxWidth())
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            FilterChip(
+                selected = !showModpacks,
+                onClick = { showModpacks = false },
+                label = { Text("Installed") },
+            )
+            FilterChip(
+                selected = showModpacks,
+                onClick = { showModpacks = true },
+                label = { Text("Modpacks") },
+            )
+        }
+        if (!showModpacks) {
+            Button(onClick = { showCreate = true }) { Text("+ New") }
         }
     }
 
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    if (showModpacks) {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            FilterChip(
+                selected = mpProvider == "modrinth",
+                onClick = { mpProvider = "modrinth" },
+                label = { Text("Modrinth") },
+            )
+            FilterChip(
+                selected = mpProvider == "curseforge",
+                onClick = { mpProvider = "curseforge" },
+                label = { Text("CurseForge") },
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("fabric" to "Fabric", "quilt" to "Quilt", "" to "All").forEach { (value, label) ->
+                FilterChip(
+                    selected = mpLoader == value,
+                    onClick = { mpLoader = value },
+                    label = { Text(label) },
+                )
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            OutlinedTextField(
+                value = mpQuery,
+                onValueChange = { mpQuery = it },
+                label = { Text("Search modpacks...") },
+                modifier = Modifier.weight(1f),
+                singleLine = true,
+            )
+            Button(
+                enabled = !mpSearching && mpInstallingId == null,
+                onClick = { scope.launch { searchModpacks() } },
+            ) { Text("Search") }
+        }
+        if (mpInstallingId != null) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(progressMsg, style = MaterialTheme.typography.bodySmall)
+                LinearProgressIndicator(progress = { progressFrac }, modifier = Modifier.fillMaxWidth())
+            }
+        } else if (mpSearching) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        }
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(mpResults, key = { "${it.optString("provider")}_${it.optString("id")}" }) { item ->
+                val pid = item.optString("id")
+                val prov = item.optString("provider", mpProvider)
+                val slug = item.optString("slug")
+                val title = item.optString("title", pid)
+                val author = item.optString("author").ifBlank { prov }
+                val dl = formatDownloads(item.optLong("downloads", 0L))
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text("$author • $dl", style = MaterialTheme.typography.bodySmall, color = Color(0xFF9CA3AF))
+                            Text(
+                                item.optString("description"),
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Button(
+                            enabled = mpInstallingId == null,
+                            onClick = {
+                                mpInstallingId = pid
+                                progressMsg = "Starting $title..."
+                                progressFrac = 0f
+                                scope.launch {
+                                    val payload = JSONObject()
+                                        .put("provider", prov)
+                                        .put("project_id", pid)
+                                        .put("slug", slug)
+                                        .put("loader", mpLoader)
+                                    McwNative.installModpackAsync(payload) { _, msg, cur, tot ->
+                                        progressMsg = msg
+                                        progressFrac = if (tot > 0) (cur.toFloat() / tot).coerceIn(0f, 1f) else 0f
+                                    }.onSuccess { data ->
+                                        val rep = data as? JSONObject
+                                        val instId = rep?.optString("instance_id").orEmpty()
+                                        val mcVer = rep?.optString("game_version").orEmpty()
+                                        val loaderName = rep?.optJSONObject("loader")?.optString("name", "vanilla") ?: "vanilla"
+                                        val dlCount = rep?.optInt("downloaded_files", 0) ?: 0
+                                        val manuals = rep?.optJSONArray("manual_downloads")?.toObjectList().orEmpty()
+                                        onRefresh()
+                                        if (instId.isNotBlank()) onSelectInstance(instId)
+                                        showModpacks = false
+                                        val supported = setOf("vanilla", "fabric", "quilt", "legacyfabric", "legacy-fabric", "legacy_fabric")
+                                        val note = if (loaderName.lowercase() !in supported) {
+                                            " (Alpha 1 launches Vanilla/Fabric/Quilt/Legacy Fabric)"
+                                        } else {
+                                            ""
+                                        }
+                                        onStatus("Installed $instId (MC $mcVer • $loaderName, $dlCount files). Tap Download then Play.$note")
+                                        if (manuals.isNotEmpty()) {
+                                            manualDownloadsDialog = instId to manuals
+                                        }
+                                    }.onFailure {
+                                        onStatus("Modpack install failed: ${it.message}")
+                                    }
+                                    mpInstallingId = null
+                                }
+                            },
+                        ) { Text("Install") }
+                    }
+                }
+            }
+        }
+    } else {
+        if (busyId != null) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(progressMsg, style = MaterialTheme.typography.bodySmall)
+                LinearProgressIndicator(progress = { progressFrac }, modifier = Modifier.fillMaxWidth())
+            }
+        }
+
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         items(instances, key = { it.optString("instance_id") }) { inst ->
             val id = inst.optString("instance_id")
             val version = inst.optString("version_id")
@@ -407,6 +574,49 @@ private fun InstancesTab(
                 }
             }
         }
+    }
+    }
+
+    manualDownloadsDialog?.let { (instId, items) ->
+        AlertDialog(
+            onDismissRequest = { manualDownloadsDialog = null },
+            title = { Text("Manual Downloads ($instId)") },
+            text = {
+                Column(
+                    modifier = Modifier.height(260.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        "These CurseForge files disable third-party downloads. Open them to download manually:",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    items.forEach { item ->
+                        val fileName = item.optString("file_name")
+                        val url = item.optString("website_url")
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                fileName,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            TextButton(
+                                enabled = url.isNotBlank(),
+                                onClick = {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                                },
+                            ) { Text("Open") }
+                        }
+                    }
+                }
+            },
+            confirmButton = { Button(onClick = { manualDownloadsDialog = null }) { Text("Close") } },
+        )
     }
 
     if (showCreate) {
@@ -1124,6 +1334,66 @@ private fun RuntimeTab(
                             importPicker.launch(arrayOf("*/*"))
                         },
                     ) { Text("Import LWJGL Pack") }
+                }
+            }
+        }
+        item {
+            var cfStatus by remember { mutableStateOf<JSONObject?>(null) }
+            var cfInput by remember { mutableStateOf("") }
+            LaunchedEffect(Unit) {
+                McwNative.callAsync("curseforge_key_status").onSuccess { data ->
+                    cfStatus = data as? JSONObject
+                }
+            }
+            val configured = cfStatus?.optBoolean("configured", false) == true
+            val hasCustom = cfStatus?.optBoolean("has_custom", false) == true
+            val statusLabel = when {
+                hasCustom -> "Configured (custom)"
+                configured -> "Configured (built-in)"
+                else -> "Not set"
+            }
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("CurseForge API Key", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text("Status: $statusLabel", style = MaterialTheme.typography.bodySmall)
+                    OutlinedTextField(
+                        value = cfInput,
+                        onValueChange = { cfInput = it },
+                        label = { Text("Custom API key (optional)") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            enabled = !busy && cfInput.isNotBlank(),
+                            onClick = {
+                                scope.launch {
+                                    McwNative.callAsync(
+                                        "set_curseforge_api_key",
+                                        JSONObject().put("api_key", cfInput.trim()),
+                                    ).onSuccess { data ->
+                                        cfStatus = data as? JSONObject
+                                        cfInput = ""
+                                        onStatus("Saved custom CurseForge API key")
+                                    }.onFailure { onStatus("Key save failed: ${it.message}") }
+                                }
+                            },
+                        ) { Text("Save") }
+                        OutlinedButton(
+                            enabled = !busy && hasCustom,
+                            onClick = {
+                                scope.launch {
+                                    McwNative.callAsync(
+                                        "set_curseforge_api_key",
+                                        JSONObject().put("api_key", ""),
+                                    ).onSuccess { data ->
+                                        cfStatus = data as? JSONObject
+                                        onStatus("Cleared custom CurseForge API key")
+                                    }.onFailure { onStatus("Key clear failed: ${it.message}") }
+                                }
+                            },
+                        ) { Text("Clear") }
+                    }
                 }
             }
         }

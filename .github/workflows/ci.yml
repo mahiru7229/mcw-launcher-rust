@@ -132,6 +132,8 @@ jobs:
           bash scripts/build-android-lwjgl.sh .android-natives-cache/arm64-v8a apps/android/app/src/main/jniLibs/arm64-v8a
 
       - name: Build Android JNI library (arm64-v8a)
+        env:
+          CURSEFORGE_API_KEY: ${{ secrets.CURSEFORGE_API_KEY }}
         shell: bash
         run: |
           set -euo pipefail

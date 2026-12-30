@@ -27,6 +27,7 @@ object McwNative {
     external fun init(rootPath: String): String
     external fun call(action: String, payloadJson: String): String
     external fun prepareInstance(instanceId: String, callback: ProgressCallback): String
+    external fun installModpack(payloadJson: String, callback: ProgressCallback): String
 
     suspend fun initAsync(rootPath: String): Result<Any?> = withContext(Dispatchers.IO) {
         parseBridgeResponse(init(rootPath))
@@ -47,5 +48,17 @@ object McwNative {
             }
         }
         parseBridgeResponse(prepareInstance(instanceId, cb))
+    }
+
+    suspend fun installModpackAsync(
+        payload: JSONObject,
+        onProgress: (String, String, Long, Long) -> Unit,
+    ): Result<Any?> = withContext(Dispatchers.IO) {
+        val cb = object : ProgressCallback {
+            override fun onProgress(stage: String, message: String, current: Long, total: Long) {
+                onProgress(stage, message, current, total)
+            }
+        }
+        parseBridgeResponse(installModpack(payload.toString(), cb))
     }
 }

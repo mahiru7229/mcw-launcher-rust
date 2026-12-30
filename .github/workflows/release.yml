@@ -458,6 +458,8 @@ jobs:
 
       - name: Build Android JNI library (arm64-v8a)
         if: steps.has-android.outputs.exists == 'true'
+        env:
+          CURSEFORGE_API_KEY: ${{ secrets.CURSEFORGE_API_KEY }}
         shell: bash
         run: |
           set -euo pipefail

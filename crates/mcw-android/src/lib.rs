@@ -16,7 +16,12 @@ use mcw_models::progress::{NoopProgressSink, ProgressEvent, ProgressSink, Progre
 use mcw_models::{APP_VERSION, LAUNCHER_NAME};
 use mcw_mods::ModManager;
 use mcw_net::{DownloadClient, DownloadRequest};
-use mcw_providers::{ApiCache, ModrinthClient, ModrinthSearchParams};
+use mcw_providers::{
+    load_curseforge_api_key, load_custom_curseforge_api_key, save_custom_curseforge_api_key,
+    ApiCache, CurseForgeClient, CurseForgePackRegistry, CurseForgeSearchParams,
+    ModpackInstallReport, ModpackInstaller, ModpackProgressCallback, ModrinthClient,
+    ModrinthSearchParams,
+};
 use mcw_runtime::{
     detect_available_memory_mb, detect_mods_required_java, detect_total_memory_mb, JavaMajorPolicy,
 };
@@ -52,6 +57,19 @@ fn req_str<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("Missing or empty string field '{key}'"))
+}
+
+fn opt_str(v: &Value, key: &str) -> Option<String> {
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn opt_loader(v: &Value) -> Option<String> {
+    opt_str(v, "loader")
+        .filter(|s| !s.eq_ignore_ascii_case("all") && !s.eq_ignore_ascii_case("vanilla"))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -327,6 +345,128 @@ impl McwAndroidCore {
                     .map_err(|e| e.to_string())?;
                 Ok(json!({ "deleted": file_name }))
             }
+            "curseforge_key_status" => Ok(json!({
+                "configured": load_curseforge_api_key(Some(&self.paths.project_root)).is_some(),
+                "has_custom": load_custom_curseforge_api_key(&self.paths.config_root).is_some(),
+            })),
+            "set_curseforge_api_key" => {
+                let api_key = payload
+                    .get("api_key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                save_custom_curseforge_api_key(&self.paths.config_root, api_key)
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({
+                    "configured": load_curseforge_api_key(Some(&self.paths.project_root)).is_some(),
+                    "has_custom": load_custom_curseforge_api_key(&self.paths.config_root).is_some(),
+                }))
+            }
+            "search_modpacks" => {
+                let provider = req_str(&payload, "provider")?.to_ascii_lowercase();
+                let query = payload
+                    .get("query")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let game_version = opt_str(&payload, "game_version");
+                let loader = opt_loader(&payload);
+                let limit = payload
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(20)
+                    .min(50) as u32;
+                match provider.as_str() {
+                    "modrinth" => {
+                        let cache =
+                            ApiCache::shared(&self.paths.cache_root.join("modrinth.sqlite")).ok();
+                        let res = self.rt.block_on(async {
+                            ModrinthClient::new(cache)
+                                .map_err(|e| e.to_string())?
+                                .search(&ModrinthSearchParams {
+                                    query,
+                                    project_type: "modpack".to_string(),
+                                    loader,
+                                    game_version,
+                                    limit,
+                                    ..Default::default()
+                                })
+                                .await
+                                .map_err(|e| e.to_string())
+                        })?;
+                        let items: Vec<Value> = res
+                            .hits
+                            .into_iter()
+                            .map(|hit| {
+                                let website_url =
+                                    format!("https://modrinth.com/modpack/{}", hit.slug);
+                                json!({
+                                    "provider": "modrinth",
+                                    "id": hit.project_id,
+                                    "slug": hit.slug,
+                                    "title": hit.title,
+                                    "description": hit.description,
+                                    "author": hit.author,
+                                    "downloads": hit.downloads,
+                                    "website_url": website_url,
+                                })
+                            })
+                            .collect();
+                        Ok(Value::Array(items))
+                    }
+                    "curseforge" => {
+                        let cache =
+                            ApiCache::shared(&self.paths.cache_root.join("curseforge.sqlite")).ok();
+                        let res = self.rt.block_on(async {
+                            CurseForgeClient::from_root(&self.paths.project_root, cache)
+                                .map_err(|e| e.to_string())?
+                                .search(&CurseForgeSearchParams {
+                                    query,
+                                    kind: "modpack".to_string(),
+                                    loader,
+                                    game_version,
+                                    page_size: limit,
+                                    ..Default::default()
+                                })
+                                .await
+                                .map_err(|e| e.to_string())
+                        })?;
+                        let items: Vec<Value> = res
+                            .data
+                            .into_iter()
+                            .map(|m| {
+                                let author = m.primary_author();
+                                let website_url = m
+                                    .links
+                                    .as_ref()
+                                    .and_then(|l| l.website_url.clone())
+                                    .unwrap_or_else(|| {
+                                        format!(
+                                            "https://www.curseforge.com/minecraft/modpacks/{}",
+                                            m.slug
+                                        )
+                                    });
+                                json!({
+                                    "provider": "curseforge",
+                                    "id": m.id.to_string(),
+                                    "slug": m.slug,
+                                    "title": m.name,
+                                    "description": m.summary,
+                                    "author": author,
+                                    "downloads": m.download_count,
+                                    "website_url": website_url,
+                                })
+                            })
+                            .collect();
+                        Ok(Value::Array(items))
+                    }
+                    other => Err(format!("Unsupported modpack provider '{other}'")),
+                }
+            }
+            "install_modpack" => {
+                let report =
+                    self.install_modpack_from_payload(&payload, Arc::new(NoopProgressSink))?;
+                serde_json::to_value(report).map_err(|e| e.to_string())
+            }
             "search_modrinth" => {
                 let query = payload
                     .get("query")
@@ -512,6 +652,172 @@ impl McwAndroidCore {
             }
             other => Err(format!("Unknown action '{other}'")),
         }
+    }
+
+    pub fn install_modpack_from_payload(
+        &self,
+        payload: &Value,
+        progress: Arc<dyn ProgressSink>,
+    ) -> Result<ModpackInstallReport, String> {
+        let provider = req_str(payload, "provider")?.to_ascii_lowercase();
+        let project_id = req_str(payload, "project_id")?;
+        let slug = opt_str(payload, "slug");
+        let name_override = opt_str(payload, "name");
+        let game_version = opt_str(payload, "game_version");
+        let loader = opt_loader(payload);
+
+        let pack_dir = self.paths.cache_root.join("modpacks");
+        fs::create_dir_all(&pack_dir).map_err(|e| e.to_string())?;
+
+        let progress_cb = Arc::clone(&progress);
+        let cb: ModpackProgressCallback = Arc::new(move |cur, tot, msg| {
+            progress_cb.on_progress(ProgressEvent {
+                stage: ProgressStage::DownloadingLibraries,
+                message: msg,
+                current: cur,
+                total: tot.max(1),
+            });
+        });
+
+        let report = match provider.as_str() {
+            "modrinth" => {
+                let cache = ApiCache::shared(&self.paths.cache_root.join("modrinth.sqlite")).ok();
+                self.rt.block_on(async {
+                    progress.on_progress(ProgressEvent {
+                        stage: ProgressStage::DownloadingLibraries,
+                        message: "Fetching Modrinth modpack versions...".to_string(),
+                        current: 0,
+                        total: 1,
+                    });
+                    let mr = ModrinthClient::new(cache).map_err(|e| e.to_string())?;
+                    let mut versions = mr
+                        .list_versions(project_id, loader.as_deref(), game_version.as_deref())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if versions.is_empty() && game_version.is_some() {
+                        versions = mr
+                            .list_versions(project_id, loader.as_deref(), None)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
+                    if versions.is_empty() && loader.is_some() {
+                        versions = mr
+                            .list_versions(project_id, None, None)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
+                    let version = versions.into_iter().next().ok_or_else(|| {
+                        format!("No downloadable version found for '{project_id}'")
+                    })?;
+                    let file = version.primary_file().ok_or_else(|| {
+                        format!("Modpack version '{}' has no files", version.name)
+                    })?;
+                    let archive_path = pack_dir.join(&file.filename);
+                    progress.on_progress(ProgressEvent {
+                        stage: ProgressStage::DownloadingLibraries,
+                        message: format!("Downloading {}...", file.filename),
+                        current: 0,
+                        total: 1,
+                    });
+                    let req = DownloadRequest::new(&file.url, &archive_path)
+                        .with_sha1(file.hashes.get("sha1").cloned())
+                        .with_size(file.size);
+                    self.client
+                        .download_file(&req)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    ModpackInstaller::install_from_archive_with_progress(
+                        &self.paths,
+                        &archive_path,
+                        name_override.as_deref(),
+                        &self.client,
+                        None,
+                        Some(cb),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())
+                })?
+            }
+            "curseforge" => {
+                let mod_id: u64 = project_id
+                    .parse()
+                    .map_err(|_| format!("Invalid CurseForge mod_id '{project_id}'"))?;
+                let cache = ApiCache::shared(&self.paths.cache_root.join("curseforge.sqlite")).ok();
+                self.rt.block_on(async {
+                    progress.on_progress(ProgressEvent {
+                        stage: ProgressStage::DownloadingLibraries,
+                        message: "Fetching CurseForge modpack files...".to_string(),
+                        current: 0,
+                        total: 1,
+                    });
+                    let cf = CurseForgeClient::from_root(&self.paths.project_root, cache)
+                        .map_err(|e| e.to_string())?;
+                    let mut files = cf
+                        .get_mod_files(mod_id, game_version.as_deref(), loader.as_deref())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if files.is_empty() && game_version.is_some() {
+                        files = cf
+                            .get_mod_files(mod_id, None, loader.as_deref())
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
+                    if files.is_empty() && loader.is_some() {
+                        files = cf
+                            .get_mod_files(mod_id, None, None)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
+                    let file = files.into_iter().next().ok_or_else(|| {
+                        format!("No downloadable file found for modpack {mod_id}")
+                    })?;
+                    let url = file
+                        .require_download_url(slug.as_deref())
+                        .map_err(|e| e.to_string())?;
+                    let archive_path = pack_dir.join(&file.file_name);
+                    progress.on_progress(ProgressEvent {
+                        stage: ProgressStage::DownloadingLibraries,
+                        message: format!("Downloading {}...", file.file_name),
+                        current: 0,
+                        total: 1,
+                    });
+                    let req = DownloadRequest::new(url, &archive_path)
+                        .with_sha1(file.sha1())
+                        .with_size(file.file_length);
+                    self.client
+                        .download_file(&req)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let rep = ModpackInstaller::install_from_archive_with_progress(
+                        &self.paths,
+                        &archive_path,
+                        name_override.as_deref(),
+                        &self.client,
+                        Some(&cf),
+                        Some(cb),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                    let _ = CurseForgePackRegistry::set_origin_metadata(
+                        &self.paths.instance_dir(&rep.instance_id),
+                        mod_id,
+                        slug.as_deref().unwrap_or(""),
+                        file.id,
+                        &file.file_name,
+                    );
+                    Ok::<ModpackInstallReport, String>(rep)
+                })?
+            }
+            other => return Err(format!("Unsupported modpack provider '{other}'")),
+        };
+
+        progress.on_progress(ProgressEvent {
+            stage: ProgressStage::Completed,
+            message: format!("Installed {}", report.instance_id),
+            current: 1,
+            total: 1,
+        });
+        Ok(report)
     }
 
     pub fn prepare_instance(
@@ -950,6 +1256,37 @@ pub extern "system" fn Java_com_mcw_launcher_core_McwNative_prepareInstance<'loc
     make_jstring(&mut env, &out)
 }
 
+#[no_mangle]
+#[allow(non_snake_case)]
+pub extern "system" fn Java_com_mcw_launcher_core_McwNative_installModpack<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    payload: JString<'local>,
+    callback: JObject<'local>,
+) -> JString<'local> {
+    let out = (|| -> Result<String, String> {
+        let raw = read_jstring(&mut env, &payload)?;
+        let val: Value =
+            serde_json::from_str(&raw).map_err(|e| format!("Invalid JSON payload: {e}"))?;
+        let core = get_core()?;
+        let sink: Arc<dyn ProgressSink> = if callback.is_null() {
+            Arc::new(NoopProgressSink)
+        } else {
+            let jvm = env.get_java_vm().map_err(|e| e.to_string())?;
+            let global = env.new_global_ref(callback).map_err(|e| e.to_string())?;
+            Arc::new(JniProgressSink {
+                jvm,
+                callback: global,
+                last_state: Mutex::new((String::new(), Instant::now())),
+            })
+        };
+        let report = core.install_modpack_from_payload(&val, sink)?;
+        Ok(ok_json(report))
+    })()
+    .unwrap_or_else(err_json);
+    make_jstring(&mut env, &out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1092,5 +1429,55 @@ mod tests {
         let err = parse(&core.dispatch("prepare_instance", r#"{"instance_id":"ForgePack"}"#));
         assert_eq!(err["ok"], false);
         assert!(err["error"].as_str().unwrap().contains("Android Alpha"));
+    }
+
+    #[test]
+    fn validates_modpack_provider_and_curseforge_key_actions() {
+        let dir = tempdir().unwrap();
+        let core = McwAndroidCore::new(dir.path().to_path_buf()).unwrap();
+
+        let bad_search = parse(&core.dispatch("search_modpacks", r#"{"provider":"unknown"}"#));
+        assert_eq!(bad_search["ok"], false);
+        assert!(bad_search["error"]
+            .as_str()
+            .unwrap()
+            .contains("Unsupported modpack provider"));
+
+        let bad_install = parse(&core.dispatch(
+            "install_modpack",
+            r#"{"provider":"unknown","project_id":"abc"}"#,
+        ));
+        assert_eq!(bad_install["ok"], false);
+        assert!(bad_install["error"]
+            .as_str()
+            .unwrap()
+            .contains("Unsupported modpack provider"));
+
+        let bad_cf_id = parse(&core.dispatch(
+            "install_modpack",
+            r#"{"provider":"curseforge","project_id":"not-a-number"}"#,
+        ));
+        assert_eq!(bad_cf_id["ok"], false);
+        assert!(bad_cf_id["error"]
+            .as_str()
+            .unwrap()
+            .contains("Invalid CurseForge mod_id"));
+
+        let saved = parse(&core.dispatch(
+            "set_curseforge_api_key",
+            r#"{"api_key":"test-custom-cf-key"}"#,
+        ));
+        assert_eq!(saved["ok"], true);
+        assert_eq!(saved["data"]["configured"], true);
+        assert_eq!(saved["data"]["has_custom"], true);
+
+        let status = parse(&core.dispatch("curseforge_key_status", "{}"));
+        assert_eq!(status["ok"], true);
+        assert_eq!(status["data"]["configured"], true);
+        assert_eq!(status["data"]["has_custom"], true);
+
+        let cleared = parse(&core.dispatch("set_curseforge_api_key", r#"{"api_key":""}"#));
+        assert_eq!(cleared["ok"], true);
+        assert_eq!(cleared["data"]["has_custom"], false);
     }
 }
