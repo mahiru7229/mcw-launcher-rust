@@ -807,7 +807,81 @@ impl McwAndroidCore {
                     &self.paths.runtimes_root,
                     &self.client,
                 ))?;
+                let _ =
+                    runtime::ensure_mobileglues_config(std::path::Path::new(&installed.lib_dir));
                 serde_json::to_value(installed).map_err(|e| e.to_string())
+            }
+            "get_mobileglues_config" => {
+                let native_dir = self.native_lib_dir();
+                let status = runtime::scan_runtimes_with_native_dir(
+                    &self.paths.runtimes_root,
+                    native_dir.as_deref(),
+                );
+                let mg = status
+                    .renderers
+                    .iter()
+                    .find(|r| r.name.to_ascii_lowercase().contains("mobileglues"));
+                if let Some(r) = mg {
+                    let dir = std::path::Path::new(&r.lib_dir);
+                    let _ = runtime::ensure_mobileglues_config(dir);
+                    Ok(json!({
+                        "installed": true,
+                        "config": runtime::load_mobileglues_config(dir),
+                    }))
+                } else {
+                    Ok(json!({
+                        "installed": false,
+                        "config": runtime::MobileGluesConfig::default(),
+                    }))
+                }
+            }
+            "save_mobileglues_config" => {
+                let cfg: runtime::MobileGluesConfig =
+                    serde_json::from_value(payload).map_err(|e| e.to_string())?;
+                let native_dir = self.native_lib_dir();
+                let status = runtime::scan_runtimes_with_native_dir(
+                    &self.paths.runtimes_root,
+                    native_dir.as_deref(),
+                );
+                let mg = status
+                    .renderers
+                    .iter()
+                    .find(|r| r.name.to_ascii_lowercase().contains("mobileglues"))
+                    .ok_or_else(|| "MobileGlues is not installed".to_string())?;
+                runtime::save_mobileglues_config(std::path::Path::new(&mg.lib_dir), &cfg)?;
+                serde_json::to_value(cfg).map_err(|e| e.to_string())
+            }
+            "preflight_play" => {
+                let id = req_str(&payload, "instance_id")?;
+                let plan_path = self.plan_path(id);
+                if !plan_path.is_file() {
+                    return Ok(Value::Null);
+                }
+                let raw = fs::read_to_string(&plan_path).map_err(|e| e.to_string())?;
+                let mut plan: AndroidLaunchPlan =
+                    serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+
+                let mods_dir = self.paths.minecraft_dir(id).join("mods");
+                let newly_disabled = runtime::disable_android_incompatible_mods(&mods_dir);
+                if !newly_disabled.is_empty() {
+                    plan.disabled_incompatible_mods = newly_disabled;
+                }
+
+                if let Some(ref renderer_lib) = plan.renderer_lib {
+                    if let Some(dir) = std::path::Path::new(renderer_lib).parent() {
+                        if runtime::is_mobileglues_dir(dir) {
+                            let _ = runtime::ensure_mobileglues_config(dir);
+                        }
+                    }
+                }
+
+                let prev_len = plan.jvm_args.len();
+                runtime::ensure_android_jvm_defaults(&mut plan.jvm_args);
+                if plan.jvm_args.len() != prev_len || !plan.disabled_incompatible_mods.is_empty() {
+                    let _ = atomic_write_json(&plan_path, &plan);
+                }
+
+                serde_json::to_value(plan).map_err(|e| e.to_string())
             }
             "import_runtime_archive" => {
                 let kind = req_str(&payload, "kind")?;
@@ -1333,6 +1407,14 @@ impl McwAndroidCore {
                 &tmp_dir_str,
                 native_lib_dir_str.as_deref(),
             );
+            if let Some(r) = selected_renderer {
+                let rdir = std::path::Path::new(&r.lib_dir);
+                if r.name.to_ascii_lowercase().contains("mobileglues")
+                    || runtime::is_mobileglues_dir(rdir)
+                {
+                    let _ = runtime::ensure_mobileglues_config(rdir);
+                }
+            }
             // Strip Mojang's desktop -Djava.library.path and append Android's args last so
             // app_native_lib_dir, MobileGlues, and McwGlfwNative always take precedence.
             jvm_args.retain(|a| !a.starts_with("-Djava.library.path="));
@@ -1794,5 +1876,84 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Invalid CurseForge file_id"));
+    }
+
+    #[test]
+    fn preflight_play_patches_old_plan_disables_ixeris_and_provisions_mobileglues() {
+        let dir = tempdir().unwrap();
+        let core = McwAndroidCore::new(dir.path().to_path_buf()).unwrap();
+
+        let created = parse(&core.dispatch(
+            "create_instance",
+            r#"{"name":"FO","version_id":"1.21.11","loader":"fabric","loader_version":"latest"}"#,
+        ));
+        assert_eq!(created["ok"], true);
+
+        let missing = parse(&core.dispatch("preflight_play", r#"{"instance_id":"FO"}"#));
+        assert_eq!(missing["ok"], true);
+        assert!(missing["data"].is_null());
+
+        let mg_dir = core
+            .paths
+            .runtimes_root
+            .join("android/renderers/mobileglues");
+        fs::create_dir_all(&mg_dir).unwrap();
+        let mg_lib = mg_dir.join("libmobileglues.so");
+        fs::write(&mg_lib, b"elf").unwrap();
+
+        let old_plan = AndroidLaunchPlan {
+            version_id: "1.21.11".to_string(),
+            main_class: "net.fabricmc.loader.impl.launch.knot.KnotClient".to_string(),
+            working_dir: core.paths.minecraft_dir("FO").to_string_lossy().to_string(),
+            natives_dir: "/tmp/n".to_string(),
+            required_java_major: 21,
+            classpath: vec![],
+            jvm_args: vec!["-Xmx2048M".to_string()],
+            game_args: vec![],
+            android_runtime_ready: true,
+            jre_dir: None,
+            libjli_path: None,
+            renderer_lib: Some(mg_lib.to_string_lossy().to_string()),
+            lwjgl_ready: true,
+            env_vars: vec![],
+            disabled_incompatible_mods: vec![],
+        };
+        atomic_write_json(&core.plan_path("FO"), &old_plan).unwrap();
+
+        let mods_dir = core.paths.minecraft_dir("FO").join("mods");
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::write(mods_dir.join("ixeris-4.6.5+1.21.11-fabric.jar"), b"stub").unwrap();
+
+        let res = parse(&core.dispatch("preflight_play", r#"{"instance_id":"FO"}"#));
+        assert_eq!(res["ok"], true);
+        let jvm_args: Vec<String> = res["data"]["jvm_args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert!(jvm_args.contains(&"-Djava.awt.headless=true".to_string()));
+        assert!(jvm_args.contains(&"-Dorg.lwjgl.system.allocator=system".to_string()));
+        assert_eq!(
+            res["data"]["disabled_incompatible_mods"],
+            json!(["ixeris-4.6.5+1.21.11-fabric.jar"])
+        );
+        assert!(mods_dir
+            .join("ixeris-4.6.5+1.21.11-fabric.jar.disabled")
+            .is_file());
+        assert!(mg_dir.join("config.json").is_file());
+
+        let get_mg = parse(&core.dispatch("get_mobileglues_config", "{}"));
+        assert_eq!(get_mg["ok"], true);
+        assert_eq!(get_mg["data"]["installed"], true);
+        assert_eq!(get_mg["data"]["config"]["max_glsl_cache_size"], 128);
+
+        let save_mg = parse(&core.dispatch(
+            "save_mobileglues_config",
+            r#"{"enable_ext_compute_shader":true,"max_glsl_cache_size":256,"custom_gl_version":43,"enable_no_error":2}"#,
+        ));
+        assert_eq!(save_mg["ok"], true);
+        assert_eq!(save_mg["data"]["enable_ext_compute_shader"], true);
+        assert_eq!(save_mg["data"]["max_glsl_cache_size"], 256);
     }
 }

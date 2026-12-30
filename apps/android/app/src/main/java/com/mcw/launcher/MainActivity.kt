@@ -503,7 +503,7 @@ private fun InstancesTab(
                             onClick = {
                                 onSelectInstance(id)
                                 scope.launch {
-                                    McwNative.callAsync("get_launch_plan", JSONObject().put("instance_id", id))
+                                    McwNative.callAsync("preflight_play", JSONObject().put("instance_id", id))
                                         .onSuccess { data ->
                                             val plan = data as? JSONObject
                                             val libjli = plan?.optNonNullString("libjli_path").orEmpty()
@@ -512,7 +512,12 @@ private fun InstancesTab(
                                             } else if (libjli.isBlank() || !File(libjli).isFile) {
                                                 onStatus("Install an Android JRE in Runtime tab, then tap Download")
                                             } else {
-                                                if (!plan.optBoolean("android_runtime_ready", false)) {
+                                                val disabledMods = plan.optJSONArray("disabled_incompatible_mods")
+                                                    ?.let { arr -> (0 until arr.length()).map { arr.optString(it) } }
+                                                    .orEmpty()
+                                                if (disabledMods.isNotEmpty()) {
+                                                    onStatus("Auto-disabled desktop-only mod: ${disabledMods.joinToString()}")
+                                                } else if (!plan.optBoolean("android_runtime_ready", false)) {
                                                     onStatus("Alpha launch: missing renderer or LWJGL pack")
                                                 }
                                                 val auth = McwNative.callAsync("resolve_play_auth").getOrNull() as? JSONObject
@@ -1540,6 +1545,75 @@ private fun RuntimeTab(
                                 importPicker.launch(arrayOf("*/*"))
                             },
                         ) { Text("Import") }
+                    }
+                }
+            }
+        }
+        if (renderers.any { it.optString("name").contains("mobileglues", ignoreCase = true) }) {
+            item {
+                var mgCfg by remember { mutableStateOf<JSONObject?>(null) }
+                LaunchedEffect(renderers.size) {
+                    McwNative.callAsync("get_mobileglues_config").onSuccess { data ->
+                        val obj = data as? JSONObject
+                        if (obj?.optBoolean("installed", false) == true) {
+                            mgCfg = obj.optJSONObject("config")
+                        }
+                    }
+                }
+                val cfg = mgCfg
+                fun updateMg(mutate: JSONObject.() -> Unit) {
+                    val base = JSONObject((cfg ?: JSONObject()).toString())
+                    base.mutate()
+                    mgCfg = base
+                    scope.launch {
+                        McwNative.callAsync("save_mobileglues_config", base)
+                            .onFailure { onStatus("MobileGlues config save failed: ${it.message}") }
+                    }
+                }
+                if (cfg != null) {
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("MobileGlues Config", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                            DebugSettingRow("Direct State Access (DSA)", cfg.optBoolean("enable_ext_direct_state_access", true)) {
+                                updateMg { put("enable_ext_direct_state_access", it) }
+                            }
+                            DebugSettingRow("Compute Shader (ARB)", cfg.optBoolean("enable_ext_compute_shader", false)) {
+                                updateMg { put("enable_ext_compute_shader", it) }
+                            }
+                            Text("GLSL Cache", style = MaterialTheme.typography.bodySmall)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                val cacheSize = cfg.optInt("max_glsl_cache_size", 128)
+                                listOf(64 to "64 MB", 128 to "128 MB", 256 to "256 MB").forEach { (mb, label) ->
+                                    FilterChip(
+                                        selected = cacheSize == mb,
+                                        onClick = { updateMg { put("max_glsl_cache_size", mb) } },
+                                        label = { Text(label) },
+                                    )
+                                }
+                            }
+                            Text("OpenGL Version", style = MaterialTheme.typography.bodySmall)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                val glVer = cfg.optInt("custom_gl_version", 0)
+                                listOf(0 to "Auto", 40 to "4.0", 43 to "4.3", 46 to "4.6").forEach { (ver, label) ->
+                                    FilterChip(
+                                        selected = glVer == ver,
+                                        onClick = { updateMg { put("custom_gl_version", ver) } },
+                                        label = { Text(label) },
+                                    )
+                                }
+                            }
+                            Text("Ignore GL Errors", style = MaterialTheme.typography.bodySmall)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                val noErr = cfg.optInt("enable_no_error", 0)
+                                listOf(0 to "Auto", 1 to "Off", 2 to "Shader", 3 to "FB").forEach { (mode, label) ->
+                                    FilterChip(
+                                        selected = noErr == mode,
+                                        onClick = { updateMg { put("enable_no_error", mode) } },
+                                        label = { Text(label) },
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }

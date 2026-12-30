@@ -790,6 +790,144 @@ pub fn patch_classpath_for_android(classpath: Vec<String>, lwjgl_jars: &[String]
     out
 }
 
+pub fn ensure_android_jvm_defaults(jvm_args: &mut Vec<String>) {
+    for flag in [
+        "-Djava.awt.headless=true",
+        "-Dorg.lwjgl.system.allocator=system",
+    ] {
+        let key = flag.split('=').next().unwrap_or(flag);
+        let prefix = format!("{key}=");
+        if !jvm_args.iter().any(|a| a.starts_with(&prefix)) {
+            jvm_args.push(flag.to_string());
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MobileGluesConfig {
+    pub enable_angle: i32,
+    pub enable_no_error: i32,
+    pub enable_ext_compute_shader: bool,
+    pub enable_ext_timer_query: bool,
+    pub enable_ext_direct_state_access: bool,
+    pub max_glsl_cache_size: u32,
+    pub custom_gl_version: i32,
+    pub fsr1_setting: i32,
+    pub angle_depth_clear_fix_mode: i32,
+}
+
+impl Default for MobileGluesConfig {
+    fn default() -> Self {
+        Self {
+            enable_angle: 0,
+            enable_no_error: 0,
+            enable_ext_compute_shader: false,
+            enable_ext_timer_query: true,
+            enable_ext_direct_state_access: true,
+            max_glsl_cache_size: 128,
+            custom_gl_version: 0,
+            fsr1_setting: 0,
+            angle_depth_clear_fix_mode: 0,
+        }
+    }
+}
+
+pub fn load_mobileglues_config(renderer_dir: &Path) -> MobileGluesConfig {
+    let path = renderer_dir.join("config.json");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return MobileGluesConfig::default();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return MobileGluesConfig::default();
+    };
+    let d = MobileGluesConfig::default();
+    let get_bool = |key: &str, fallback: bool| -> bool {
+        match val.get(key) {
+            Some(v) if v.is_i64() => v.as_i64().unwrap_or(0) > 0,
+            Some(v) if v.is_u64() => v.as_u64().unwrap_or(0) > 0,
+            Some(v) if v.is_boolean() => v.as_bool().unwrap_or(fallback),
+            _ => fallback,
+        }
+    };
+    let get_i32 = |key: &str, fallback: i32| -> i32 {
+        val.get(key)
+            .and_then(|v| v.as_i64())
+            .map(|n| n as i32)
+            .unwrap_or(fallback)
+    };
+    MobileGluesConfig {
+        enable_angle: get_i32("enableANGLE", d.enable_angle),
+        enable_no_error: get_i32("enableNoError", d.enable_no_error),
+        enable_ext_compute_shader: get_bool("enableExtComputeShader", d.enable_ext_compute_shader),
+        enable_ext_timer_query: get_bool("enableExtTimerQuery", d.enable_ext_timer_query),
+        enable_ext_direct_state_access: get_bool(
+            "enableExtDirectStateAccess",
+            d.enable_ext_direct_state_access,
+        ),
+        max_glsl_cache_size: val
+            .get("maxGlslCacheSize")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32)
+            .unwrap_or(d.max_glsl_cache_size),
+        custom_gl_version: get_i32("customGLVersion", d.custom_gl_version),
+        fsr1_setting: get_i32("fsr1Setting", d.fsr1_setting),
+        angle_depth_clear_fix_mode: get_i32("angleDepthClearFixMode", d.angle_depth_clear_fix_mode),
+    }
+}
+
+pub fn save_mobileglues_config(renderer_dir: &Path, cfg: &MobileGluesConfig) -> Result<(), String> {
+    fs::create_dir_all(renderer_dir).map_err(|e| e.to_string())?;
+    let path = renderer_dir.join("config.json");
+    let mut map = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    map.insert("enableANGLE".to_string(), json!(cfg.enable_angle));
+    map.insert("enableNoError".to_string(), json!(cfg.enable_no_error));
+    map.insert(
+        "enableExtComputeShader".to_string(),
+        json!(i32::from(cfg.enable_ext_compute_shader)),
+    );
+    map.insert(
+        "enableExtTimerQuery".to_string(),
+        json!(i32::from(cfg.enable_ext_timer_query)),
+    );
+    map.insert(
+        "enableExtDirectStateAccess".to_string(),
+        json!(i32::from(cfg.enable_ext_direct_state_access)),
+    );
+    map.insert(
+        "maxGlslCacheSize".to_string(),
+        json!(cfg.max_glsl_cache_size),
+    );
+    map.insert("customGLVersion".to_string(), json!(cfg.custom_gl_version));
+    map.insert("fsr1Setting".to_string(), json!(cfg.fsr1_setting));
+    map.insert(
+        "angleDepthClearFixMode".to_string(),
+        json!(cfg.angle_depth_clear_fix_mode),
+    );
+    let text =
+        serde_json::to_string_pretty(&serde_json::Value::Object(map)).map_err(|e| e.to_string())?;
+    fs::write(&path, text).map_err(|e| e.to_string())
+}
+
+pub fn ensure_mobileglues_config(renderer_dir: &Path) -> Result<PathBuf, String> {
+    fs::create_dir_all(renderer_dir).map_err(|e| e.to_string())?;
+    let path = renderer_dir.join("config.json");
+    if !path.is_file() {
+        save_mobileglues_config(renderer_dir, &MobileGluesConfig::default())?;
+    }
+    Ok(path)
+}
+
+pub fn is_mobileglues_dir(dir: &Path) -> bool {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().contains("mobileglues"))
+}
+
 pub fn build_android_launch_env(
     jre: Option<&InstalledAndroidJre>,
     renderer: Option<&InstalledRenderer>,
@@ -832,12 +970,12 @@ pub fn build_android_launch_env(
 
     let mut extra_jvm = vec![
         "-Dos.name=Linux".to_string(),
-        "-Djava.awt.headless=true".to_string(),
         format!("-Duser.home={game_dir}"),
         format!("-Djava.io.tmpdir={tmp_dir}"),
         format!("-Dorg.lwjgl.system.SharedLibraryExtractPath={tmp_dir}"),
         format!("-Djna.tmpdir={tmp_dir}"),
     ];
+    ensure_android_jvm_defaults(&mut extra_jvm);
     if jre.is_some_and(|j| j.major >= 21) {
         extra_jvm.push("--enable-native-access=ALL-UNNAMED".to_string());
     }
@@ -875,7 +1013,26 @@ pub fn build_android_launch_env(
     (env, extra_jvm)
 }
 
-/// Disables known desktop-only mods that crash Android GLFW bridges (e.g. Ixeris).
+fn fabric_mod_id_is_incompatible(jar_path: &Path) -> bool {
+    let Ok(file) = File::open(jar_path) else {
+        return false;
+    };
+    let Ok(mut zip) = ZipArchive::new(BufReader::new(file)) else {
+        return false;
+    };
+    let Ok(entry) = zip.by_name("fabric.mod.json") else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_reader::<_, serde_json::Value>(entry) else {
+        return false;
+    };
+    val.get("id")
+        .and_then(|v| v.as_str())
+        .is_some_and(|id| id.trim().eq_ignore_ascii_case("ixeris"))
+}
+
+/// Disables known desktop-only mods that crash Android GLFW bridges (e.g. Ixeris),
+/// matching either filename stem or `fabric.mod.json` `"id"`.
 pub fn disable_android_incompatible_mods(mods_dir: &Path) -> Vec<String> {
     if !mods_dir.is_dir() {
         return Vec::new();
@@ -896,8 +1053,10 @@ pub fn disable_android_incompatible_mods(mods_dir: &Path) -> Vec<String> {
         let Some(stem) = lower.strip_suffix(".jar") else {
             continue;
         };
-        let incompatible =
-            stem == "ixeris" || stem.starts_with("ixeris-") || stem.starts_with("ixeris_");
+        let incompatible = stem == "ixeris"
+            || stem.starts_with("ixeris-")
+            || stem.starts_with("ixeris_")
+            || fabric_mod_id_is_incompatible(&path);
         if !incompatible {
             continue;
         }
@@ -1212,15 +1371,24 @@ mod tests {
         let mods_dir = dir.path().join("mods");
         fs::create_dir_all(&mods_dir).unwrap();
         fs::write(mods_dir.join("ixeris-4.6.5+1.21.11-fabric.jar"), b"stub").unwrap();
+        make_zip(
+            &mods_dir.join("renamed-poll-mod.jar"),
+            &[("fabric.mod.json", br#"{"schemaVersion":1,"id":"ixeris"}"#)],
+        );
         fs::write(mods_dir.join("sodium-0.8.12+mc1.21.11.jar"), b"stub").unwrap();
         fs::write(mods_dir.join("lithium.jar"), b"stub").unwrap();
 
         let disabled = disable_android_incompatible_mods(&mods_dir);
-        assert_eq!(disabled, vec!["ixeris-4.6.5+1.21.11-fabric.jar"]);
+        assert_eq!(
+            disabled,
+            vec!["ixeris-4.6.5+1.21.11-fabric.jar", "renamed-poll-mod.jar"]
+        );
         assert!(mods_dir
             .join("ixeris-4.6.5+1.21.11-fabric.jar.disabled")
             .is_file());
+        assert!(mods_dir.join("renamed-poll-mod.jar.disabled").is_file());
         assert!(!mods_dir.join("ixeris-4.6.5+1.21.11-fabric.jar").exists());
+        assert!(!mods_dir.join("renamed-poll-mod.jar").exists());
         assert!(mods_dir.join("sodium-0.8.12+mc1.21.11.jar").is_file());
         assert!(mods_dir.join("lithium.jar").is_file());
 
@@ -1228,5 +1396,59 @@ mod tests {
         let (_, extra_jvm) =
             build_android_launch_env(None, None, &status.lwjgl, "/n", "/g", "/t", None);
         assert!(extra_jvm.contains(&"-Djava.awt.headless=true".to_string()));
+        assert!(extra_jvm.contains(&"-Dorg.lwjgl.system.allocator=system".to_string()));
+
+        let mut args = vec!["-Xmx2048M".to_string()];
+        ensure_android_jvm_defaults(&mut args);
+        ensure_android_jvm_defaults(&mut args);
+        assert_eq!(
+            args.iter()
+                .filter(|a| a.starts_with("-Djava.awt.headless="))
+                .count(),
+            1
+        );
+        assert_eq!(
+            args.iter()
+                .filter(|a| a.starts_with("-Dorg.lwjgl.system.allocator="))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn creates_preserves_and_roundtrips_mobileglues_config() {
+        let dir = tempdir().unwrap();
+        let mg_dir = dir.path().join("mobileglues");
+        let cfg_path = ensure_mobileglues_config(&mg_dir).unwrap();
+        assert!(cfg_path.is_file());
+
+        let raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(raw["enableExtDirectStateAccess"], 1);
+        assert_eq!(raw["enableExtTimerQuery"], 1);
+        assert_eq!(raw["enableExtComputeShader"], 0);
+        assert_eq!(raw["maxGlslCacheSize"], 128);
+
+        let mut cfg = load_mobileglues_config(&mg_dir);
+        cfg.enable_ext_compute_shader = true;
+        cfg.max_glsl_cache_size = 256;
+        cfg.custom_gl_version = 43;
+        cfg.enable_no_error = 2;
+        save_mobileglues_config(&mg_dir, &cfg).unwrap();
+
+        let mut raw_custom: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        raw_custom["customUnknownKey"] = serde_json::json!("keep-me");
+        fs::write(&cfg_path, serde_json::to_string(&raw_custom).unwrap()).unwrap();
+
+        // ensure_mobileglues_config must not overwrite an existing user config.
+        ensure_mobileglues_config(&mg_dir).unwrap();
+        let reloaded = load_mobileglues_config(&mg_dir);
+        assert_eq!(reloaded, cfg);
+
+        save_mobileglues_config(&mg_dir, &reloaded).unwrap();
+        let after_save: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(after_save["customUnknownKey"], "keep-me");
     }
 }
