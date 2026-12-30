@@ -2,6 +2,9 @@ package com.mcw.launcher
 
 import com.mcw.launcher.core.optNonNullString
 import com.mcw.launcher.core.parseBridgeResponse
+import com.mcw.launcher.game.DebugOverlayConfig
+import com.mcw.launcher.game.HudControlPos
+import com.mcw.launcher.game.HudLayoutConfig
 import com.mcw.launcher.game.MCW_RUNTIME_ACCESS_TOKEN_PLACEHOLDER
 import com.mcw.launcher.game.applyLiveAuthToken
 import com.mcw.launcher.game.buildJvmArgv
@@ -135,5 +138,31 @@ class McwJsonTest {
         val obj = JSONObject("""{"libjli_path":null,"renderer_lib":"/tmp/gl.so"}""")
         assertEquals("", obj.optNonNullString("libjli_path"))
         assertEquals("/tmp/gl.so", obj.optNonNullString("renderer_lib"))
+    }
+
+    @Test
+    fun roundtripsHudLayoutAndDebugOverlayConfigJson() {
+        val layout = HudLayoutConfig(
+            movePad = HudControlPos(0.18f, 0.70f, 1.2f),
+            actionPad = HudControlPos(0.84f, 0.65f, 0.9f),
+            hotbar = HudControlPos(0.50f, 0.90f, 1.0f),
+            invStrip = HudControlPos(0.08f, 0.45f, 1.1f),
+        )
+        val parsedLayout = HudLayoutConfig.fromJson(layout.toJson())
+        assertEquals(0.18f, parsedLayout.movePad.xFrac, 0.001f)
+        assertEquals(1.2f, parsedLayout.movePad.scale, 0.001f)
+        assertEquals(0.84f, parsedLayout.actionPad.xFrac, 0.001f)
+        assertEquals(0.08f, parsedLayout.invStrip.xFrac, 0.001f)
+
+        val dbg = DebugOverlayConfig(
+            enabled = true,
+            showFps = true,
+            showRam = false,
+            showDisplay = true,
+            showCpu = false,
+            showGpu = true,
+        )
+        val parsedDbg = DebugOverlayConfig.fromJson(dbg.toJson())
+        assertEquals(dbg, parsedDbg)
     }
 }

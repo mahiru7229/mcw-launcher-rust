@@ -1,11 +1,13 @@
 package com.mcw.launcher.game
 
+import android.os.Build
 import android.os.Bundle
 import android.os.Process
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -47,12 +49,14 @@ import com.mcw.launcher.core.optNonNullString
 import kotlinx.coroutines.delay
 import org.json.JSONObject
 import java.io.File
+import kotlin.math.roundToInt
 
 class GameActivity : ComponentActivity() {
     companion object {
         const val EXTRA_PLAN_JSON = "mcw_plan_json"
         const val EXTRA_AUTH_JSON = "mcw_auth_json"
         const val EXTRA_LOG_PATH = "mcw_log_path"
+        const val EXTRA_DATA_ROOT = "mcw_data_root"
 
         const val KEY_SPACE = 32
         const val KEY_ESC = 256
@@ -76,21 +80,49 @@ class GameActivity : ComponentActivity() {
     private var logFile: File? = null
     private val cursorGrabbedState = mutableStateOf(false)
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
+    private fun hideSystemBars() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         WindowInsetsControllerCompat(window, window.decorView).apply {
             hide(WindowInsetsCompat.Type.systemBars())
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) hideSystemBars()
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        hideSystemBars()
+        GameKeepAliveService.start(this)
 
         val rawPlan = JSONObject(intent.getStringExtra(EXTRA_PLAN_JSON) ?: "{}")
         val liveAuth = intent.getStringExtra(EXTRA_AUTH_JSON)?.let { runCatching { JSONObject(it) }.getOrNull() }
         // Inject live Microsoft access_token strictly in memory; never persisted to disk.
         val plan = applyLiveAuthToken(rawPlan, liveAuth)
+        val dataRoot = intent.getStringExtra(EXTRA_DATA_ROOT)
+            ?: File(filesDir, "mcw").absolutePath
         val logPath = intent.getStringExtra(EXTRA_LOG_PATH)
             ?: File(filesDir, "android-latest.log").absolutePath
         logFile = File(logPath).also { it.parentFile?.mkdirs() }
+
+        val refreshHz = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display?.refreshRate?.roundToInt() ?: 60
+            } else {
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay.refreshRate.roundToInt()
+            }
+        }.getOrDefault(60)
 
         McwGameHost.nativeRegisterCallback(object : McwGameHost.CursorGrabListener {
             override fun onCursorGrabChanged(grabbed: Boolean) {
@@ -124,15 +156,17 @@ class GameActivity : ComponentActivity() {
                             SurfaceView(ctx).apply {
                                 holder.addCallback(object : SurfaceHolder.Callback {
                                     override fun surfaceCreated(holder: SurfaceHolder) {
-                                        fbW = width.coerceAtLeast(1)
-                                        fbH = height.coerceAtLeast(1)
+                                        val sf = holder.surfaceFrame
+                                        fbW = (if (sf.width() > 0) sf.width() else width).coerceAtLeast(1)
+                                        fbH = (if (sf.height() > 0) sf.height() else height).coerceAtLeast(1)
                                         McwGameHost.nativeSetSurface(holder.surface, fbW, fbH)
                                         startJvmOnce(plan, logPath)
                                     }
 
                                     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                                        fbW = width.coerceAtLeast(1)
-                                        fbH = height.coerceAtLeast(1)
+                                        val sf = holder.surfaceFrame
+                                        fbW = (if (sf.width() > 0) sf.width() else width).coerceAtLeast(1)
+                                        fbH = (if (sf.height() > 0) sf.height() else height).coerceAtLeast(1)
                                         McwGameHost.nativeSetSurface(holder.surface, fbW, fbH)
                                     }
 
@@ -152,13 +186,16 @@ class GameActivity : ComponentActivity() {
                     }
 
                     BedrockTouchHud(
+                        dataRoot = dataRoot,
                         cursorGrabbed = cursorGrabbedState.value,
                         fbWidth = fbW,
                         fbHeight = fbH,
+                        refreshHz = refreshHz,
                         showLogs = showLogs,
                         onToggleLogs = { showLogs = !showLogs },
                         onCopyLog = copyFullInstanceLog,
                         onStopGame = {
+                            GameKeepAliveService.stop(this@GameActivity)
                             finish()
                             Process.killProcess(Process.myPid())
                         },
@@ -248,6 +285,7 @@ class GameActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        GameKeepAliveService.stop(this)
         McwGameHost.nativeRegisterCallback(null)
         McwGameHost.nativeSetSurface(null, 0, 0)
         super.onDestroy()

@@ -1,6 +1,11 @@
 package com.mcw.launcher.game
 
+import android.app.ActivityManager
+import android.content.Context
+import android.os.Build
+import android.os.Debug
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -24,26 +29,33 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.IntOffset
@@ -67,6 +79,13 @@ enum class InventoryTouchMode(val badge: String) {
 enum class MoveControlStyle(val label: String) {
     DPAD("D-Pad"),
     JOYSTICK("Joy"),
+}
+
+enum class HudGroup(val label: String) {
+    MOVE("Move"),
+    ACTION("Actions"),
+    HOTBAR("Hotbar"),
+    INV("Inv"),
 }
 
 const val MCW_RUNTIME_ACCESS_TOKEN_PLACEHOLDER = "\${MCW_RUNTIME_ACCESS_TOKEN}"
@@ -148,162 +167,264 @@ private fun sendTapMouse(button: Int) {
     McwGameHost.nativePushMouseButton(button, 0)
 }
 
+private fun HudLayoutConfig.posOf(group: HudGroup): HudControlPos = when (group) {
+    HudGroup.MOVE -> movePad
+    HudGroup.ACTION -> actionPad
+    HudGroup.HOTBAR -> hotbar
+    HudGroup.INV -> invStrip
+}
+
+private fun HudLayoutConfig.withPos(group: HudGroup, pos: HudControlPos): HudLayoutConfig =
+    when (group) {
+        HudGroup.MOVE -> copy(movePad = pos.clamped())
+        HudGroup.ACTION -> copy(actionPad = pos.clamped())
+        HudGroup.HOTBAR -> copy(hotbar = pos.clamped())
+        HudGroup.INV -> copy(invStrip = pos.clamped())
+    }
+
 @Composable
 fun BedrockTouchHud(
+    dataRoot: String,
     cursorGrabbed: Boolean,
     fbWidth: Int,
     fbHeight: Int,
+    refreshHz: Int,
     showLogs: Boolean,
     onToggleLogs: () -> Unit,
     onCopyLog: () -> Unit,
     onStopGame: () -> Unit,
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
     var moveStyle by remember { mutableStateOf(MoveControlStyle.DPAD) }
     var invMode by remember { mutableStateOf(InventoryTouchMode.PICK_PLACE) }
     var sneakLocked by remember { mutableStateOf(false) }
     var showKeyboard by remember { mutableStateOf(false) }
+    var editMode by remember { mutableStateOf(false) }
+    var selectedGroup by remember { mutableStateOf(HudGroup.MOVE) }
+    var showDebugPanel by remember { mutableStateOf(false) }
+
+    var hudLayout by remember(dataRoot) { mutableStateOf(loadHudLayout(dataRoot)) }
+    var debugConfig by remember(dataRoot) { mutableStateOf(loadDebugConfig(dataRoot)) }
+
     var viewSize by remember { mutableStateOf(IntSize(1280, 720)) }
     var cursorX by remember { mutableDoubleStateOf(640.0) }
     var cursorY by remember { mutableDoubleStateOf(360.0) }
+    var pointerScreenX by remember { mutableFloatStateOf(-1f) }
+    var pointerScreenY by remember { mutableFloatStateOf(-1f) }
+
+    var liveFps by remember { mutableIntStateOf(0) }
+    var liveRam by remember { mutableStateOf("") }
+    var liveGpu by remember { mutableStateOf("") }
+
+    LaunchedEffect(debugConfig.enabled) {
+        if (!debugConfig.enabled) return@LaunchedEffect
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        while (debugConfig.enabled) {
+            liveFps = runCatching { McwGameHost.nativeGetFps() }.getOrDefault(0)
+            val mi = ActivityManager.MemoryInfo()
+            am.getMemoryInfo(mi)
+            val availMb = mi.availMem / (1024 * 1024)
+            val totalMb = mi.totalMem / (1024 * 1024)
+            val pssMb = Debug.getPss() / 1024
+            liveRam = "App ${pssMb}MB | Sys ${availMb}/${totalMb}MB"
+            liveGpu = runCatching { McwGameHost.nativeGetGlInfo() }.getOrDefault("OpenGL ES 3.2")
+            delay(500)
+        }
+    }
+
+    fun sendMenuTap(fx: Double, fy: Double, button: Int, withShift: Boolean = false, doubleTap: Boolean = false) {
+        scope.launch {
+            McwGameHost.nativePushCursorPos(fx, fy)
+            if (withShift) McwGameHost.nativePushKey(GameActivity.KEY_LEFT_SHIFT, 1)
+            McwGameHost.nativePushMouseButton(button, 1)
+            delay(35)
+            McwGameHost.nativePushMouseButton(button, 0)
+            if (doubleTap) {
+                delay(40)
+                McwGameHost.nativePushMouseButton(button, 1)
+                delay(35)
+                McwGameHost.nativePushMouseButton(button, 0)
+            }
+            if (withShift) McwGameHost.nativePushKey(GameActivity.KEY_LEFT_SHIFT, 0)
+        }
+    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .onSizeChanged { viewSize = it },
     ) {
-        if (cursorGrabbed) {
-            // Mode A: Gameplay canvas — drag to look, short tap = place/use, long-press = mine/break.
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(Unit) {
-                        awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = false)
-                            var moved = false
-                            var holdingMine = false
-                            val mineJob: Job = scope.launch {
-                                delay(260)
-                                if (!moved) {
-                                    holdingMine = true
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    McwGameHost.nativePushMouseButton(0, 1)
-                                }
-                            }
-                            var lastPos = down.position
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                if (!change.pressed) break
-                                val dx = change.position.x - lastPos.x
-                                val dy = change.position.y - lastPos.y
-                                lastPos = change.position
-                                if (hypot(dx, dy) > 2f) {
-                                    moved = true
-                                    cursorX += dx * 1.4
-                                    cursorY += dy * 1.4
-                                    McwGameHost.nativePushCursorPos(cursorX, cursorY)
-                                }
-                            }
-                            mineJob.cancel()
-                            if (holdingMine) {
-                                McwGameHost.nativePushMouseButton(0, 0)
-                            } else if (!moved) {
-                                sendTapMouse(1)
-                            }
-                        }
-                    },
-            )
-        } else {
-            // Mode B: Inventory / Chest / Crafting Table — direct touch-to-slot gestures.
-            var lastTapMs by remember { mutableStateOf(0L) }
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(invMode, viewSize, fbWidth, fbHeight) {
-                        awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = false)
-                            val (sx, sy) = mapSurfaceToFramebuffer(
-                                down.position.x,
-                                down.position.y,
-                                viewSize.width,
-                                viewSize.height,
-                                fbWidth,
-                                fbHeight,
-                            )
-                            McwGameHost.nativePushCursorPos(sx, sy)
-                            var dragged = false
-                            var longPressed = false
-                            var dragBtn = -1
-
-                            val splitJob: Job? = if (invMode == InventoryTouchMode.PICK_PLACE) {
-                                scope.launch {
-                                    delay(320)
-                                    if (!dragged) {
-                                        longPressed = true
+        if (!editMode) {
+            if (cursorGrabbed) {
+                // Mode A: Gameplay canvas — drag to look, short tap = place/use, long-press = mine/break.
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                var moved = false
+                                var holdingMine = false
+                                val mineJob: Job = scope.launch {
+                                    delay(260)
+                                    if (!moved) {
+                                        holdingMine = true
                                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        sendTapMouse(1)
+                                        McwGameHost.nativePushMouseButton(0, 1)
                                     }
                                 }
-                            } else {
-                                null
-                            }
-
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                if (!change.pressed) break
-                                val dist = hypot(
-                                    change.position.x - down.position.x,
-                                    change.position.y - down.position.y,
-                                )
-                                if (dist > 10f && !longPressed) {
-                                    if (!dragged) {
-                                        dragged = true
-                                        splitJob?.cancel()
-                                        dragBtn = when (invMode) {
-                                            InventoryTouchMode.SINGLE_SPLIT -> 1
-                                            else -> 0
-                                        }
-                                        McwGameHost.nativePushMouseButton(dragBtn, 1)
+                                var lastPos = down.position
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                    if (!change.pressed) break
+                                    val dx = change.position.x - lastPos.x
+                                    val dy = change.position.y - lastPos.y
+                                    lastPos = change.position
+                                    if (hypot(dx, dy) > 2f) {
+                                        moved = true
+                                        cursorX += dx * 1.4
+                                        cursorY += dy * 1.4
+                                        McwGameHost.nativePushCursorPos(cursorX, cursorY)
                                     }
+                                }
+                                mineJob.cancel()
+                                if (holdingMine) {
+                                    McwGameHost.nativePushMouseButton(0, 0)
+                                } else if (!moved) {
+                                    sendTapMouse(1)
+                                }
+                            }
+                        },
+                )
+            } else {
+                // Mode B: Menu / Inventory / Crafting — exact cursor sync before every click.
+                var lastTapMs by remember { mutableStateOf(0L) }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(invMode, viewSize, fbWidth, fbHeight) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                var lastTouchX = down.position.x
+                                var lastTouchY = down.position.y
+                                pointerScreenX = lastTouchX
+                                pointerScreenY = lastTouchY
+                                val (sx, sy) = mapSurfaceToFramebuffer(
+                                    lastTouchX,
+                                    lastTouchY,
+                                    viewSize.width,
+                                    viewSize.height,
+                                    fbWidth,
+                                    fbHeight,
+                                )
+                                McwGameHost.nativePushCursorPos(sx, sy)
+                                var dragged = false
+                                var longPressed = false
+                                var dragBtn = -1
+
+                                val splitJob: Job? = if (invMode == InventoryTouchMode.PICK_PLACE) {
+                                    scope.launch {
+                                        delay(320)
+                                        if (!dragged) {
+                                            longPressed = true
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            val (lx, ly) = mapSurfaceToFramebuffer(
+                                                lastTouchX,
+                                                lastTouchY,
+                                                viewSize.width,
+                                                viewSize.height,
+                                                fbWidth,
+                                                fbHeight,
+                                            )
+                                            sendMenuTap(lx, ly, 1)
+                                        }
+                                    }
+                                } else {
+                                    null
+                                }
+
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                    if (!change.pressed) break
+                                    lastTouchX = change.position.x
+                                    lastTouchY = change.position.y
+                                    pointerScreenX = lastTouchX
+                                    pointerScreenY = lastTouchY
                                     val (nx, ny) = mapSurfaceToFramebuffer(
-                                        change.position.x,
-                                        change.position.y,
+                                        lastTouchX,
+                                        lastTouchY,
                                         viewSize.width,
                                         viewSize.height,
                                         fbWidth,
                                         fbHeight,
                                     )
-                                    McwGameHost.nativePushCursorPos(nx, ny)
-                                }
-                            }
-
-                            splitJob?.cancel()
-                            if (dragged && dragBtn >= 0) {
-                                McwGameHost.nativePushMouseButton(dragBtn, 0)
-                            } else if (!longPressed) {
-                                when (invMode) {
-                                    InventoryTouchMode.PICK_PLACE -> {
-                                        val now = System.currentTimeMillis()
-                                        sendTapMouse(0)
-                                        if (now - lastTapMs < 260) {
-                                            sendTapMouse(0)
+                                    val dist = hypot(
+                                        lastTouchX - down.position.x,
+                                        lastTouchY - down.position.y,
+                                    )
+                                    if (dist > 10f && !longPressed) {
+                                        if (!dragged) {
+                                            dragged = true
+                                            splitJob?.cancel()
+                                            dragBtn = if (invMode == InventoryTouchMode.SINGLE_SPLIT) 1 else 0
+                                            McwGameHost.nativePushCursorPos(nx, ny)
+                                            McwGameHost.nativePushMouseButton(dragBtn, 1)
+                                        } else {
+                                            McwGameHost.nativePushCursorPos(nx, ny)
                                         }
-                                        lastTapMs = now
+                                    } else {
+                                        McwGameHost.nativePushCursorPos(nx, ny)
                                     }
-                                    InventoryTouchMode.SINGLE_SPLIT -> sendTapMouse(1)
-                                    InventoryTouchMode.QUICK_MOVE -> {
-                                        McwGameHost.nativePushKey(GameActivity.KEY_LEFT_SHIFT, 1)
-                                        sendTapMouse(0)
-                                        McwGameHost.nativePushKey(GameActivity.KEY_LEFT_SHIFT, 0)
+                                }
+
+                                splitJob?.cancel()
+                                val (fx, fy) = mapSurfaceToFramebuffer(
+                                    lastTouchX,
+                                    lastTouchY,
+                                    viewSize.width,
+                                    viewSize.height,
+                                    fbWidth,
+                                    fbHeight,
+                                )
+                                if (dragged && dragBtn >= 0) {
+                                    McwGameHost.nativePushCursorPos(fx, fy)
+                                    McwGameHost.nativePushMouseButton(dragBtn, 0)
+                                } else if (!longPressed) {
+                                    when (invMode) {
+                                        InventoryTouchMode.PICK_PLACE -> {
+                                            val now = System.currentTimeMillis()
+                                            val isDouble = now - lastTapMs < 260
+                                            lastTapMs = now
+                                            sendMenuTap(fx, fy, 0, doubleTap = isDouble)
+                                        }
+                                        InventoryTouchMode.SINGLE_SPLIT -> sendMenuTap(fx, fy, 1)
+                                        InventoryTouchMode.QUICK_MOVE -> sendMenuTap(fx, fy, 0, withShift = true)
                                     }
                                 }
                             }
-                        }
-                    },
-            )
+                        },
+                )
+
+                // Subtle non-blocking pointer dot so exact menu/inventory touch coordinates are visible.
+                if (pointerScreenX >= 0f && pointerScreenY >= 0f) {
+                    Box(
+                        modifier = Modifier
+                            .offset {
+                                IntOffset(
+                                    (pointerScreenX - 6f).roundToInt(),
+                                    (pointerScreenY - 6f).roundToInt(),
+                                )
+                            }
+                            .size(12.dp)
+                            .background(Color(0x66FFFFFF), CircleShape)
+                            .border(1.dp, Color(0xAA10B981), CircleShape),
+                    )
+                }
+            }
         }
 
         // Top compact Bedrock utility bar.
@@ -311,7 +432,7 @@ fun BedrockTouchHud(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .padding(top = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             HudPill("ESC") { sendTapKey(GameActivity.KEY_ESC) }
             HudPill("Chat") {
@@ -329,7 +450,12 @@ fun BedrockTouchHud(
                     }
                 }
             }
-            HudPill(if (showLogs) "Hide Logs" else "Logs", onClick = onToggleLogs)
+            HudPill(if (editMode) "Done" else "Edit") {
+                editMode = !editMode
+                if (!editMode) saveHudLayout(dataRoot, hudLayout)
+            }
+            HudPill("Debug") { showDebugPanel = !showDebugPanel }
+            HudPill(if (showLogs) "Hide" else "Logs", onClick = onToggleLogs)
             HudPill("Copy", onClick = onCopyLog)
             Button(
                 onClick = onStopGame,
@@ -338,12 +464,16 @@ fun BedrockTouchHud(
             ) { Text("Stop", fontSize = 11.sp) }
         }
 
-        if (cursorGrabbed) {
-            // Left movement cluster (Bedrock D-Pad or Joystick).
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(14.dp),
+        // Move pad (visible in gameplay or Edit HUD mode).
+        if (cursorGrabbed || editMode) {
+            DraggableHudGroup(
+                group = HudGroup.MOVE,
+                pos = hudLayout.movePad,
+                viewSize = viewSize,
+                editMode = editMode,
+                selected = selectedGroup == HudGroup.MOVE,
+                onSelect = { selectedGroup = HudGroup.MOVE },
+                onMove = { next -> hudLayout = hudLayout.withPos(HudGroup.MOVE, next) },
             ) {
                 if (moveStyle == MoveControlStyle.DPAD) {
                     BedrockDPad(
@@ -361,65 +491,191 @@ fun BedrockTouchHud(
                 }
             }
 
-            // Right Bedrock action buttons.
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(14.dp),
-                horizontalAlignment = Alignment.End,
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+            DraggableHudGroup(
+                group = HudGroup.ACTION,
+                pos = hudLayout.actionPad,
+                viewSize = viewSize,
+                editMode = editMode,
+                selected = selectedGroup == HudGroup.ACTION,
+                onSelect = { selectedGroup = HudGroup.ACTION },
+                onMove = { next -> hudLayout = hudLayout.withPos(HudGroup.ACTION, next) },
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    MouseHoldPad("ATK", 0)
-                    MouseHoldPad("USE", 1)
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    KeyHoldPad("Inv", GameActivity.KEY_E, w = 52)
-                    KeyHoldPad("Jump", GameActivity.KEY_SPACE, w = 78)
-                }
-            }
-        } else {
-            // Left Bedrock Inventory & Crafting Action Strip.
-            Column(
-                modifier = Modifier
-                    .align(Alignment.CenterStart)
-                    .padding(start = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                InventoryTouchMode.entries.forEach { mode ->
-                    Surface(
-                        color = if (invMode == mode) Color(0xDD10B981) else Color(0x99111827),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier
-                            .size(56.dp, 40.dp)
-                            .pointerInput(mode) {
-                                detectTapGestures { invMode = mode }
-                            },
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Text(mode.badge, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                        }
+                Column(
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        MouseHoldPad("ATK", 0)
+                        MouseHoldPad("USE", 1)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        KeyHoldPad("Inv", GameActivity.KEY_E, w = 52)
+                        KeyHoldPad("Jump", GameActivity.KEY_SPACE, w = 78)
                     }
                 }
-                HudPill("Drop") { sendTapKey(GameActivity.KEY_Q) }
-                HudPill("All") {
-                    McwGameHost.nativePushKey(GameActivity.KEY_LEFT_CTRL, 1)
-                    sendTapKey(GameActivity.KEY_Q)
-                    McwGameHost.nativePushKey(GameActivity.KEY_LEFT_CTRL, 0)
+            }
+
+            // Hotbar 1-9 shown only in gameplay or Edit HUD mode so it never blocks menu buttons.
+            DraggableHudGroup(
+                group = HudGroup.HOTBAR,
+                pos = hudLayout.hotbar,
+                viewSize = viewSize,
+                editMode = editMode,
+                selected = selectedGroup == HudGroup.HOTBAR,
+                onSelect = { selectedGroup = HudGroup.HOTBAR },
+                onMove = { next -> hudLayout = hudLayout.withPos(HudGroup.HOTBAR, next) },
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    for (slot in 1..9) {
+                        KeyHoldPad(slot.toString(), 48 + slot, w = 32, h = 30)
+                    }
                 }
-                HudPill("⌨") { showKeyboard = !showKeyboard }
             }
         }
 
-        // Bottom Hotbar 1-9 strip.
-        Row(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            for (slot in 1..9) {
-                KeyHoldPad(slot.toString(), 48 + slot, w = 32, h = 30)
+        // Inventory / Crafting strip (visible on menus/inventory or Edit HUD mode).
+        if (!cursorGrabbed || editMode) {
+            DraggableHudGroup(
+                group = HudGroup.INV,
+                pos = hudLayout.invStrip,
+                viewSize = viewSize,
+                editMode = editMode,
+                selected = selectedGroup == HudGroup.INV,
+                onSelect = { selectedGroup = HudGroup.INV },
+                onMove = { next -> hudLayout = hudLayout.withPos(HudGroup.INV, next) },
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    InventoryTouchMode.entries.forEach { mode ->
+                        Surface(
+                            color = if (invMode == mode) Color(0xDD10B981) else Color(0x99111827),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .size(56.dp, 40.dp)
+                                .pointerInput(mode) {
+                                    detectTapGestures { invMode = mode }
+                                },
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(mode.badge, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                    HudPill("Drop") { sendTapKey(GameActivity.KEY_Q) }
+                    HudPill("All") {
+                        McwGameHost.nativePushKey(GameActivity.KEY_LEFT_CTRL, 1)
+                        sendTapKey(GameActivity.KEY_Q)
+                        McwGameHost.nativePushKey(GameActivity.KEY_LEFT_CTRL, 0)
+                    }
+                    HudPill("⌨") { showKeyboard = !showKeyboard }
+                }
+            }
+        }
+
+        // Edit HUD floating toolbar.
+        if (editMode) {
+            val selPos = hudLayout.posOf(selectedGroup)
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 44.dp),
+                color = Color(0xE60F172A),
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "${selectedGroup.label} (${"%.1f".format(selPos.scale)}x)",
+                        color = Color(0xFF34D399),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    HudPill("-") {
+                        hudLayout = hudLayout.withPos(selectedGroup, selPos.copy(scale = selPos.scale - 0.1f))
+                    }
+                    HudPill("+") {
+                        hudLayout = hudLayout.withPos(selectedGroup, selPos.copy(scale = selPos.scale + 0.1f))
+                    }
+                    HudPill("Reset") {
+                        hudLayout = HudLayoutConfig()
+                        saveHudLayout(dataRoot, hudLayout)
+                    }
+                    HudPill("Save") {
+                        saveHudLayout(dataRoot, hudLayout)
+                        editMode = false
+                    }
+                }
+            }
+        }
+
+        // Non-blocking Debug Overlay telemetry box.
+        if (debugConfig.enabled) {
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(start = 10.dp, top = 44.dp),
+                color = Color(0x990B1120),
+                shape = RoundedCornerShape(6.dp),
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
+                    if (debugConfig.showFps) {
+                        Text("FPS: $liveFps", color = Color(0xFF34D399), fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                    }
+                    if (debugConfig.showRam) {
+                        Text("RAM: $liveRam", color = Color.White, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                    }
+                    if (debugConfig.showDisplay) {
+                        Text(
+                            "DSP: ${fbWidth}x${fbHeight} @ ${refreshHz}Hz • ${if (cursorGrabbed) "Game" else "Menu"}",
+                            color = Color.White,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                    if (debugConfig.showCpu) {
+                        val abi = Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64"
+                        val cores = Runtime.getRuntime().availableProcessors()
+                        Text("CPU: $abi • $cores cores", color = Color.White, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                    }
+                    if (debugConfig.showGpu) {
+                        Text("GPU: $liveGpu", color = Color(0xFF93C5FD), fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                    }
+                }
+            }
+        }
+
+        // In-game Debug Overlay Settings panel.
+        if (showDebugPanel) {
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(end = 10.dp, top = 44.dp)
+                    .width(210.dp),
+                color = Color(0xE60F172A),
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Debug Overlay", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        HudPill("✕") { showDebugPanel = false }
+                    }
+                    fun updateDebug(next: DebugOverlayConfig) {
+                        debugConfig = next
+                        saveDebugConfig(dataRoot, next)
+                    }
+                    DebugSwitchRow("Enable HUD", debugConfig.enabled) { updateDebug(debugConfig.copy(enabled = it)) }
+                    DebugSwitchRow("FPS", debugConfig.showFps) { updateDebug(debugConfig.copy(showFps = it)) }
+                    DebugSwitchRow("RAM", debugConfig.showRam) { updateDebug(debugConfig.copy(showRam = it)) }
+                    DebugSwitchRow("DISPLAY", debugConfig.showDisplay) { updateDebug(debugConfig.copy(showDisplay = it)) }
+                    DebugSwitchRow("CPU", debugConfig.showCpu) { updateDebug(debugConfig.copy(showCpu = it)) }
+                    DebugSwitchRow("GPU", debugConfig.showGpu) { updateDebug(debugConfig.copy(showGpu = it)) }
+                }
             }
         }
 
@@ -431,6 +687,94 @@ fun BedrockTouchHud(
                 onClose = { showKeyboard = false },
             )
         }
+    }
+}
+
+@Composable
+private fun DraggableHudGroup(
+    group: HudGroup,
+    pos: HudControlPos,
+    viewSize: IntSize,
+    editMode: Boolean,
+    selected: Boolean,
+    onSelect: () -> Unit,
+    onMove: (HudControlPos) -> Unit,
+    content: @Composable () -> Unit,
+) {
+    var boxSize by remember { mutableStateOf(IntSize(100, 100)) }
+    val latestPos by rememberUpdatedState(pos)
+    val latestOnMove by rememberUpdatedState(onMove)
+    val vw = viewSize.width.coerceAtLeast(1)
+    val vh = viewSize.height.coerceAtLeast(1)
+    val maxX = (vw - boxSize.width).coerceAtLeast(0)
+    val maxY = (vh - boxSize.height).coerceAtLeast(0)
+    val xPx = (pos.xFrac * vw - boxSize.width / 2f).roundToInt().coerceIn(0, maxX)
+    val yPx = (pos.yFrac * vh - boxSize.height / 2f).roundToInt().coerceIn(0, maxY)
+
+    Box(
+        modifier = Modifier
+            .offset { IntOffset(xPx, yPx) }
+            .onSizeChanged { boxSize = it }
+            .graphicsLayer {
+                scaleX = pos.scale
+                scaleY = pos.scale
+            }
+            .then(
+                if (editMode) {
+                    Modifier
+                        .border(
+                            width = 2.dp,
+                            color = if (selected) Color(0xFF34D399) else Color(0xAA93C5FD),
+                            shape = RoundedCornerShape(8.dp),
+                        )
+                        .background(Color(0x330F172A), RoundedCornerShape(8.dp))
+                        .pointerInput(group, vw, vh) {
+                            detectTapGestures { onSelect() }
+                        }
+                        .pointerInput(group, vw, vh) {
+                            detectDragGestures(
+                                onDragStart = { onSelect() },
+                                onDrag = { change, drag ->
+                                    change.consume()
+                                    val cur = latestPos
+                                    val next = cur.copy(
+                                        xFrac = cur.xFrac + drag.x / vw.toFloat(),
+                                        yFrac = cur.yFrac + drag.y / vh.toFloat(),
+                                    ).clamped()
+                                    latestOnMove(next)
+                                },
+                            )
+                        }
+                } else {
+                    Modifier
+                },
+            ),
+    ) {
+        content()
+        if (editMode) {
+            Text(
+                group.label,
+                color = if (selected) Color(0xFF34D399) else Color.White,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .background(Color(0xAA000000), RoundedCornerShape(4.dp))
+                    .padding(horizontal = 4.dp, vertical = 1.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun DebugSwitchRow(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, color = Color(0xFFE5E7EB), fontSize = 11.sp)
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
 
@@ -597,7 +941,7 @@ private fun HudPill(label: String, onClick: () -> Unit) {
             .height(32.dp)
             .pointerInput(label) { detectTapGestures { onClick() } },
     ) {
-        Box(modifier = Modifier.padding(horizontal = 10.dp), contentAlignment = Alignment.Center) {
+        Box(modifier = Modifier.padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
             Text(label, color = Color.White, fontSize = 11.sp)
         }
     }
