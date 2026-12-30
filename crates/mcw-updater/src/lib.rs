@@ -662,6 +662,16 @@ mod tests {
                 "size": 200
             }),
             json!({
+                "name": "mcw-launcher-rust-macos-arm64.tar.gz",
+                "browser_download_url": "https://example.com/macos-arm64.tar.gz",
+                "size": 150
+            }),
+            json!({
+                "name": "mcw-launcher-rust-macos-x64.tar.gz",
+                "browser_download_url": "https://example.com/macos-x64.tar.gz",
+                "size": 160
+            }),
+            json!({
                 "name": "SHA256SUMS.txt",
                 "browser_download_url": "https://example.com/SHA256SUMS.txt",
                 "size": 64
@@ -686,6 +696,18 @@ mod tests {
             );
             assert_eq!(sel.size, Some(100));
         }
+        #[cfg(target_os = "macos")]
+        {
+            if cfg!(target_arch = "aarch64") {
+                assert_eq!(sel.url, "https://example.com/macos-arm64.tar.gz");
+                assert_eq!(sel.size, Some(150));
+            } else {
+                assert_eq!(sel.url, "https://example.com/macos-x64.tar.gz");
+                assert_eq!(sel.size, Some(160));
+            }
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+        let _ = sel;
     }
 
     #[test]
