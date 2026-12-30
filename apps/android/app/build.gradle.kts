@@ -13,7 +13,7 @@ android {
         minSdk = 24
         // shortcut: targetSdk 35 satisfies Android 14-17 install checks while keeping legacy packaging for in-process JVM loading
         targetSdk = 35
-        versionCode = 2
+        versionCode = (project.findProperty("mcwVersionCode") as String?)?.toIntOrNull()?.coerceAtLeast(2) ?: 2
         versionName = "1.5.0-alpha.1"
 
         ndk {
@@ -23,6 +23,18 @@ android {
         externalNativeBuild {
             cmake {
                 arguments("-DANDROID_STL=c++_shared")
+            }
+        }
+    }
+
+    signingConfigs {
+        getByName("debug") {
+            val fixedDebug = file("debug.keystore")
+            if (fixedDebug.isFile) {
+                storeFile = fixedDebug
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
             }
         }
     }

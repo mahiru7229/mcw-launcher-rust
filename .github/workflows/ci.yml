@@ -62,6 +62,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -147,7 +149,12 @@ jobs:
           gradle-version: "8.11.1"
 
       - name: Test and build Android debug APK
-        run: gradle -p apps/android :lwjgl-bridge:jar :app:testDebugUnitTest :app:assembleDebug
+        shell: bash
+        run: |
+          set -euo pipefail
+          VC="$(git rev-list --count HEAD)"
+          echo "Using Android versionCode=$VC"
+          gradle -p apps/android :lwjgl-bridge:jar :app:testDebugUnitTest :app:assembleDebug -PmcwVersionCode="$VC"
 
       - name: Upload Android debug APK
         uses: actions/upload-artifact@v4
