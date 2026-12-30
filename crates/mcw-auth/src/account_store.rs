@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
-#[cfg(not(windows))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const KEYRING_SERVICE: &str = "mcw-launcher-rust";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +52,46 @@ impl<'a> AccountStore<'a> {
             .accounts_root
             .join("tokens")
             .join(format!("{clean}.dpapi"))
+    }
+
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    fn token_file_path(&self, uuid: &str) -> PathBuf {
+        let clean: String = uuid
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
+        self.paths
+            .accounts_root
+            .join("tokens")
+            .join(format!("{clean}.enc"))
+    }
+
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    fn load_or_create_token_key(&self) -> Result<[u8; 32]> {
+        let key_path = self.paths.accounts_root.join("tokens").join(".token.key");
+        if key_path.is_file() {
+            let raw = fs::read(&key_path)?;
+            if raw.len() == 32 {
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&raw);
+                return Ok(key);
+            }
+        }
+        let rng = ring::rand::SystemRandom::new();
+        let mut key = [0u8; 32];
+        ring::rand::SecureRandom::fill(&rng, &mut key)
+            .map_err(|_| AuthError::Keyring("Failed to generate token encryption key".to_string()))?;
+        atomic_write_bytes(&key_path, &key)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = fs::metadata(&key_path) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o600);
+                let _ = fs::set_permissions(&key_path, perms);
+            }
+        }
+        Ok(key)
     }
 
     pub fn list(&self) -> Result<Vec<StoredAccount>> {
@@ -173,7 +213,7 @@ impl<'a> AccountStore<'a> {
     }
 
     /// Store Microsoft refresh token encrypted with Windows DPAPI (no 2560-byte Credential Manager
-    /// limit) or OS Keyring on Linux/macOS.
+    /// limit), OS Keyring on Linux/macOS, or AES-256-GCM file encryption on Android/other targets.
     /// Security rule: never persist short-lived Minecraft access tokens on disk.
     pub fn store_refresh_token(&self, uuid: &str, refresh_token: &str) -> Result<()> {
         #[cfg(windows)]
@@ -183,13 +223,30 @@ impl<'a> AccountStore<'a> {
             atomic_write_bytes(&path, &encrypted)?;
             Ok(())
         }
-        #[cfg(not(windows))]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let entry = keyring::Entry::new(KEYRING_SERVICE, uuid)
                 .map_err(|e| AuthError::Keyring(e.to_string()))?;
             entry
                 .set_password(refresh_token)
                 .map_err(|e| AuthError::Keyring(e.to_string()))?;
+            Ok(())
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+        {
+            let key = self.load_or_create_token_key()?;
+            let encrypted = encrypt_token_with_key(&key, refresh_token.as_bytes())?;
+            let path = self.token_file_path(uuid);
+            atomic_write_bytes(&path, &encrypted)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = fs::metadata(&path) {
+                    let mut perms = meta.permissions();
+                    perms.set_mode(0o600);
+                    let _ = fs::set_permissions(&path, perms);
+                }
+            }
             Ok(())
         }
     }
@@ -205,12 +262,25 @@ impl<'a> AccountStore<'a> {
             String::from_utf8(decrypted)
                 .map_err(|_| AuthError::MissingRefreshToken(uuid.to_string()))
         }
-        #[cfg(not(windows))]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let entry = keyring::Entry::new(KEYRING_SERVICE, uuid)
                 .map_err(|e| AuthError::Keyring(e.to_string()))?;
             entry
                 .get_password()
+                .map_err(|_| AuthError::MissingRefreshToken(uuid.to_string()))
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+        {
+            let path = self.token_file_path(uuid);
+            let encrypted =
+                fs::read(&path).map_err(|_| AuthError::MissingRefreshToken(uuid.to_string()))?;
+            let key = self
+                .load_or_create_token_key()
+                .map_err(|_| AuthError::MissingRefreshToken(uuid.to_string()))?;
+            let decrypted = decrypt_token_with_key(&key, &encrypted)
+                .map_err(|_| AuthError::MissingRefreshToken(uuid.to_string()))?;
+            String::from_utf8(decrypted)
                 .map_err(|_| AuthError::MissingRefreshToken(uuid.to_string()))
         }
     }
@@ -222,11 +292,17 @@ impl<'a> AccountStore<'a> {
             let _ = fs::remove_file(path);
             Ok(())
         }
-        #[cfg(not(windows))]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let entry = keyring::Entry::new(KEYRING_SERVICE, uuid)
                 .map_err(|e| AuthError::Keyring(e.to_string()))?;
             let _ = entry.delete_credential();
+            Ok(())
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+        {
+            let path = self.token_file_path(uuid);
+            let _ = fs::remove_file(path);
             Ok(())
         }
     }
@@ -316,6 +392,49 @@ pub(crate) fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(any(not(any(windows, target_os = "macos", target_os = "linux")), test))]
+pub(crate) fn encrypt_token_with_key(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>> {
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
+    use ring::rand::{SecureRandom, SystemRandom};
+
+    let unbound = UnboundKey::new(&AES_256_GCM, key)
+        .map_err(|_| AuthError::Keyring("Invalid AES-256-GCM key".to_string()))?;
+    let sealing_key = LessSafeKey::new(unbound);
+    let rng = SystemRandom::new();
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    rng.fill(&mut nonce_bytes)
+        .map_err(|_| AuthError::Keyring("Failed to generate encryption nonce".to_string()))?;
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+    let mut in_out = plaintext.to_vec();
+    sealing_key
+        .seal_in_place_append_tag(nonce, Aad::empty(), &mut in_out)
+        .map_err(|_| AuthError::Keyring("AES-256-GCM encryption failed".to_string()))?;
+    let mut blob = Vec::with_capacity(NONCE_LEN + in_out.len());
+    blob.extend_from_slice(&nonce_bytes);
+    blob.extend_from_slice(&in_out);
+    Ok(blob)
+}
+
+#[cfg(any(not(any(windows, target_os = "macos", target_os = "linux")), test))]
+pub(crate) fn decrypt_token_with_key(key: &[u8; 32], blob: &[u8]) -> Result<Vec<u8>> {
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
+
+    if blob.len() < NONCE_LEN {
+        return Err(AuthError::Keyring("Encrypted token blob is truncated".to_string()));
+    }
+    let unbound = UnboundKey::new(&AES_256_GCM, key)
+        .map_err(|_| AuthError::Keyring("Invalid AES-256-GCM key".to_string()))?;
+    let opening_key = LessSafeKey::new(unbound);
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    nonce_bytes.copy_from_slice(&blob[..NONCE_LEN]);
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+    let mut in_out = blob[NONCE_LEN..].to_vec();
+    let plaintext = opening_key
+        .open_in_place(nonce, Aad::empty(), &mut in_out)
+        .map_err(|_| AuthError::Keyring("AES-256-GCM decryption failed".to_string()))?;
+    Ok(plaintext.to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,5 +498,27 @@ mod tests {
 
         store.delete_refresh_token(uuid).unwrap();
         assert!(store.load_refresh_token(uuid).is_err());
+    }
+
+    #[test]
+    fn aes_gcm_token_roundtrip_and_tamper_rejection() {
+        let key = [0x42u8; 32];
+        let wrong_key = [0x24u8; 32];
+        let long_token = format!("M.C512_BAY.{}", "A1b2C3d4E5".repeat(220));
+
+        let encrypted = encrypt_token_with_key(&key, long_token.as_bytes()).unwrap();
+        assert!(!String::from_utf8_lossy(&encrypted).contains("M.C512_BAY"));
+
+        let decrypted = decrypt_token_with_key(&key, &encrypted).unwrap();
+        assert_eq!(String::from_utf8(decrypted).unwrap(), long_token);
+
+        assert!(decrypt_token_with_key(&wrong_key, &encrypted).is_err());
+
+        let mut tampered = encrypted.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xff;
+        assert!(decrypt_token_with_key(&key, &tampered).is_err());
+
+        assert!(decrypt_token_with_key(&key, &[0u8; 4]).is_err());
     }
 }

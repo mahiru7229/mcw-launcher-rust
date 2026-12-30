@@ -261,9 +261,17 @@ fn is_pid_alive(pid: u32) -> bool {
             ok != 0 && exit_code == STILL_ACTIVE
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        Path::new(&format!("/proc/{pid}")).exists()
+        if pid > i32::MAX as u32 {
+            return false;
+        }
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const EPERM: i32 = 1;
+        let rc = unsafe { kill(pid as i32, 0) };
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(EPERM)
     }
 }
 

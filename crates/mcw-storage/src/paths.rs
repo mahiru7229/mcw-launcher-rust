@@ -177,7 +177,16 @@ impl LauncherPaths {
                     .join("MCWLauncher");
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(home) = std::env::var_os("HOME") {
+                return PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("MCWLauncher");
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
             if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
                 return PathBuf::from(xdg).join("mcw-launcher");
