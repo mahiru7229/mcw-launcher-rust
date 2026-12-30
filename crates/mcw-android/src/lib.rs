@@ -72,6 +72,59 @@ fn opt_loader(v: &Value) -> Option<String> {
         .filter(|s| !s.eq_ignore_ascii_case("all") && !s.eq_ignore_ascii_case("vanilla"))
 }
 
+fn normalize_channel(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "beta" => "beta",
+        "alpha" => "alpha",
+        _ => "release",
+    }
+}
+
+fn curseforge_channel_name(release_type: u32) -> &'static str {
+    match release_type {
+        2 => "beta",
+        3 => "alpha",
+        _ => "release",
+    }
+}
+
+fn matches_release_channel(channel: &str, include_beta: bool, include_alpha: bool) -> bool {
+    match normalize_channel(channel) {
+        "release" => true,
+        "beta" => include_beta,
+        "alpha" => include_alpha,
+        _ => true,
+    }
+}
+
+fn split_cf_game_versions(tags: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut mc_versions = Vec::new();
+    let mut loaders = Vec::new();
+    for raw in tags {
+        let t = raw.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let low = t.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "fabric" | "quilt" | "forge" | "neoforge" | "legacyfabric" | "legacy-fabric"
+        ) {
+            if !loaders
+                .iter()
+                .any(|x: &String| x.eq_ignore_ascii_case(&low))
+            {
+                loaders.push(low);
+            }
+        } else if t.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && !mc_versions.iter().any(|x: &String| x == t)
+        {
+            mc_versions.push(t.to_string());
+        }
+    }
+    (mc_versions, loaders)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AndroidLaunchPlan {
     pub version_id: String,
@@ -462,6 +515,146 @@ impl McwAndroidCore {
                     other => Err(format!("Unsupported modpack provider '{other}'")),
                 }
             }
+            "list_modpack_versions" => {
+                let provider = req_str(&payload, "provider")?.to_ascii_lowercase();
+                let project_id = req_str(&payload, "project_id")?;
+                let game_version = opt_str(&payload, "game_version");
+                let loader = opt_loader(&payload);
+                let include_beta = payload
+                    .get("include_beta")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let include_alpha = payload
+                    .get("include_alpha")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let limit = payload
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(40)
+                    .min(50) as usize;
+                match provider.as_str() {
+                    "modrinth" => {
+                        let cache =
+                            ApiCache::shared(&self.paths.cache_root.join("modrinth.sqlite")).ok();
+                        let versions = self.rt.block_on(async {
+                            let mr = ModrinthClient::new(cache).map_err(|e| e.to_string())?;
+                            let mut list = mr
+                                .list_versions(
+                                    project_id,
+                                    loader.as_deref(),
+                                    game_version.as_deref(),
+                                )
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            if list.is_empty() && game_version.is_some() {
+                                list = mr
+                                    .list_versions(project_id, loader.as_deref(), None)
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                            }
+                            if list.is_empty() && loader.is_some() {
+                                list = mr
+                                    .list_versions(project_id, None, None)
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                            }
+                            Ok::<_, String>(list)
+                        })?;
+                        let items: Vec<Value> = versions
+                            .into_iter()
+                            .filter(|v| {
+                                v.primary_file().is_some()
+                                    && matches_release_channel(
+                                        &v.version_type,
+                                        include_beta,
+                                        include_alpha,
+                                    )
+                            })
+                            .take(limit)
+                            .map(|v| {
+                                let primary = v.primary_file().unwrap();
+                                let display = if v.name.trim().is_empty() {
+                                    v.version_number.clone()
+                                } else {
+                                    v.name.clone()
+                                };
+                                json!({
+                                    "id": v.id,
+                                    "name": display,
+                                    "version_number": v.version_number,
+                                    "channel": normalize_channel(&v.version_type),
+                                    "game_versions": v.game_versions,
+                                    "loaders": v.loaders,
+                                    "file_name": primary.filename,
+                                    "file_size": primary.size,
+                                })
+                            })
+                            .collect();
+                        Ok(Value::Array(items))
+                    }
+                    "curseforge" => {
+                        let mod_id: u64 = project_id
+                            .parse()
+                            .map_err(|_| format!("Invalid CurseForge mod_id '{project_id}'"))?;
+                        let cache =
+                            ApiCache::shared(&self.paths.cache_root.join("curseforge.sqlite")).ok();
+                        let files = self.rt.block_on(async {
+                            let cf = CurseForgeClient::from_root(&self.paths.project_root, cache)
+                                .map_err(|e| e.to_string())?;
+                            let mut list = cf
+                                .get_mod_files(mod_id, game_version.as_deref(), loader.as_deref())
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            if list.is_empty() && game_version.is_some() {
+                                list = cf
+                                    .get_mod_files(mod_id, None, loader.as_deref())
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                            }
+                            if list.is_empty() && loader.is_some() {
+                                list = cf
+                                    .get_mod_files(mod_id, None, None)
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                            }
+                            Ok::<_, String>(list)
+                        })?;
+                        let items: Vec<Value> = files
+                            .into_iter()
+                            .filter(|f| {
+                                matches_release_channel(
+                                    curseforge_channel_name(f.release_type),
+                                    include_beta,
+                                    include_alpha,
+                                )
+                            })
+                            .take(limit)
+                            .map(|f| {
+                                let (mc_versions, loaders) =
+                                    split_cf_game_versions(&f.game_versions);
+                                let display = if f.display_name.trim().is_empty() {
+                                    f.file_name.clone()
+                                } else {
+                                    f.display_name.clone()
+                                };
+                                json!({
+                                    "id": f.id.to_string(),
+                                    "name": display,
+                                    "version_number": f.file_name,
+                                    "channel": curseforge_channel_name(f.release_type),
+                                    "game_versions": mc_versions,
+                                    "loaders": loaders,
+                                    "file_name": f.file_name,
+                                    "file_size": f.file_length,
+                                })
+                            })
+                            .collect();
+                        Ok(Value::Array(items))
+                    }
+                    other => Err(format!("Unsupported modpack provider '{other}'")),
+                }
+            }
             "install_modpack" => {
                 let report =
                     self.install_modpack_from_payload(&payload, Arc::new(NoopProgressSink))?;
@@ -662,6 +855,15 @@ impl McwAndroidCore {
         let provider = req_str(payload, "provider")?.to_ascii_lowercase();
         let project_id = req_str(payload, "project_id")?;
         let slug = opt_str(payload, "slug");
+        let version_id = opt_str(payload, "version_id");
+        let include_beta = payload
+            .get("include_beta")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let include_alpha = payload
+            .get("include_alpha")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let name_override = opt_str(payload, "name");
         let game_version = opt_str(payload, "game_version");
         let loader = opt_loader(payload);
@@ -690,25 +892,40 @@ impl McwAndroidCore {
                         total: 1,
                     });
                     let mr = ModrinthClient::new(cache).map_err(|e| e.to_string())?;
-                    let mut versions = mr
-                        .list_versions(project_id, loader.as_deref(), game_version.as_deref())
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    if versions.is_empty() && game_version.is_some() {
-                        versions = mr
-                            .list_versions(project_id, loader.as_deref(), None)
+                    let version = if let Some(ref vid) = version_id {
+                        mr.get_version(vid).await.map_err(|e| e.to_string())?
+                    } else {
+                        let mut versions = mr
+                            .list_versions(project_id, loader.as_deref(), game_version.as_deref())
                             .await
                             .map_err(|e| e.to_string())?;
-                    }
-                    if versions.is_empty() && loader.is_some() {
-                        versions = mr
-                            .list_versions(project_id, None, None)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                    }
-                    let version = versions.into_iter().next().ok_or_else(|| {
-                        format!("No downloadable version found for '{project_id}'")
-                    })?;
+                        if versions.is_empty() && game_version.is_some() {
+                            versions = mr
+                                .list_versions(project_id, loader.as_deref(), None)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                        }
+                        if versions.is_empty() && loader.is_some() {
+                            versions = mr
+                                .list_versions(project_id, None, None)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                        }
+                        versions
+                            .iter()
+                            .find(|v| {
+                                matches_release_channel(
+                                    &v.version_type,
+                                    include_beta,
+                                    include_alpha,
+                                )
+                            })
+                            .cloned()
+                            .or_else(|| versions.into_iter().next())
+                            .ok_or_else(|| {
+                                format!("No downloadable version found for '{project_id}'")
+                            })?
+                    };
                     let file = version.primary_file().ok_or_else(|| {
                         format!("Modpack version '{}' has no files", version.name)
                     })?;
@@ -742,6 +959,13 @@ impl McwAndroidCore {
                 let mod_id: u64 = project_id
                     .parse()
                     .map_err(|_| format!("Invalid CurseForge mod_id '{project_id}'"))?;
+                let parsed_file_id: Option<u64> = match version_id {
+                    Some(ref vid) => Some(
+                        vid.parse()
+                            .map_err(|_| format!("Invalid CurseForge file_id '{vid}'"))?,
+                    ),
+                    None => None,
+                };
                 let cache = ApiCache::shared(&self.paths.cache_root.join("curseforge.sqlite")).ok();
                 self.rt.block_on(async {
                     progress.on_progress(ProgressEvent {
@@ -752,25 +976,47 @@ impl McwAndroidCore {
                     });
                     let cf = CurseForgeClient::from_root(&self.paths.project_root, cache)
                         .map_err(|e| e.to_string())?;
-                    let mut files = cf
-                        .get_mod_files(mod_id, game_version.as_deref(), loader.as_deref())
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    if files.is_empty() && game_version.is_some() {
-                        files = cf
-                            .get_mod_files(mod_id, None, loader.as_deref())
+                    let file = if let Some(file_id) = parsed_file_id {
+                        let batch = cf
+                            .get_files_batch(&[file_id])
                             .await
                             .map_err(|e| e.to_string())?;
-                    }
-                    if files.is_empty() && loader.is_some() {
-                        files = cf
-                            .get_mod_files(mod_id, None, None)
+                        batch
+                            .into_iter()
+                            .find(|f| f.id == file_id)
+                            .ok_or_else(|| format!("CurseForge file {file_id} not found"))?
+                    } else {
+                        let mut files = cf
+                            .get_mod_files(mod_id, game_version.as_deref(), loader.as_deref())
                             .await
                             .map_err(|e| e.to_string())?;
-                    }
-                    let file = files.into_iter().next().ok_or_else(|| {
-                        format!("No downloadable file found for modpack {mod_id}")
-                    })?;
+                        if files.is_empty() && game_version.is_some() {
+                            files = cf
+                                .get_mod_files(mod_id, None, loader.as_deref())
+                                .await
+                                .map_err(|e| e.to_string())?;
+                        }
+                        if files.is_empty() && loader.is_some() {
+                            files = cf
+                                .get_mod_files(mod_id, None, None)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                        }
+                        files
+                            .iter()
+                            .find(|f| {
+                                matches_release_channel(
+                                    curseforge_channel_name(f.release_type),
+                                    include_beta,
+                                    include_alpha,
+                                )
+                            })
+                            .cloned()
+                            .or_else(|| files.into_iter().next())
+                            .ok_or_else(|| {
+                                format!("No downloadable file found for modpack {mod_id}")
+                            })?
+                    };
                     let url = file
                         .require_download_url(slug.as_deref())
                         .map_err(|e| e.to_string())?;
@@ -1479,5 +1725,66 @@ mod tests {
         let cleared = parse(&core.dispatch("set_curseforge_api_key", r#"{"api_key":""}"#));
         assert_eq!(cleared["ok"], true);
         assert_eq!(cleared["data"]["has_custom"], false);
+    }
+
+    #[test]
+    fn filters_modpack_channels_and_validates_version_picker_args() {
+        assert_eq!(normalize_channel("Release"), "release");
+        assert_eq!(normalize_channel("BETA"), "beta");
+        assert_eq!(normalize_channel("alpha"), "alpha");
+        assert_eq!(normalize_channel("unknown"), "release");
+
+        assert_eq!(curseforge_channel_name(1), "release");
+        assert_eq!(curseforge_channel_name(2), "beta");
+        assert_eq!(curseforge_channel_name(3), "alpha");
+
+        assert!(matches_release_channel("release", false, false));
+        assert!(!matches_release_channel("beta", false, false));
+        assert!(matches_release_channel("beta", true, false));
+        assert!(!matches_release_channel("alpha", true, false));
+        assert!(matches_release_channel("alpha", false, true));
+
+        let (mcs, loaders) = split_cf_game_versions(&[
+            "1.21.1".to_string(),
+            "Fabric".to_string(),
+            "Client".to_string(),
+            "1.21.1".to_string(),
+            "Quilt".to_string(),
+        ]);
+        assert_eq!(mcs, vec!["1.21.1"]);
+        assert_eq!(loaders, vec!["fabric", "quilt"]);
+
+        let dir = tempdir().unwrap();
+        let core = McwAndroidCore::new(dir.path().to_path_buf()).unwrap();
+
+        let bad_provider = parse(&core.dispatch(
+            "list_modpack_versions",
+            r#"{"provider":"ftb","project_id":"123"}"#,
+        ));
+        assert_eq!(bad_provider["ok"], false);
+        assert!(bad_provider["error"]
+            .as_str()
+            .unwrap()
+            .contains("Unsupported modpack provider"));
+
+        let bad_cf_mod = parse(&core.dispatch(
+            "list_modpack_versions",
+            r#"{"provider":"curseforge","project_id":"not-num"}"#,
+        ));
+        assert_eq!(bad_cf_mod["ok"], false);
+        assert!(bad_cf_mod["error"]
+            .as_str()
+            .unwrap()
+            .contains("Invalid CurseForge mod_id"));
+
+        let bad_cf_file = parse(&core.dispatch(
+            "install_modpack",
+            r#"{"provider":"curseforge","project_id":"12345","version_id":"bad-file"}"#,
+        ));
+        assert_eq!(bad_cf_file["ok"], false);
+        assert!(bad_cf_file["error"]
+            .as_str()
+            .unwrap()
+            .contains("Invalid CurseForge file_id"));
     }
 }

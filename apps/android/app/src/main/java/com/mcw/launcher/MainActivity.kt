@@ -9,6 +9,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -33,6 +34,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -275,6 +277,13 @@ private fun formatDownloads(count: Long): String = when {
     else -> count.toString()
 }
 
+private fun formatBytes(bytes: Long): String = when {
+    bytes >= 1024L * 1024L -> "${"%.1f".format(bytes / (1024.0 * 1024.0))} MB"
+    bytes >= 1024L -> "${"%.0f".format(bytes / 1024.0)} KB"
+    bytes > 0L -> "$bytes B"
+    else -> ""
+}
+
 @Composable
 private fun InstancesTab(
     dataRoot: String,
@@ -294,6 +303,7 @@ private fun InstancesTab(
     var mpResults by remember { mutableStateOf(emptyList<JSONObject>()) }
     var mpSearching by remember { mutableStateOf(false) }
     var mpInstallingId by remember { mutableStateOf<String?>(null) }
+    var versionPickerPack by remember { mutableStateOf<JSONObject?>(null) }
     var manualDownloadsDialog by remember { mutableStateOf<Pair<String, List<JSONObject>>?>(null) }
     var busyId by remember { mutableStateOf<String?>(null) }
     var progressMsg by remember { mutableStateOf("") }
@@ -321,6 +331,52 @@ private fun InstancesTab(
 
     LaunchedEffect(showModpacks, mpProvider, mpLoader) {
         if (showModpacks) searchModpacks()
+    }
+
+    fun startModpackInstall(item: JSONObject, versionId: String?, customName: String?) {
+        val pid = item.optString("id")
+        val prov = item.optString("provider", mpProvider)
+        val slug = item.optString("slug")
+        val title = item.optString("title", pid)
+        mpInstallingId = pid
+        progressMsg = "Starting $title..."
+        progressFrac = 0f
+        scope.launch {
+            val payload = JSONObject()
+                .put("provider", prov)
+                .put("project_id", pid)
+                .put("slug", slug)
+                .put("loader", mpLoader)
+            if (!versionId.isNullOrBlank()) payload.put("version_id", versionId)
+            if (!customName.isNullOrBlank()) payload.put("name", customName)
+            McwNative.installModpackAsync(payload) { _, msg, cur, tot ->
+                progressMsg = msg
+                progressFrac = if (tot > 0) (cur.toFloat() / tot).coerceIn(0f, 1f) else 0f
+            }.onSuccess { data ->
+                val rep = data as? JSONObject
+                val instId = rep?.optString("instance_id").orEmpty()
+                val mcVer = rep?.optString("game_version").orEmpty()
+                val loaderName = rep?.optJSONObject("loader")?.optString("name", "vanilla") ?: "vanilla"
+                val dlCount = rep?.optInt("downloaded_files", 0) ?: 0
+                val manuals = rep?.optJSONArray("manual_downloads")?.toObjectList().orEmpty()
+                onRefresh()
+                if (instId.isNotBlank()) onSelectInstance(instId)
+                showModpacks = false
+                val supported = setOf("vanilla", "fabric", "quilt", "legacyfabric", "legacy-fabric", "legacy_fabric")
+                val note = if (loaderName.lowercase() !in supported) {
+                    " (Android Alpha launches Vanilla/Fabric/Quilt/Legacy Fabric)"
+                } else {
+                    ""
+                }
+                onStatus("Installed $instId (MC $mcVer • $loaderName, $dlCount files). Tap Download then Play.$note")
+                if (manuals.isNotEmpty()) {
+                    manualDownloadsDialog = instId to manuals
+                }
+            }.onFailure {
+                onStatus("Modpack install failed: ${it.message}")
+            }
+            mpInstallingId = null
+        }
     }
 
     Row(
@@ -418,45 +474,7 @@ private fun InstancesTab(
                         }
                         Button(
                             enabled = mpInstallingId == null,
-                            onClick = {
-                                mpInstallingId = pid
-                                progressMsg = "Starting $title..."
-                                progressFrac = 0f
-                                scope.launch {
-                                    val payload = JSONObject()
-                                        .put("provider", prov)
-                                        .put("project_id", pid)
-                                        .put("slug", slug)
-                                        .put("loader", mpLoader)
-                                    McwNative.installModpackAsync(payload) { _, msg, cur, tot ->
-                                        progressMsg = msg
-                                        progressFrac = if (tot > 0) (cur.toFloat() / tot).coerceIn(0f, 1f) else 0f
-                                    }.onSuccess { data ->
-                                        val rep = data as? JSONObject
-                                        val instId = rep?.optString("instance_id").orEmpty()
-                                        val mcVer = rep?.optString("game_version").orEmpty()
-                                        val loaderName = rep?.optJSONObject("loader")?.optString("name", "vanilla") ?: "vanilla"
-                                        val dlCount = rep?.optInt("downloaded_files", 0) ?: 0
-                                        val manuals = rep?.optJSONArray("manual_downloads")?.toObjectList().orEmpty()
-                                        onRefresh()
-                                        if (instId.isNotBlank()) onSelectInstance(instId)
-                                        showModpacks = false
-                                        val supported = setOf("vanilla", "fabric", "quilt", "legacyfabric", "legacy-fabric", "legacy_fabric")
-                                        val note = if (loaderName.lowercase() !in supported) {
-                                            " (Alpha 1 launches Vanilla/Fabric/Quilt/Legacy Fabric)"
-                                        } else {
-                                            ""
-                                        }
-                                        onStatus("Installed $instId (MC $mcVer • $loaderName, $dlCount files). Tap Download then Play.$note")
-                                        if (manuals.isNotEmpty()) {
-                                            manualDownloadsDialog = instId to manuals
-                                        }
-                                    }.onFailure {
-                                        onStatus("Modpack install failed: ${it.message}")
-                                    }
-                                    mpInstallingId = null
-                                }
-                            },
+                            onClick = { versionPickerPack = item },
                         ) { Text("Install") }
                     }
                 }
@@ -575,6 +593,197 @@ private fun InstancesTab(
             }
         }
     }
+    }
+
+    versionPickerPack?.let { pack ->
+        var customName by remember(pack) { mutableStateOf("") }
+        var showRelease by remember(pack) { mutableStateOf(true) }
+        var showBeta by remember(pack) { mutableStateOf(false) }
+        var showAlpha by remember(pack) { mutableStateOf(false) }
+        var allVersions by remember(pack) { mutableStateOf(emptyList<JSONObject>()) }
+        var loadingVersions by remember(pack) { mutableStateOf(true) }
+        var loadError by remember(pack) { mutableStateOf<String?>(null) }
+        var selectedVersionId by remember(pack) { mutableStateOf<String?>(null) }
+
+        LaunchedEffect(pack) {
+            loadingVersions = true
+            loadError = null
+            val payload = JSONObject()
+                .put("provider", pack.optString("provider", mpProvider))
+                .put("project_id", pack.optString("id"))
+                .put("loader", mpLoader)
+                .put("include_beta", true)
+                .put("include_alpha", true)
+                .put("limit", 50)
+            McwNative.callAsync("list_modpack_versions", payload)
+                .onSuccess { data ->
+                    allVersions = (data as? JSONArray)?.toObjectList().orEmpty()
+                }
+                .onFailure {
+                    loadError = it.message ?: "Failed to load versions"
+                }
+            loadingVersions = false
+        }
+
+        val visibleVersions = remember(allVersions, showRelease, showBeta, showAlpha) {
+            allVersions.filter { v ->
+                when (v.optString("channel", "release")) {
+                    "beta" -> showBeta
+                    "alpha" -> showAlpha
+                    else -> showRelease
+                }
+            }
+        }
+        val betaCount = remember(allVersions) { allVersions.count { it.optString("channel") == "beta" } }
+        val alphaCount = remember(allVersions) { allVersions.count { it.optString("channel") == "alpha" } }
+
+        LaunchedEffect(visibleVersions) {
+            if (visibleVersions.none { it.optString("id") == selectedVersionId }) {
+                selectedVersionId = visibleVersions.firstOrNull()?.optString("id")
+            }
+        }
+
+        AlertDialog(
+            onDismissRequest = { versionPickerPack = null },
+            title = {
+                Text(
+                    "Install: ${pack.optString("title")}",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = customName,
+                        onValueChange = { customName = it },
+                        label = { Text("Instance name (optional)") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilterChip(
+                            selected = showRelease,
+                            onClick = { showRelease = !showRelease },
+                            label = { Text("Release") },
+                        )
+                        FilterChip(
+                            selected = showBeta,
+                            onClick = { showBeta = !showBeta },
+                            label = { Text("Beta") },
+                        )
+                        FilterChip(
+                            selected = showAlpha,
+                            onClick = { showAlpha = !showAlpha },
+                            label = { Text("Alpha") },
+                        )
+                    }
+                    when {
+                        loadingVersions -> LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        loadError != null -> Text(
+                            loadError.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFFEF4444),
+                        )
+                        visibleVersions.isEmpty() -> Text(
+                            "No versions in selected channels ($betaCount beta, $alphaCount alpha available)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFF9CA3AF),
+                        )
+                        else -> Column(
+                            modifier = Modifier
+                                .height(240.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            visibleVersions.forEach { v ->
+                                val vid = v.optString("id")
+                                val channel = v.optString("channel", "release")
+                                val channelColor = when (channel) {
+                                    "beta" -> Color(0xFFF59E0B)
+                                    "alpha" -> Color(0xFFEF4444)
+                                    else -> Color(0xFF10B981)
+                                }
+                                val mcVers = v.optJSONArray("game_versions")
+                                    ?.let { arr -> (0 until arr.length()).map { arr.optString(it) } }
+                                    .orEmpty()
+                                    .take(3)
+                                    .joinToString(", ")
+                                val loaders = v.optJSONArray("loaders")
+                                    ?.let { arr -> (0 until arr.length()).map { arr.optString(it) } }
+                                    .orEmpty()
+                                    .joinToString(", ")
+                                val sizeStr = formatBytes(v.optLong("file_size", 0L))
+                                val meta = listOf(mcVers, loaders, sizeStr)
+                                    .filter { it.isNotBlank() }
+                                    .joinToString(" • ")
+                                val selected = vid == selectedVersionId
+                                Card(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { selectedVersionId = vid },
+                                    colors = CardDefaults.cardColors(
+                                        containerColor = if (selected) {
+                                            MaterialTheme.colorScheme.primaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.surfaceVariant
+                                        },
+                                    ),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(
+                                                v.optString("name", vid),
+                                                fontWeight = FontWeight.SemiBold,
+                                                fontSize = 13.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f).padding(end = 6.dp),
+                                            )
+                                            Text(
+                                                channel.uppercase(),
+                                                color = channelColor,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                            )
+                                        }
+                                        if (meta.isNotBlank()) {
+                                            Text(
+                                                meta,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = selectedVersionId != null && mpInstallingId == null,
+                    onClick = {
+                        val target = selectedVersionId
+                        val name = customName.trim().ifBlank { null }
+                        versionPickerPack = null
+                        startModpackInstall(pack, target, name)
+                    },
+                ) { Text("Install") }
+            },
+            dismissButton = {
+                TextButton(onClick = { versionPickerPack = null }) { Text("Cancel") }
+            },
+        )
     }
 
     manualDownloadsDialog?.let { (instId, items) ->
