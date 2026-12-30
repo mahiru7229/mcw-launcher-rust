@@ -883,6 +883,7 @@ pub(crate) fn create_desktop_shortcut_with_target(
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::fs::PermissionsExt;
+        let _ = icon_path;
         let desktop_dir = std::env::var_os("HOME")
             .map(|h| std::path::PathBuf::from(h).join("Desktop"))
             .ok_or_else(|| "Could not determine Desktop folder.".to_string())?;
