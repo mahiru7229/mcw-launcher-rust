@@ -9,6 +9,16 @@ on:
         description: "Existing GitHub Release tag to build and attach assets to (e.g. v0.13.2-beta.1)"
         required: true
         type: string
+      targets:
+        description: "Which platforms to build (all, android, desktop, macos)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - android
+          - desktop
+          - macos
 
 permissions:
   contents: write
@@ -26,6 +36,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
+      targets: ${{ steps.resolve.outputs.targets }}
+      is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
 
     steps:
       - name: Resolve and verify created GitHub Release
@@ -34,11 +46,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT_TAG: ${{ github.event.release.tag_name }}
           INPUT_TAG: ${{ inputs.tag }}
+          INPUT_TARGETS: ${{ inputs.targets }}
         shell: bash
         run: |
           set -euo pipefail
           TAG="${EVENT_TAG:-$INPUT_TAG}"
           TAG="$(echo "$TAG" | xargs)"
+          TARGETS="${INPUT_TARGETS:-all}"
           if [[ -z "$TAG" ]]; then
             echo "::error::Release tag is required."
             exit 1
@@ -62,7 +76,14 @@ jobs:
             echo "::warning::Stable tag '$TAG' is marked as pre-release on GitHub."
           fi
 
+          IS_TAG_PRERELEASE="false"
+          if [[ "$TAG" == *-* ]]; then
+            IS_TAG_PRERELEASE="true"
+          fi
+
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "targets=$TARGETS" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_TAG_PRERELEASE" >> "$GITHUB_OUTPUT"
 
       - name: Checkout release tag
         uses: actions/checkout@v4
@@ -86,6 +107,7 @@ jobs:
   build:
     name: Build Release (${{ matrix.target_name }})
     needs: release-gate
+    if: ${{ needs.release-gate.outputs.targets == 'all' || needs.release-gate.outputs.targets == 'desktop' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -98,14 +120,6 @@ jobs:
           - os: ubuntu-latest
             target_name: linux-x64
             rust_target: ""
-            ext: ""
-          - os: macos-latest
-            target_name: macos-arm64
-            rust_target: aarch64-apple-darwin
-            ext: ""
-          - os: macos-latest
-            target_name: macos-x64
-            rust_target: x86_64-apple-darwin
             ext: ""
 
     steps:
@@ -179,30 +193,82 @@ jobs:
           (cd dist && sha256sum mcw-launcher-linux-x64.tar.gz > mcw-launcher-linux-x64.tar.gz.sha256)
           ls -lh target/release/mcw-desktop dist/mcw-launcher-linux-x64.tar.gz
 
-      - name: Package macOS release archive
-        if: runner.os == 'macOS'
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mcw-launcher-${{ matrix.target_name }}
+          path: |
+            dist/mcw-launcher-*.zip
+            dist/mcw-launcher-*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+  build-macos:
+    name: Build Release (macos-arm64 & macos-x64)
+    needs: release-gate
+    if: ${{ needs.release-gate.outputs.targets == 'all' || needs.release-gate.outputs.targets == 'desktop' || needs.release-gate.outputs.targets == 'macos' }}
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release-gate.outputs.tag }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build and package macOS release archives
         env:
+          CURSEFORGE_API_KEY: ${{ secrets.CURSEFORGE_API_KEY }}
           RELEASE_TAG: ${{ needs.release-gate.outputs.tag }}
-          TARGET_NAME: ${{ matrix.target_name }}
-          RUST_TARGET: ${{ matrix.rust_target }}
         shell: bash
         run: |
           set -euo pipefail
-          BIN_DIR="target/release"
-          if [[ -n "$RUST_TARGET" ]]; then
-            BIN_DIR="target/$RUST_TARGET/release"
-          fi
           VERSION="${RELEASE_TAG#v}"
-          STAGE="dist/mcw-launcher-$TARGET_NAME"
-          APP="$STAGE/MCW Launcher.app"
-          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          mkdir -p dist
 
-          cp "$BIN_DIR/mcw-desktop" "$APP/Contents/MacOS/mcw-launcher"
-          cp "$BIN_DIR/mcw-updater" "$APP/Contents/MacOS/mcw-updater"
-          cp "$BIN_DIR/mcw-cli" "$APP/Contents/MacOS/mcw-cli"
-          chmod +x "$APP/Contents/MacOS/mcw-launcher" "$APP/Contents/MacOS/mcw-updater" "$APP/Contents/MacOS/mcw-cli"
+          ICON_ICNS=""
+          ICON_TMP=""
+          if [[ -f "assets/icons/mcw_launcher.png" ]] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
+            ICON_TMP="$(mktemp -d)"
+            ICONSET="$ICON_TMP/AppIcon.iconset"
+            mkdir -p "$ICONSET"
+            for sz in 16 32 128 256 512; do
+              sips -z "$sz" "$sz" "assets/icons/mcw_launcher.png" --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null 2>&1 || true
+              sz2=$((sz * 2))
+              sips -z "$sz2" "$sz2" "assets/icons/mcw_launcher.png" --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null 2>&1 || true
+            done
+            if iconutil -c icns "$ICONSET" -o "$ICON_TMP/AppIcon.icns"; then
+              ICON_ICNS="$ICON_TMP/AppIcon.icns"
+            fi
+          fi
+          trap 'if [[ -n "$ICON_TMP" ]]; then rm -rf "$ICON_TMP"; fi' EXIT
 
-          cat > "$APP/Contents/Info.plist" <<EOF
+          for ENTRY in "macos-arm64:aarch64-apple-darwin" "macos-x64:x86_64-apple-darwin"; do
+            TARGET_NAME="${ENTRY%%:*}"
+            RUST_TARGET="${ENTRY##*:}"
+            echo "=== Building $TARGET_NAME ($RUST_TARGET) ==="
+            cargo build --release --target "$RUST_TARGET" -p mcw-desktop -p mcw-cli -p mcw-updater-app
+
+            BIN_DIR="target/$RUST_TARGET/release"
+            STAGE="dist/mcw-launcher-$TARGET_NAME"
+            APP="$STAGE/MCW Launcher.app"
+            rm -rf "$STAGE"
+            mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+
+            cp "$BIN_DIR/mcw-desktop" "$APP/Contents/MacOS/mcw-launcher"
+            cp "$BIN_DIR/mcw-updater" "$APP/Contents/MacOS/mcw-updater"
+            cp "$BIN_DIR/mcw-cli" "$APP/Contents/MacOS/mcw-cli"
+            chmod +x "$APP/Contents/MacOS/mcw-launcher" "$APP/Contents/MacOS/mcw-updater" "$APP/Contents/MacOS/mcw-cli"
+
+            cat > "$APP/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -229,42 +295,34 @@ jobs:
           </plist>
           EOF
 
-          if [[ -f "assets/icons/mcw_launcher.png" ]] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
-            ICONSET="$(mktemp -d)/AppIcon.iconset"
-            mkdir -p "$ICONSET"
-            for sz in 16 32 128 256 512; do
-              sips -z "$sz" "$sz" "assets/icons/mcw_launcher.png" --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null 2>&1 || true
-              sz2=$((sz * 2))
-              sips -z "$sz2" "$sz2" "assets/icons/mcw_launcher.png" --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null 2>&1 || true
-            done
-            iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns" || true
-            rm -rf "$(dirname "$ICONSET")"
-          fi
+            if [[ -n "$ICON_ICNS" ]]; then
+              cp "$ICON_ICNS" "$APP/Contents/Resources/AppIcon.icns"
+            fi
 
-          cp .env.example CHANGELOG.md README.md LICENSE "$STAGE/"
-          if [ -d "themes" ]; then
-            cp -r themes "$STAGE/themes"
-            cp -r themes "$APP/Contents/Resources/themes"
-          fi
+            cp .env.example CHANGELOG.md README.md LICENSE "$STAGE/"
+            if [ -d "themes" ]; then
+              cp -r themes "$STAGE/themes"
+              cp -r themes "$APP/Contents/Resources/themes"
+            fi
 
-          tar -C dist -czf "dist/mcw-launcher-$TARGET_NAME.tar.gz" "mcw-launcher-$TARGET_NAME"
-          (cd dist && shasum -a 256 "mcw-launcher-$TARGET_NAME.tar.gz" > "mcw-launcher-$TARGET_NAME.tar.gz.sha256")
-          ls -lh "$BIN_DIR/mcw-desktop" "dist/mcw-launcher-$TARGET_NAME.tar.gz"
+            tar -C dist -czf "dist/mcw-launcher-$TARGET_NAME.tar.gz" "mcw-launcher-$TARGET_NAME"
+            (cd dist && shasum -a 256 "mcw-launcher-$TARGET_NAME.tar.gz" > "mcw-launcher-$TARGET_NAME.tar.gz.sha256")
+            ls -lh "$BIN_DIR/mcw-desktop" "dist/mcw-launcher-$TARGET_NAME.tar.gz"
+          done
 
-      - name: Upload build artifacts
+      - name: Upload macOS build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: mcw-launcher-${{ matrix.target_name }}
+          name: mcw-launcher-macos
           path: |
-            dist/mcw-launcher-*.zip
-            dist/mcw-launcher-*.tar.gz
-            dist/*.sha256
+            dist/mcw-launcher-macos-*.tar.gz
+            dist/mcw-launcher-macos-*.tar.gz.sha256
           if-no-files-found: error
 
   sign-windows:
     name: Authenticode Sign Windows Binaries (SignPath)
     needs: [release-gate, build]
-    if: vars.SIGNPATH_ENABLED == 'true'
+    if: ${{ vars.SIGNPATH_ENABLED == 'true' && needs.build.result == 'success' }}
     runs-on: windows-latest
     steps:
       - name: Download unsigned Windows artifact
@@ -324,6 +382,7 @@ jobs:
   build-android:
     name: Build Release (android-arm64-v8a)
     needs: release-gate
+    if: ${{ needs.release-gate.outputs.targets == 'all' || needs.release-gate.outputs.targets == 'android' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout release tag
@@ -444,7 +503,16 @@ jobs:
             cp apps/android/app/build/outputs/apk/debug/app-debug.apk dist/mcw-launcher-android-arm64-v8a.apk
           fi
           (cd dist && sha256sum mcw-launcher-android-arm64-v8a.apk > mcw-launcher-android-arm64-v8a.apk.sha256)
-          ls -lh dist/mcw-launcher-android-arm64-v8a.apk
+          python3 -c '
+          import zipfile
+          with zipfile.ZipFile("dist/mcw-launcher-android-arm64-v8a.zip", "w", zipfile.ZIP_DEFLATED) as zf:
+              zf.write("dist/mcw-launcher-android-arm64-v8a.apk", "mcw-launcher-android-arm64-v8a.apk")
+              zf.write("dist/mcw-launcher-android-arm64-v8a.apk.sha256", "mcw-launcher-android-arm64-v8a.apk.sha256")
+              zf.write("CHANGELOG.md", "CHANGELOG.md")
+              zf.write("LICENSE", "LICENSE")
+          '
+          (cd dist && sha256sum mcw-launcher-android-arm64-v8a.zip > mcw-launcher-android-arm64-v8a.zip.sha256)
+          ls -lh dist/mcw-launcher-android-arm64-v8a.apk dist/mcw-launcher-android-arm64-v8a.zip
 
       - name: Upload Android release artifact
         if: steps.has-android.outputs.exists == 'true'
@@ -454,12 +522,14 @@ jobs:
           path: |
             dist/mcw-launcher-android-arm64-v8a.apk
             dist/mcw-launcher-android-arm64-v8a.apk.sha256
+            dist/mcw-launcher-android-arm64-v8a.zip
+            dist/mcw-launcher-android-arm64-v8a.zip.sha256
           if-no-files-found: error
 
   publish-assets:
     name: Upload Assets to GitHub Release
-    needs: [release-gate, build, sign-windows, build-android]
-    if: ${{ !cancelled() && (needs.sign-windows.result == 'success' || needs.sign-windows.result == 'skipped') && (needs.build-android.result == 'success' || needs.build-android.result == 'skipped') }}
+    needs: [release-gate, build, build-macos, sign-windows, build-android]
+    if: ${{ needs.release-gate.result == 'success' && !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
@@ -481,33 +551,105 @@ jobs:
           ls -lh
 
       - name: Verify archives and combine SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.release-gate.outputs.tag }}
+          TARGETS: ${{ needs.release-gate.outputs.targets }}
         shell: bash
         run: |
           set -euo pipefail
           cd release-assets
-          test -f mcw-launcher-windows-x64.zip
-          test -f mcw-launcher-linux-x64.tar.gz
-          test -f mcw-launcher-macos-arm64.tar.gz
-          test -f mcw-launcher-macos-x64.tar.gz
-          sha256sum --check ./*.sha256
-          cat *.sha256 > SHA256SUMS.txt
+          shopt -s nullglob
+          SHA_FILES=(*.sha256)
+          if (( ${#SHA_FILES[@]} == 0 )); then
+            echo "::error::No release artifacts with .sha256 checksums were produced."
+            exit 1
+          fi
+          sha256sum --check "${SHA_FILES[@]}"
+
+          EXISTING_SUMS=""
+          if [[ "$TARGETS" != "all" ]]; then
+            TMP_DIR="$(mktemp -d)"
+            if gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "SHA256SUMS.txt" --dir "$TMP_DIR" 2>/dev/null; then
+              EXISTING_SUMS="$TMP_DIR/SHA256SUMS.txt"
+            fi
+          fi
+
+          python3 - "$EXISTING_SUMS" "${SHA_FILES[@]}" <<'PY'
+          import pathlib, sys
+          existing = sys.argv[1]
+          sha_files = sys.argv[2:]
+          entries = {}
+          if existing and pathlib.Path(existing).is_file():
+              for line in pathlib.Path(existing).read_text(encoding="utf-8").splitlines():
+                  parts = line.strip().split(None, 1)
+                  if len(parts) == 2:
+                      entries[parts[1].lstrip("*")] = f"{parts[0]}  {parts[1].lstrip('*')}"
+          for sf in sha_files:
+              for line in pathlib.Path(sf).read_text(encoding="utf-8").splitlines():
+                  parts = line.strip().split(None, 1)
+                  if len(parts) == 2:
+                      entries[parts[1].lstrip("*")] = f"{parts[0]}  {parts[1].lstrip('*')}"
+          pathlib.Path("SHA256SUMS.txt").write_text("\n".join(entries[k] for k in sorted(entries)) + "\n", encoding="utf-8")
+          PY
           rm -f *.sha256
           ls -lh
 
       - name: Upload assets to existing GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.release-gate.outputs.tag }}
+          TARGETS: ${{ needs.release-gate.outputs.targets }}
+          IS_PRERELEASE: ${{ needs.release-gate.outputs.is_prerelease }}
         shell: bash
         run: |
           set -euo pipefail
-          ASSETS=(
-            release-assets/mcw-launcher-windows-x64.zip
-            release-assets/mcw-launcher-linux-x64.tar.gz
-            release-assets/mcw-launcher-macos-arm64.tar.gz
-            release-assets/mcw-launcher-macos-x64.tar.gz
-            release-assets/SHA256SUMS.txt
+          CANDIDATES=(
+            mcw-launcher-windows-x64.zip
+            mcw-launcher-linux-x64.tar.gz
+            mcw-launcher-macos-arm64.tar.gz
+            mcw-launcher-macos-x64.tar.gz
+            mcw-launcher-android-arm64-v8a.apk
+            mcw-launcher-android-arm64-v8a.zip
+            SHA256SUMS.txt
           )
-          if [[ -f release-assets/mcw-launcher-android-arm64-v8a.apk ]]; then
-            ASSETS+=(release-assets/mcw-launcher-android-arm64-v8a.apk)
+          ASSETS=()
+          for f in "${CANDIDATES[@]}"; do
+            if [[ -f "release-assets/$f" ]]; then
+              ASSETS+=("release-assets/$f")
+            fi
+          done
+          if (( ${#ASSETS[@]} == 0 )); then
+            echo "::error::No release assets found to upload."
+            exit 1
           fi
-          gh release upload "${{ needs.release-gate.outputs.tag }}" "${ASSETS[@]}" --repo "${{ github.repository }}" --clobber
+          gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+
+          case "$TARGETS" in
+            android)
+              EXPECTED=(mcw-launcher-android-arm64-v8a.apk mcw-launcher-android-arm64-v8a.zip)
+              ;;
+            macos)
+              EXPECTED=(mcw-launcher-macos-arm64.tar.gz mcw-launcher-macos-x64.tar.gz)
+              ;;
+            desktop)
+              EXPECTED=(mcw-launcher-windows-x64.zip mcw-launcher-linux-x64.tar.gz mcw-launcher-macos-arm64.tar.gz mcw-launcher-macos-x64.tar.gz)
+              ;;
+            *)
+              EXPECTED=(mcw-launcher-windows-x64.zip mcw-launcher-linux-x64.tar.gz mcw-launcher-macos-arm64.tar.gz mcw-launcher-macos-x64.tar.gz mcw-launcher-android-arm64-v8a.apk mcw-launcher-android-arm64-v8a.zip)
+              ;;
+          esac
+          for f in "${EXPECTED[@]}"; do
+            if [[ ! -f "release-assets/$f" ]]; then
+              echo "::warning::Missing expected release asset: $f"
+            fi
+          done
+
+          if [[ "$IS_PRERELEASE" != "true" && "$TARGETS" == "all" ]]; then
+            for f in mcw-launcher-windows-x64.zip mcw-launcher-linux-x64.tar.gz mcw-launcher-macos-arm64.tar.gz mcw-launcher-macos-x64.tar.gz; do
+              if [[ ! -f "release-assets/$f" ]]; then
+                echo "::error::Stable release is missing required desktop asset: $f"
+                exit 1
+              fi
+            done
+          fi
