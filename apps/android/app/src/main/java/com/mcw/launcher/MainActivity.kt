@@ -3,8 +3,11 @@ package com.mcw.launcher
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -15,6 +18,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Extension
@@ -48,12 +53,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.mcw.launcher.core.McwNative
+import com.mcw.launcher.game.GameActivity
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -151,6 +162,7 @@ private fun McwAndroidApp(dataRoot: String) {
             if (!ready) return@Column
             when (tab) {
                 Tab.Instances -> InstancesTab(
+                    dataRoot = dataRoot,
                     instances = instances,
                     onStatus = { status = it },
                     onRefresh = { scope.launch { refreshCore() } },
@@ -170,7 +182,10 @@ private fun McwAndroidApp(dataRoot: String) {
                     onStatus = { status = it },
                     onRefresh = { scope.launch { refreshCore() } },
                 )
-                Tab.Runtime -> RuntimeTab(systemInfo)
+                Tab.Runtime -> RuntimeTab(
+                    systemInfo = systemInfo,
+                    onStatus = { status = it },
+                )
             }
         }
     }
@@ -178,17 +193,20 @@ private fun McwAndroidApp(dataRoot: String) {
 
 @Composable
 private fun InstancesTab(
+    dataRoot: String,
     instances: List<JSONObject>,
     onStatus: (String) -> Unit,
     onRefresh: () -> Unit,
     onSelectForMods: (String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     var showCreate by remember { mutableStateOf(false) }
     var busyId by remember { mutableStateOf<String?>(null) }
     var progressMsg by remember { mutableStateOf("") }
     var progressFrac by remember { mutableStateOf(0f) }
     var planDialog by remember { mutableStateOf<JSONObject?>(null) }
+    var logDialog by remember { mutableStateOf<Pair<String, String>?>(null) }
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -215,8 +233,34 @@ private fun InstancesTab(
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(inst.optString("name", id), fontWeight = FontWeight.SemiBold)
                     Text("$version • $loader", style = MaterialTheme.typography.bodySmall)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Button(
+                            enabled = busyId == null,
+                            onClick = {
+                                scope.launch {
+                                    McwNative.callAsync("get_launch_plan", JSONObject().put("instance_id", id))
+                                        .onSuccess { data ->
+                                            val plan = data as? JSONObject
+                                            if (plan == null) {
+                                                onStatus("Tap Download first to prepare $id")
+                                            } else if (plan.optString("libjli_path").isBlank()) {
+                                                onStatus("Install an Android JRE in Runtime tab, then re-run Download")
+                                            } else {
+                                                if (!plan.optBoolean("android_runtime_ready", false)) {
+                                                    onStatus("Alpha launch: missing renderer or LWJGL pack")
+                                                }
+                                                val logPath = File(dataRoot, "instances/$id/logs/android-latest.log").absolutePath
+                                                val intent = Intent(context, GameActivity::class.java)
+                                                    .putExtra(GameActivity.EXTRA_PLAN_JSON, plan.toString())
+                                                    .putExtra(GameActivity.EXTRA_LOG_PATH, logPath)
+                                                context.startActivity(intent)
+                                            }
+                                        }
+                                        .onFailure { onStatus(it.message ?: "Failed") }
+                                }
+                            },
+                        ) { Text("Play") }
+                        OutlinedButton(
                             enabled = busyId == null,
                             onClick = {
                                 busyId = id
@@ -234,7 +278,9 @@ private fun InstancesTab(
                                 }
                             },
                         ) { Text("Download") }
-                        OutlinedButton(onClick = {
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TextButton(onClick = {
                             scope.launch {
                                 McwNative.callAsync("get_launch_plan", JSONObject().put("instance_id", id))
                                     .onSuccess { data ->
@@ -245,6 +291,16 @@ private fun InstancesTab(
                                     .onFailure { onStatus(it.message ?: "Failed") }
                             }
                         }) { Text("Plan") }
+                        TextButton(onClick = {
+                            scope.launch {
+                                McwNative.callAsync("read_instance_log", JSONObject().put("instance_id", id))
+                                    .onSuccess { data ->
+                                        val text = (data as? JSONObject)?.optString("text").orEmpty()
+                                        logDialog = id to text.ifBlank { "(no game log yet)" }
+                                    }
+                                    .onFailure { onStatus(it.message ?: "Log read failed") }
+                            }
+                        }) { Text("Logs") }
                         TextButton(onClick = { onSelectForMods(id) }) { Text("Mods") }
                         TextButton(onClick = {
                             scope.launch {
@@ -337,12 +393,30 @@ private fun InstancesTab(
                 Text(
                     "Main class: ${plan.optString("main_class")}\n" +
                         "Java required: ${plan.optInt("required_java_major")}\n" +
+                        "JRE: ${plan.optString("libjli_path").ifBlank { "missing" }}\n" +
+                        "Renderer: ${plan.optString("renderer_lib").ifBlank { "missing" }}\n" +
+                        "LWJGL ready: ${plan.optBoolean("lwjgl_ready")}\n" +
                         "Classpath entries: $cpCount\n" +
-                        "Android runtime ready: ${plan.optBoolean("android_runtime_ready")}\n\n" +
-                        "Launching Minecraft on-device arrives in Phase 2 (Android JRE + LWJGL + GLES renderer).",
+                        "Runtime ready: ${plan.optBoolean("android_runtime_ready")}",
                 )
             },
             confirmButton = { Button(onClick = { planDialog = null }) { Text("OK") } },
+        )
+    }
+
+    logDialog?.let { (instId, text) ->
+        AlertDialog(
+            onDismissRequest = { logDialog = null },
+            title = { Text("Log: $instId") },
+            text = {
+                Text(
+                    text = text,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier.height(300.dp).verticalScroll(rememberScrollState()),
+                )
+            },
+            confirmButton = { Button(onClick = { logDialog = null }) { Text("Close") } },
         )
     }
 }
@@ -607,25 +681,189 @@ private fun AccountsTab(
     }
 }
 
-@Composable
-private fun RuntimeTab(systemInfo: JSONObject?) {
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("Device & Core", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-            if (systemInfo == null) {
-                Text("Loading...")
-            } else {
-                Text("Version: ${systemInfo.optString("app_version")}")
-                Text("Arch: ${systemInfo.optString("arch")}")
-                Text("RAM: ${systemInfo.optInt("available_memory_mb")} / ${systemInfo.optInt("total_memory_mb")} MB")
-                Text("Data root: ${systemInfo.optString("root")}", style = MaterialTheme.typography.bodySmall)
-            }
+private fun copyUriToCache(context: android.content.Context, uri: Uri): File {
+    var displayName = "import.bin"
+    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+        if (c.moveToFirst()) {
+            displayName = c.getString(0) ?: displayName
         }
     }
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("Game Runtime (Phase 2)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-            Text("Not bundled yet: Android Bionic JRE, LWJGL Android port, GL4ES/MobileGlues renderer, :game JVM host, and touch controls.")
+    val out = File(context.cacheDir, "rt-$displayName")
+    context.contentResolver.openInputStream(uri)?.use { input ->
+        out.outputStream().use { output -> input.copyTo(output) }
+    } ?: error("Cannot open selected file")
+    return out
+}
+
+@Composable
+private fun RuntimeTab(
+    systemInfo: JSONObject?,
+    onStatus: (String) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    var runtimeStatus by remember { mutableStateOf<JSONObject?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var pendingKind by remember { mutableStateOf("jre") }
+
+    suspend fun reloadRuntime() {
+        McwNative.callAsync("runtime_status").onSuccess { data ->
+            runtimeStatus = data as? JSONObject
+        }
+    }
+
+    val importPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val kind = pendingKind
+        busy = true
+        onStatus("Importing $kind archive...")
+        scope.launch {
+            runCatching {
+                val staged = withContext(Dispatchers.IO) { copyUriToCache(context, uri) }
+                try {
+                    val res = McwNative.callAsync(
+                        "import_runtime_archive",
+                        JSONObject().put("kind", kind).put("path", staged.absolutePath),
+                    )
+                    res.getOrThrow()
+                } finally {
+                    staged.delete()
+                }
+            }.onSuccess {
+                onStatus("Imported $kind runtime")
+                reloadRuntime()
+            }.onFailure {
+                onStatus("Import failed: ${it.message}")
+            }
+            busy = false
+        }
+    }
+
+    LaunchedEffect(Unit) { reloadRuntime() }
+
+    val jres = runtimeStatus?.optJSONArray("jres")?.toObjectList().orEmpty()
+    val renderers = runtimeStatus?.optJSONArray("renderers")?.toObjectList().orEmpty()
+    val lwjgl = runtimeStatus?.optJSONObject("lwjgl")
+
+    LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Device & Core", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    if (systemInfo == null) {
+                        Text("Loading...")
+                    } else {
+                        Text("Version: ${systemInfo.optString("app_version")} • Arch: ${systemInfo.optString("arch")}")
+                        Text("RAM: ${systemInfo.optInt("available_memory_mb")} / ${systemInfo.optInt("total_memory_mb")} MB")
+                        Text("Data root: ${systemInfo.optString("root")}", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+        }
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Android JRE (Bionic arm64)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    if (jres.isEmpty()) {
+                        Text("None installed yet.", style = MaterialTheme.typography.bodySmall)
+                    } else {
+                        jres.forEach { j ->
+                            Text("• ${j.optString("name")} (Java ${j.optInt("major")})", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Button(
+                            enabled = !busy,
+                            onClick = {
+                                busy = true
+                                onStatus("Downloading Android JRE 8...")
+                                scope.launch {
+                                    McwNative.callAsync("install_android_jre", JSONObject().put("major", 8))
+                                        .onSuccess { onStatus("Installed JRE 8"); reloadRuntime() }
+                                        .onFailure { onStatus("JRE 8 failed: ${it.message}") }
+                                    busy = false
+                                }
+                            },
+                        ) { Text("JRE 8") }
+                        Button(
+                            enabled = !busy,
+                            onClick = {
+                                busy = true
+                                onStatus("Downloading Android JRE 17...")
+                                scope.launch {
+                                    McwNative.callAsync("install_android_jre", JSONObject().put("major", 17))
+                                        .onSuccess { onStatus("Installed JRE 17"); reloadRuntime() }
+                                        .onFailure { onStatus("JRE 17 failed: ${it.message}") }
+                                    busy = false
+                                }
+                            },
+                        ) { Text("JRE 17") }
+                        OutlinedButton(
+                            enabled = !busy,
+                            onClick = {
+                                pendingKind = "jre"
+                                importPicker.launch(arrayOf("*/*"))
+                            },
+                        ) { Text("Import") }
+                    }
+                }
+            }
+        }
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("OpenGL Renderer", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    if (renderers.isEmpty()) {
+                        Text("None installed yet.", style = MaterialTheme.typography.bodySmall)
+                    } else {
+                        renderers.forEach { r ->
+                            Text("• ${r.optString("name")}", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Button(
+                            enabled = !busy,
+                            onClick = {
+                                busy = true
+                                onStatus("Downloading MobileGlues...")
+                                scope.launch {
+                                    McwNative.callAsync("install_mobileglues")
+                                        .onSuccess { onStatus("Installed MobileGlues"); reloadRuntime() }
+                                        .onFailure { onStatus("MobileGlues failed: ${it.message}") }
+                                    busy = false
+                                }
+                            },
+                        ) { Text("Install MobileGlues") }
+                        OutlinedButton(
+                            enabled = !busy,
+                            onClick = {
+                                pendingKind = "renderer"
+                                importPicker.launch(arrayOf("*/*"))
+                            },
+                        ) { Text("Import") }
+                    }
+                }
+            }
+        }
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("LWJGL Android Bridge", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    val ready = lwjgl?.optBoolean("installed", false) == true
+                    val jars = lwjgl?.optJSONArray("jar_paths")?.length() ?: 0
+                    Text(
+                        if (ready) "Ready ($jars jars + native .so)" else "Not imported yet ($jars jars). Import an LWJGL Android .zip/.jar pack.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    OutlinedButton(
+                        enabled = !busy,
+                        onClick = {
+                            pendingKind = "lwjgl"
+                            importPicker.launch(arrayOf("*/*"))
+                        },
+                    ) { Text("Import LWJGL Pack") }
+                }
+            }
         }
     }
 }

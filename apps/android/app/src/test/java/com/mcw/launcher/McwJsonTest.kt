@@ -1,8 +1,11 @@
 package com.mcw.launcher
 
 import com.mcw.launcher.core.parseBridgeResponse
+import com.mcw.launcher.game.buildJvmArgv
+import com.mcw.launcher.game.extractEnvArrays
 import org.json.JSONArray
 import org.json.JSONObject
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -31,5 +34,26 @@ class McwJsonTest {
         assertEquals("boom", errRes.exceptionOrNull()?.message)
 
         assertTrue(parseBridgeResponse("not json").isFailure)
+    }
+
+    @Test
+    fun buildsJvmArgvAndEnvArraysFromPlan() {
+        val plan = JSONObject(
+            """
+            {
+              "main_class": "net.minecraft.client.main.Main",
+              "jvm_args": ["-Xmx2048M", "-Dos.name=Linux"],
+              "game_args": ["--username", "Steve"],
+              "env_vars": [["JAVA_HOME", "/rt/jre-17"], ["LIBGL_ES", "3"]]
+            }
+            """.trimIndent(),
+        )
+        assertArrayEquals(
+            arrayOf("java", "-Xmx2048M", "-Dos.name=Linux", "net.minecraft.client.main.Main", "--username", "Steve"),
+            buildJvmArgv(plan),
+        )
+        val (keys, vals) = extractEnvArrays(plan)
+        assertArrayEquals(arrayOf("JAVA_HOME", "LIBGL_ES"), keys)
+        assertArrayEquals(arrayOf("/rt/jre-17", "3"), vals)
     }
 }

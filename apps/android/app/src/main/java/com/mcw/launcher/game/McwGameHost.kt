@@ -1,0 +1,59 @@
+package com.mcw.launcher.game
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+fun buildJvmArgv(plan: JSONObject): Array<String> {
+    val args = mutableListOf("java")
+    plan.optJSONArray("jvm_args")?.let { arr ->
+        for (i in 0 until arr.length()) {
+            args.add(arr.getString(i))
+        }
+    }
+    val mainClass = plan.optString("main_class")
+    if (mainClass.isNotBlank()) {
+        args.add(mainClass)
+    }
+    plan.optJSONArray("game_args")?.let { arr ->
+        for (i in 0 until arr.length()) {
+            args.add(arr.getString(i))
+        }
+    }
+    return args.toTypedArray()
+}
+
+fun extractEnvArrays(plan: JSONObject): Pair<Array<String>, Array<String>> {
+    val keys = mutableListOf<String>()
+    val vals = mutableListOf<String>()
+    val arr: JSONArray? = plan.optJSONArray("env_vars")
+    if (arr != null) {
+        for (i in 0 until arr.length()) {
+            val pair = arr.optJSONArray(i) ?: continue
+            if (pair.length() >= 2) {
+                keys.add(pair.optString(0))
+                vals.add(pair.optString(1))
+            }
+        }
+    }
+    return keys.toTypedArray() to vals.toTypedArray()
+}
+
+object McwGameHost {
+    init {
+        System.loadLibrary("mcw_gamehost")
+    }
+
+    external fun nativeSetSurface(surface: Any?, width: Int, height: Int)
+    external fun nativePushKey(keyCode: Int, action: Int)
+    external fun nativePushMouseButton(button: Int, action: Int)
+    external fun nativePushCursorPos(x: Double, y: Double)
+    external fun nativePushScroll(dx: Double, dy: Double)
+    external fun nativeLaunchJvm(
+        libjliPath: String,
+        workingDir: String,
+        logFilePath: String,
+        envKeys: Array<String>,
+        envVals: Array<String>,
+        argv: Array<String>,
+    ): Int
+}
