@@ -116,9 +116,23 @@ private fun McwAndroidApp(dataRoot: String) {
         }
     }
 
+    val context = LocalContext.current
     LaunchedEffect(dataRoot) {
         McwNative.initAsync(dataRoot)
             .onSuccess {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        val dest = File(dataRoot, "runtimes/android/lwjgl/mcw-lwjgl-glfw.jar")
+                        dest.parentFile?.mkdirs()
+                        context.assets.open("runtime/mcw-lwjgl-glfw.jar").use { input ->
+                            dest.outputStream().use { output -> input.copyTo(output) }
+                        }
+                    }
+                }
+                McwNative.callAsync(
+                    "set_native_lib_dir",
+                    JSONObject().put("path", context.applicationInfo.nativeLibraryDir),
+                )
                 ready = true
                 status = ""
                 refreshCore()
@@ -206,7 +220,7 @@ private fun InstancesTab(
     var progressMsg by remember { mutableStateOf("") }
     var progressFrac by remember { mutableStateOf(0f) }
     var planDialog by remember { mutableStateOf<JSONObject?>(null) }
-    var logDialog by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var logDialog by remember { mutableStateOf<Triple<String, String, Boolean>?>(null) }
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -249,10 +263,14 @@ private fun InstancesTab(
                                                 if (!plan.optBoolean("android_runtime_ready", false)) {
                                                     onStatus("Alpha launch: missing renderer or LWJGL pack")
                                                 }
+                                                val auth = McwNative.callAsync("resolve_play_auth").getOrNull() as? JSONObject
                                                 val logPath = File(dataRoot, "instances/$id/logs/android-latest.log").absolutePath
                                                 val intent = Intent(context, GameActivity::class.java)
                                                     .putExtra(GameActivity.EXTRA_PLAN_JSON, plan.toString())
                                                     .putExtra(GameActivity.EXTRA_LOG_PATH, logPath)
+                                                if (auth != null) {
+                                                    intent.putExtra(GameActivity.EXTRA_AUTH_JSON, auth.toString())
+                                                }
                                                 context.startActivity(intent)
                                             }
                                         }
@@ -295,8 +313,10 @@ private fun InstancesTab(
                             scope.launch {
                                 McwNative.callAsync("read_instance_log", JSONObject().put("instance_id", id))
                                     .onSuccess { data ->
-                                        val text = (data as? JSONObject)?.optString("text").orEmpty()
-                                        logDialog = id to text.ifBlank { "(no game log yet)" }
+                                        val obj = data as? JSONObject
+                                        val text = obj?.optString("text").orEmpty()
+                                        val badJava = obj?.optBoolean("unsupported_class_version", false) == true
+                                        logDialog = Triple(id, text.ifBlank { "(no game log yet)" }, badJava)
                                     }
                                     .onFailure { onStatus(it.message ?: "Log read failed") }
                             }
@@ -351,12 +371,12 @@ private fun InstancesTab(
                         label = { Text("Minecraft version (latest: ${versions.firstOrNull() ?: ""})") },
                         singleLine = true,
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("vanilla", "fabric", "quilt").forEach { option ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("vanilla", "fabric", "quilt", "legacyfabric").forEach { option ->
                             FilterChip(
                                 selected = loader == option,
                                 onClick = { loader = option },
-                                label = { Text(option) },
+                                label = { Text(if (option == "legacyfabric") "legacy" else option) },
                             )
                         }
                     }
@@ -404,7 +424,7 @@ private fun InstancesTab(
         )
     }
 
-    logDialog?.let { (instId, text) ->
+    logDialog?.let { (instId, text, badJava) ->
         AlertDialog(
             onDismissRequest = { logDialog = null },
             title = { Text("Log: $instId") },
@@ -416,7 +436,38 @@ private fun InstancesTab(
                     modifier = Modifier.height(300.dp).verticalScroll(rememberScrollState()),
                 )
             },
-            confirmButton = { Button(onClick = { logDialog = null }) { Text("Close") } },
+            confirmButton = {
+                if (badJava) {
+                    Button(onClick = {
+                        logDialog = null
+                        busyId = instId
+                        progressMsg = "Re-preparing with Latest JRE (25)..."
+                        scope.launch {
+                            McwNative.callAsync(
+                                "prepare_instance",
+                                JSONObject().put("instance_id", instId).put("prefer_latest_jre", true),
+                            ).onSuccess { data ->
+                                val plan = data as? JSONObject ?: return@onSuccess
+                                val auth = McwNative.callAsync("resolve_play_auth").getOrNull() as? JSONObject
+                                val logPath = File(dataRoot, "instances/$instId/logs/android-latest.log").absolutePath
+                                val intent = Intent(context, GameActivity::class.java)
+                                    .putExtra(GameActivity.EXTRA_PLAN_JSON, plan.toString())
+                                    .putExtra(GameActivity.EXTRA_LOG_PATH, logPath)
+                                if (auth != null) intent.putExtra(GameActivity.EXTRA_AUTH_JSON, auth.toString())
+                                context.startActivity(intent)
+                            }.onFailure { onStatus("Retry failed: ${it.message}") }
+                            busyId = null
+                        }
+                    }) { Text("Retry w/ JRE 25") }
+                } else {
+                    Button(onClick = { logDialog = null }) { Text("Close") }
+                }
+            },
+            dismissButton = if (badJava) {
+                { TextButton(onClick = { logDialog = null }) { Text("Close") } }
+            } else {
+                null
+            },
         )
     }
 }
@@ -772,40 +823,29 @@ private fun RuntimeTab(
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Button(
-                            enabled = !busy,
-                            onClick = {
-                                busy = true
-                                onStatus("Downloading Android JRE 8...")
-                                scope.launch {
-                                    McwNative.callAsync("install_android_jre", JSONObject().put("major", 8))
-                                        .onSuccess { onStatus("Installed JRE 8"); reloadRuntime() }
-                                        .onFailure { onStatus("JRE 8 failed: ${it.message}") }
-                                    busy = false
-                                }
-                            },
-                        ) { Text("JRE 8") }
-                        Button(
-                            enabled = !busy,
-                            onClick = {
-                                busy = true
-                                onStatus("Downloading Android JRE 17...")
-                                scope.launch {
-                                    McwNative.callAsync("install_android_jre", JSONObject().put("major", 17))
-                                        .onSuccess { onStatus("Installed JRE 17"); reloadRuntime() }
-                                        .onFailure { onStatus("JRE 17 failed: ${it.message}") }
-                                    busy = false
-                                }
-                            },
-                        ) { Text("JRE 17") }
-                        OutlinedButton(
-                            enabled = !busy,
-                            onClick = {
-                                pendingKind = "jre"
-                                importPicker.launch(arrayOf("*/*"))
-                            },
-                        ) { Text("Import") }
+                        listOf(8, 17, 21, 25).forEach { ver ->
+                            Button(
+                                enabled = !busy,
+                                onClick = {
+                                    busy = true
+                                    onStatus("Downloading Android JRE $ver...")
+                                    scope.launch {
+                                        McwNative.callAsync("install_android_jre", JSONObject().put("major", ver))
+                                            .onSuccess { onStatus("Installed JRE $ver"); reloadRuntime() }
+                                            .onFailure { onStatus("JRE $ver failed: ${it.message}") }
+                                        busy = false
+                                    }
+                                },
+                            ) { Text(if (ver == 25) "25★" else "$ver") }
+                        }
                     }
+                    OutlinedButton(
+                        enabled = !busy,
+                        onClick = {
+                            pendingKind = "jre"
+                            importPicker.launch(arrayOf("*/*"))
+                        },
+                    ) { Text("Import JRE (.tar.xz/.zip)") }
                 }
             }
         }

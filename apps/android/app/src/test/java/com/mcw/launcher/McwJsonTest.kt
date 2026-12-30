@@ -1,8 +1,11 @@
 package com.mcw.launcher
 
 import com.mcw.launcher.core.parseBridgeResponse
+import com.mcw.launcher.game.MCW_RUNTIME_ACCESS_TOKEN_PLACEHOLDER
+import com.mcw.launcher.game.applyLiveAuthToken
 import com.mcw.launcher.game.buildJvmArgv
 import com.mcw.launcher.game.extractEnvArrays
+import com.mcw.launcher.game.mapSurfaceToFramebuffer
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
@@ -55,5 +58,27 @@ class McwJsonTest {
         val (keys, vals) = extractEnvArrays(plan)
         assertArrayEquals(arrayOf("JAVA_HOME", "LIBGL_ES"), keys)
         assertArrayEquals(arrayOf("/rt/jre-17", "3"), vals)
+    }
+
+    @Test
+    fun mapsSurfaceCoordsAndAppliesLiveAuthTokenInMemory() {
+        val (fx, fy) = mapSurfaceToFramebuffer(540f, 360f, 1080, 720, 1920, 1080)
+        assertEquals(960.0, fx, 0.01)
+        assertEquals(540.0, fy, 0.01)
+
+        val plan = JSONObject(
+            """
+            {
+              "game_args": ["--username", "Old", "--accessToken", "$MCW_RUNTIME_ACCESS_TOKEN_PLACEHOLDER", "--uuid", "0"]
+            }
+            """.trimIndent(),
+        )
+        val auth = JSONObject("""{"player_name":"Steve","access_token":"live-tok","uuid":"abc123"}""")
+        val patched = applyLiveAuthToken(plan, auth)
+        val args = patched.getJSONArray("game_args")
+        assertEquals("Steve", args.getString(1))
+        assertEquals("live-tok", args.getString(3))
+        assertEquals("abc123", args.getString(5))
+        assertEquals(MCW_RUNTIME_ACCESS_TOKEN_PLACEHOLDER, plan.getJSONArray("game_args").getString(3))
     }
 }

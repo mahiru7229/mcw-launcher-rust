@@ -43,8 +43,14 @@ object McwGameHost {
         System.loadLibrary("mcw_gamehost")
     }
 
+    interface CursorGrabListener {
+        fun onCursorGrabChanged(grabbed: Boolean)
+    }
+
     external fun nativeSetSurface(surface: Any?, width: Int, height: Int)
+    external fun nativeRegisterCallback(listener: CursorGrabListener?)
     external fun nativePushKey(keyCode: Int, action: Int)
+    external fun nativePushChar(codepoint: Int)
     external fun nativePushMouseButton(button: Int, action: Int)
     external fun nativePushCursorPos(x: Double, y: Double)
     external fun nativePushScroll(dx: Double, dy: Double)
