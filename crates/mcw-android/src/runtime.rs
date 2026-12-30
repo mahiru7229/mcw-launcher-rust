@@ -834,7 +834,14 @@ pub fn build_android_launch_env(
         "-Dos.name=Linux".to_string(),
         format!("-Duser.home={game_dir}"),
         format!("-Djava.io.tmpdir={tmp_dir}"),
+        format!("-Dorg.lwjgl.system.SharedLibraryExtractPath={tmp_dir}"),
+        format!("-Djna.tmpdir={tmp_dir}"),
     ];
+    if let Some(app_libs) = app_native_lib_dir.filter(|s| !s.is_empty()) {
+        extra_jvm.push(format!("-Djna.boot.library.path={app_libs}"));
+        extra_jvm.push("-Djna.nosys=false".to_string());
+        extra_jvm.push("-Djna.nounpack=true".to_string());
+    }
     if let Some(r) = renderer {
         if let Some(fname) = Path::new(&r.lib_path).file_name().and_then(|n| n.to_str()) {
             extra_jvm.push(format!("-Dorg.lwjgl.opengl.libname={fname}"));
@@ -1106,7 +1113,7 @@ mod tests {
         fs::write(jre25.join("lib").join("server").join("libjvm.so"), b"elf").unwrap();
 
         let status = scan_runtimes(dir.path());
-        let (env, _) = build_android_launch_env(
+        let (env, extra_jvm) = build_android_launch_env(
             Some(&status.jres[0]),
             None,
             &status.lwjgl,
@@ -1115,6 +1122,9 @@ mod tests {
             "/tmp",
             Some("/app/lib/arm64"),
         );
+        assert!(extra_jvm.contains(&"-Djna.boot.library.path=/app/lib/arm64".to_string()));
+        assert!(extra_jvm.contains(&"-Djna.nosys=false".to_string()));
+        assert!(extra_jvm.contains(&"-Djna.nounpack=true".to_string()));
         let ld = env
             .iter()
             .find(|(k, _)| k == "LD_LIBRARY_PATH")

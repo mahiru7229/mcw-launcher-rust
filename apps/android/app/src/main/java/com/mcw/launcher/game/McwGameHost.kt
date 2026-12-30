@@ -3,11 +3,26 @@ package com.mcw.launcher.game
 import org.json.JSONArray
 import org.json.JSONObject
 
-fun buildJvmArgv(plan: JSONObject): Array<String> {
+fun buildJvmArgv(plan: JSONObject, nativeLibDir: String = ""): Array<String> {
     val args = mutableListOf("java")
-    plan.optJSONArray("jvm_args")?.let { arr ->
-        for (i in 0 until arr.length()) {
-            args.add(arr.getString(i))
+    val jvmArgs = plan.optJSONArray("jvm_args")
+    var hasJnaPath = false
+    if (jvmArgs != null) {
+        for (i in 0 until jvmArgs.length()) {
+            val v = jvmArgs.getString(i)
+            if (v.startsWith("-Djna.boot.library.path=")) {
+                hasJnaPath = true
+            }
+        }
+    }
+    if (nativeLibDir.isNotBlank() && !hasJnaPath) {
+        args.add("-Djna.boot.library.path=$nativeLibDir")
+        args.add("-Djna.nosys=false")
+        args.add("-Djna.nounpack=true")
+    }
+    if (jvmArgs != null) {
+        for (i in 0 until jvmArgs.length()) {
+            args.add(jvmArgs.getString(i))
         }
     }
     val mainClass = plan.optString("main_class")

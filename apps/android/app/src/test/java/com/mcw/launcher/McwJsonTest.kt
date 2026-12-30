@@ -56,6 +56,20 @@ class McwJsonTest {
             arrayOf("java", "-Xmx2048M", "-Dos.name=Linux", "net.minecraft.client.main.Main", "--username", "Steve"),
             buildJvmArgv(plan),
         )
+        assertArrayEquals(
+            arrayOf(
+                "java",
+                "-Djna.boot.library.path=/app/lib/arm64",
+                "-Djna.nosys=false",
+                "-Djna.nounpack=true",
+                "-Xmx2048M",
+                "-Dos.name=Linux",
+                "net.minecraft.client.main.Main",
+                "--username",
+                "Steve",
+            ),
+            buildJvmArgv(plan, "/app/lib/arm64"),
+        )
         val (keys, vals) = extractEnvArrays(plan)
         assertArrayEquals(arrayOf("JAVA_HOME", "LIBGL_ES"), keys)
         assertArrayEquals(arrayOf("/rt/jre-17", "3"), vals)

@@ -13,8 +13,8 @@ mkdir -p "$CACHE_DIR" "$DEST_DIR"
 CACHE_DIR="$(cd "$CACHE_DIR" && pwd)"
 DEST_DIR="$(cd "$DEST_DIR" && pwd)"
 
-if [[ -f "$CACHE_DIR/liblwjgl.so" && -f "$CACHE_DIR/libopenal.so" ]]; then
-  echo "Reusing cached Android LWJGL3/OpenAL natives from $CACHE_DIR"
+if [[ -f "$CACHE_DIR/liblwjgl.so" && -f "$CACHE_DIR/libopenal.so" && -f "$CACHE_DIR/libjnidispatch.so" ]]; then
+  echo "Reusing cached Android LWJGL3/OpenAL/JNA natives from $CACHE_DIR"
   cp -f "$CACHE_DIR"/*.so "$DEST_DIR/"
   exit 0
 fi
@@ -103,7 +103,12 @@ bash ci_build_android.bash </dev/null
 cp -f bin/out/*.so "$CACHE_DIR/"
 popd >/dev/null
 
+echo "3/3 Downloading Android Bionic JNA 5.19.1 libjnidispatch.so (arm64-v8a)..."
+wget -q -O "$CACHE_DIR/libjnidispatch.so" \
+  "https://raw.githubusercontent.com/ZalithLauncher/ZalithLauncher2/main/ZalithLauncher/src/main/assets/runtimes/jna/5.19.1/natives/arm64-v8a/libjnidispatch.so"
+
 test -f "$CACHE_DIR/liblwjgl.so"
 test -f "$CACHE_DIR/libopenal.so"
+test -f "$CACHE_DIR/libjnidispatch.so"
 cp -f "$CACHE_DIR"/*.so "$DEST_DIR/"
 ls -lh "$DEST_DIR"

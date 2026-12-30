@@ -351,7 +351,7 @@ private fun InstancesTab(
                 val list = (data as? JSONArray)?.toObjectList()?.map { it.optString("id") }.orEmpty()
                 if (list.isNotEmpty()) {
                     versions = list
-                    selectedVer = list.first()
+                    selectedVer = list.firstOrNull { it.startsWith("1.21") } ?: "1.21.4"
                 }
             }
         }
@@ -370,7 +370,7 @@ private fun InstancesTab(
                     OutlinedTextField(
                         value = selectedVer,
                         onValueChange = { selectedVer = it },
-                        label = { Text("Minecraft version (latest: ${versions.firstOrNull() ?: ""})") },
+                        label = { Text("Minecraft version (Alpha 1: 1.21.x GLFW; 26.x uses SDL3)") },
                         singleLine = true,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {

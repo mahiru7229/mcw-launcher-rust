@@ -684,6 +684,7 @@ static void mcw_preload_jre_libs(const char *jre_home) {
 
     mcw_try_dlopen_log("libopenal.so", 0);
     mcw_try_dlopen_log("libfreetype.so", 0);
+    mcw_try_dlopen_log("libjnidispatch.so", 0);
 }
 
 static void mcw_reset_signal_handlers(void) {
