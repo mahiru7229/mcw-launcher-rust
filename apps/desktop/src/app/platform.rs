@@ -880,7 +880,58 @@ pub(crate) fn create_desktop_shortcut_with_target(
         }
         Ok(std::path::PathBuf::from(created))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let desktop_dir = std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join("Desktop"))
+            .ok_or_else(|| "Could not determine Desktop folder.".to_string())?;
+        let app_dir = desktop_dir.join(format!("{safe_name}.app"));
+        let contents_dir = app_dir.join("Contents");
+        let macos_dir = contents_dir.join("MacOS");
+        std::fs::create_dir_all(&macos_dir)
+            .map_err(|e| format!("Failed to create macOS shortcut bundle: {e}"))?;
+
+        let sh_escape = |s: &str| s.replace('\'', "'\\''");
+        let script = format!(
+            "#!/usr/bin/env sh\ncd '{}' && exec '{}' {}\n",
+            sh_escape(&work_dir.display().to_string()),
+            sh_escape(&exe_path.display().to_string()),
+            cli_args,
+        );
+        let launcher_path = macos_dir.join("launch");
+        std::fs::write(&launcher_path, script)
+            .map_err(|e| format!("Failed to write macOS launch script: {e}"))?;
+        let _ = std::fs::set_permissions(&launcher_path, std::fs::Permissions::from_mode(0o755));
+
+        let plist_escape = |s: &str| {
+            s.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+        };
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key>
+    <string>launch</string>
+    <key>CFBundleName</key>
+    <string>{}</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>LSUIElement</key>
+    <true/>
+</dict>
+</plist>
+"#,
+            plist_escape(&display_label)
+        );
+        std::fs::write(contents_dir.join("Info.plist"), plist)
+            .map_err(|e| format!("Failed to write macOS shortcut Info.plist: {e}"))?;
+        Ok(app_dir)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         let desktop_dir = std::env::var_os("XDG_DESKTOP_DIR")
             .map(std::path::PathBuf::from)

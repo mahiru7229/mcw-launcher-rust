@@ -237,6 +237,14 @@ fn is_non_binary_asset(lower_name: &str) -> bool {
 }
 
 pub fn select_platform_asset(assets: &[serde_json::Value]) -> Option<SelectedAsset> {
+    select_platform_asset_for(assets, std::env::consts::OS, std::env::consts::ARCH)
+}
+
+pub fn select_platform_asset_for(
+    assets: &[serde_json::Value],
+    target_os: &str,
+    target_arch: &str,
+) -> Option<SelectedAsset> {
     if assets.is_empty() {
         return None;
     }
@@ -290,6 +298,9 @@ pub fn select_platform_asset(assets: &[serde_json::Value]) -> Option<SelectedAss
         })
     };
 
+    let os_low = target_os.trim().to_ascii_lowercase();
+    let arch_low = target_arch.trim().to_ascii_lowercase();
+
     let scored = assets.iter().filter_map(|asset| {
         let selected = extract(asset)?;
         let lower_name = selected
@@ -298,54 +309,112 @@ pub fn select_platform_asset(assets: &[serde_json::Value]) -> Option<SelectedAss
             .unwrap_or(&selected.url)
             .to_ascii_lowercase();
 
-        #[cfg(target_os = "windows")]
-        let score: u32 = {
-            let is_win = lower_name.contains("windows")
-                || lower_name.contains("win64")
-                || lower_name.contains("win-x64")
-                || lower_name.contains("win_x64");
-            let is_zip = lower_name.ends_with(".zip");
-            let is_exe = lower_name.ends_with(".exe");
-            if is_win && is_zip {
-                100
-            } else if is_win && is_exe {
-                95
-            } else if is_win {
-                85
-            } else if is_zip && !lower_name.contains("linux") && !lower_name.contains("mac") {
-                60
-            } else if is_exe {
-                55
-            } else {
-                10
+        let is_win = lower_name.contains("windows")
+            || lower_name.contains("win64")
+            || lower_name.contains("win-x64")
+            || lower_name.contains("win_x64");
+        let is_lin = lower_name.contains("linux");
+        let is_mac = lower_name.contains("macos")
+            || lower_name.contains("darwin")
+            || lower_name.contains("osx");
+        let is_apk = lower_name.ends_with(".apk");
+        let is_android = lower_name.contains("android") || is_apk;
+        let is_tar = lower_name.ends_with(".tar.gz") || lower_name.ends_with(".tgz");
+        let is_zip = lower_name.ends_with(".zip");
+        let is_exe = lower_name.ends_with(".exe");
+        let is_dmg = lower_name.ends_with(".dmg");
+        let is_appimage = lower_name.ends_with(".appimage");
+
+        let is_arm = lower_name.contains("arm64") || lower_name.contains("aarch64");
+        let is_x64 = lower_name.contains("x64")
+            || lower_name.contains("x86_64")
+            || lower_name.contains("amd64")
+            || lower_name.contains("intel");
+        let wants_arm = arch_low == "aarch64" || arch_low == "arm64";
+        let wants_x64 = arch_low == "x86_64" || arch_low == "x64" || arch_low == "amd64";
+
+        let score: u32 = match os_low.as_str() {
+            "windows" => {
+                if is_android || is_mac || is_lin {
+                    0
+                } else if is_win && is_zip {
+                    100
+                } else if is_win && is_exe {
+                    95
+                } else if is_win {
+                    85
+                } else if is_zip {
+                    60
+                } else if is_exe {
+                    55
+                } else {
+                    10
+                }
             }
+            "linux" => {
+                if is_android || is_mac || is_win {
+                    0
+                } else if is_lin && is_tar {
+                    100
+                } else if is_lin && is_zip {
+                    95
+                } else if is_lin && is_appimage {
+                    90
+                } else if is_lin {
+                    80
+                } else if is_tar || is_zip {
+                    40
+                } else {
+                    10
+                }
+            }
+            "macos" => {
+                if !is_mac {
+                    if is_android || is_win || is_lin {
+                        0
+                    } else {
+                        5
+                    }
+                } else {
+                    let arch_match = (wants_arm && is_arm) || (wants_x64 && is_x64);
+                    let opposite_arch =
+                        (wants_arm && is_x64 && !is_arm) || (wants_x64 && is_arm && !is_x64);
+                    if opposite_arch {
+                        5
+                    } else if arch_match && is_tar {
+                        100
+                    } else if arch_match && is_zip {
+                        95
+                    } else if !is_arm && !is_x64 && (is_tar || is_zip) {
+                        90
+                    } else if arch_match && is_dmg {
+                        80
+                    } else {
+                        60
+                    }
+                }
+            }
+            "android" => {
+                if !is_apk {
+                    0
+                } else {
+                    let arm_apk = lower_name.contains("arm64-v8a") || is_arm;
+                    let x64_apk = lower_name.contains("x86_64") || lower_name.contains("x64");
+                    let arch_match = (wants_arm && arm_apk) || (wants_x64 && x64_apk);
+                    let universal = lower_name.contains("universal") || (!arm_apk && !x64_apk);
+                    if arch_match && is_android {
+                        100
+                    } else if universal {
+                        90
+                    } else {
+                        75
+                    }
+                }
+            }
+            _ => 50,
         };
 
-        #[cfg(target_os = "linux")]
-        let score: u32 = {
-            let is_lin = lower_name.contains("linux");
-            let is_tar = lower_name.ends_with(".tar.gz") || lower_name.ends_with(".tgz");
-            let is_zip = lower_name.ends_with(".zip");
-            let is_appimage = lower_name.ends_with(".appimage");
-            if is_lin && is_tar {
-                100
-            } else if is_lin && is_zip {
-                95
-            } else if is_lin && is_appimage {
-                90
-            } else if is_lin {
-                80
-            } else if is_tar || is_zip {
-                40
-            } else {
-                10
-            }
-        };
-
-        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-        let score: u32 = 50;
-
-        Some((score, selected))
+        (score > 0).then_some((score, selected))
     });
 
     scored.max_by_key(|(s, _)| *s).map(|(_, sel)| sel)
@@ -617,5 +686,68 @@ mod tests {
             );
             assert_eq!(sel.size, Some(100));
         }
+    }
+
+    #[test]
+    fn selects_platform_assets_across_windows_linux_macos_and_android() {
+        let assets = vec![
+            json!({
+                "name": "mcw-launcher-windows-x64.zip",
+                "browser_download_url": "https://example.com/win.zip"
+            }),
+            json!({
+                "name": "mcw-launcher-linux-x64.tar.gz",
+                "browser_download_url": "https://example.com/linux.tar.gz"
+            }),
+            json!({
+                "name": "mcw-launcher-macos-arm64.tar.gz",
+                "browser_download_url": "https://example.com/mac-arm64.tar.gz"
+            }),
+            json!({
+                "name": "mcw-launcher-macos-x64.tar.gz",
+                "browser_download_url": "https://example.com/mac-x64.tar.gz"
+            }),
+            json!({
+                "name": "mcw-launcher-android-arm64-v8a.apk",
+                "browser_download_url": "https://example.com/android-arm64.apk"
+            }),
+        ];
+
+        assert_eq!(
+            select_platform_asset_for(&assets, "windows", "x86_64")
+                .unwrap()
+                .url,
+            "https://example.com/win.zip"
+        );
+        assert_eq!(
+            select_platform_asset_for(&assets, "linux", "x86_64")
+                .unwrap()
+                .url,
+            "https://example.com/linux.tar.gz"
+        );
+        assert_eq!(
+            select_platform_asset_for(&assets, "macos", "aarch64")
+                .unwrap()
+                .url,
+            "https://example.com/mac-arm64.tar.gz"
+        );
+        assert_eq!(
+            select_platform_asset_for(&assets, "macos", "x86_64")
+                .unwrap()
+                .url,
+            "https://example.com/mac-x64.tar.gz"
+        );
+        assert_eq!(
+            select_platform_asset_for(&assets, "android", "aarch64")
+                .unwrap()
+                .url,
+            "https://example.com/android-arm64.apk"
+        );
+
+        let desktop_only = vec![json!({
+            "name": "mcw-launcher-windows-x64.zip",
+            "browser_download_url": "https://example.com/win.zip"
+        })];
+        assert!(select_platform_asset_for(&desktop_only, "android", "aarch64").is_none());
     }
 }

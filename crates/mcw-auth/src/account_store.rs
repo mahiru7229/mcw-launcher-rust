@@ -79,8 +79,9 @@ impl<'a> AccountStore<'a> {
         }
         let rng = ring::rand::SystemRandom::new();
         let mut key = [0u8; 32];
-        ring::rand::SecureRandom::fill(&rng, &mut key)
-            .map_err(|_| AuthError::Keyring("Failed to generate token encryption key".to_string()))?;
+        ring::rand::SecureRandom::fill(&rng, &mut key).map_err(|_| {
+            AuthError::Keyring("Failed to generate token encryption key".to_string())
+        })?;
         atomic_write_bytes(&key_path, &key)?;
         #[cfg(unix)]
         {
@@ -420,7 +421,9 @@ pub(crate) fn decrypt_token_with_key(key: &[u8; 32], blob: &[u8]) -> Result<Vec<
     use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
 
     if blob.len() < NONCE_LEN {
-        return Err(AuthError::Keyring("Encrypted token blob is truncated".to_string()));
+        return Err(AuthError::Keyring(
+            "Encrypted token blob is truncated".to_string(),
+        ));
     }
     let unbound = UnboundKey::new(&AES_256_GCM, key)
         .map_err(|_| AuthError::Keyring("Invalid AES-256-GCM key".to_string()))?;

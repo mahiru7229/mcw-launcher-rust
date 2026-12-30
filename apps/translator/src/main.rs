@@ -841,7 +841,13 @@ fn configure_fonts(ctx: &egui::Context) {
         r"C:\Windows\Fonts\segoeui.ttf",
         r"C:\Windows\Fonts\arial.ttf",
     ];
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let ui_candidates = [
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+    ];
+    #[cfg(all(unix, not(target_os = "macos")))]
     let ui_candidates = [
         "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",

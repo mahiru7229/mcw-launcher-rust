@@ -777,7 +777,15 @@ pub fn scan_system_fonts() -> Vec<SystemFontEntry> {
             );
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        dirs.push(PathBuf::from("/System/Library/Fonts"));
+        dirs.push(PathBuf::from("/Library/Fonts"));
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.push(PathBuf::from(home).join("Library/Fonts"));
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         dirs.push(PathBuf::from("/usr/share/fonts"));
         dirs.push(PathBuf::from("/usr/local/share/fonts"));
@@ -853,7 +861,13 @@ pub fn configure_fonts_with_spec(
         r"C:\Windows\Fonts\segoeui.ttf",
         r"C:\Windows\Fonts\arial.ttf",
     ];
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let ui_candidates = [
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+    ];
+    #[cfg(all(unix, not(target_os = "macos")))]
     let ui_candidates = [
         "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -919,7 +933,12 @@ pub fn configure_fonts_with_spec(
         r"C:\Windows\Fonts\CascadiaMono.ttf",
         r"C:\Windows\Fonts\consola.ttf",
     ];
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let mono_candidates = [
+        "/System/Library/Fonts/Menlo.ttc",
+        "/System/Library/Fonts/SFNSMono.ttf",
+    ];
+    #[cfg(all(unix, not(target_os = "macos")))]
     let mono_candidates = [
         "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
         "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",

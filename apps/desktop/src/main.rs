@@ -108,6 +108,13 @@ pub(crate) fn parse_preview_lang_args<I: IntoIterator<Item = String>>(
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn is_inside_macos_app_bundle(exe: &std::path::Path) -> bool {
+    exe.to_string_lossy()
+        .replace('\\', "/")
+        .contains(".app/Contents/MacOS")
+}
+
 fn main() -> eframe::Result {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -122,13 +129,40 @@ fn main() -> eframe::Result {
     let startup_launch = parse_startup_launch_args(raw_args.iter().cloned());
     let preview_lang = parse_preview_lang_args(raw_args);
 
-    let raw_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let (root, relocated_from) = if LauncherPaths::probe_dir_writable(&raw_root) {
-        (raw_root, None)
-    } else {
-        let has_data = LauncherPaths::dir_has_user_data(&raw_root);
-        let safe_root = LauncherPaths::default_safe_data_dir();
-        (safe_root, Some((raw_root, has_data)))
+    let (root, relocated_from) = {
+        #[cfg(target_os = "macos")]
+        {
+            if std::env::current_exe()
+                .ok()
+                .is_some_and(|p| is_inside_macos_app_bundle(&p))
+            {
+                (LauncherPaths::default_safe_data_dir(), None)
+            } else {
+                let raw_root =
+                    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                if LauncherPaths::probe_dir_writable(&raw_root) {
+                    (raw_root, None)
+                } else {
+                    let has_data = LauncherPaths::dir_has_user_data(&raw_root);
+                    (
+                        LauncherPaths::default_safe_data_dir(),
+                        Some((raw_root, has_data)),
+                    )
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let raw_root =
+                std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            if LauncherPaths::probe_dir_writable(&raw_root) {
+                (raw_root, None)
+            } else {
+                let has_data = LauncherPaths::dir_has_user_data(&raw_root);
+                let safe_root = LauncherPaths::default_safe_data_dir();
+                (safe_root, Some((raw_root, has_data)))
+            }
+        }
     };
     let paths = LauncherPaths::portable(root);
     let _ = paths.initialize();
@@ -209,5 +243,15 @@ mod tests {
         assert_eq!(req.instance_id, "cobblemon-pack");
         assert_eq!(req.quick_play_world.as_deref(), Some("Survival"));
         assert_eq!(req.quick_play_server, None);
+    }
+
+    #[test]
+    fn detects_macos_app_bundle_executable_path() {
+        assert!(super::is_inside_macos_app_bundle(std::path::Path::new(
+            "/Applications/MCW Launcher.app/Contents/MacOS/mcw-launcher"
+        )));
+        assert!(!super::is_inside_macos_app_bundle(std::path::Path::new(
+            "/Users/dev/mcw-launcher/mcw-launcher"
+        )));
     }
 }

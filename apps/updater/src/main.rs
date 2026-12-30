@@ -198,9 +198,17 @@ fn is_pid_running(pid: u32) -> bool {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(unix)]
 fn is_pid_running(pid: u32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const EPERM: i32 = 1;
+    let rc = unsafe { kill(pid as i32, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(EPERM)
 }
 
 fn extract_staged_source(
@@ -262,17 +270,43 @@ fn extract_staged_source(
         fs::copy(staged, &dest).map_err(|e| format!("Failed staging binary: {e}"))?;
     }
 
-    // Unwrap single nested folder if present (matching GitHub release zip packaging).
+    // Unwrap single nested folder and optional macOS `.app/Contents/MacOS` layout.
     let target_name = target_exe
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
     if !target_name.is_empty() && !extract_dir.join(&target_name).is_file() {
+        let target_in_app_bundle = target_exe
+            .to_string_lossy()
+            .replace('\\', "/")
+            .contains(".app/Contents/MacOS");
         let entries: Vec<PathBuf> = fs::read_dir(extract_dir)
             .map_err(|e| e.to_string())?
             .flatten()
             .map(|e| e.path())
             .collect();
+        let search_root = if entries.len() == 1 && entries[0].is_dir() {
+            entries[0].clone()
+        } else {
+            extract_dir.to_path_buf()
+        };
+        if target_in_app_bundle {
+            if let Ok(rd) = fs::read_dir(&search_root) {
+                for entry in rd.flatten() {
+                    let candidate = entry.path();
+                    if candidate.is_dir()
+                        && candidate
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+                    {
+                        let macos_dir = candidate.join("Contents").join("MacOS");
+                        if macos_dir.join(&target_name).is_file() {
+                            return Ok(macos_dir);
+                        }
+                    }
+                }
+            }
+        }
         if entries.len() == 1 && entries[0].is_dir() {
             return Ok(entries[0].clone());
         }
@@ -519,7 +553,16 @@ fn default_safe_launcher_dir() -> PathBuf {
                 .join("MCWLauncher");
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("MCWLauncher");
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
             return PathBuf::from(xdg).join("mcw-launcher");
@@ -1362,6 +1405,30 @@ mod tests {
         assert_eq!(
             fs::read(dst.join("instances/Survival/saves/World1/level.dat")).unwrap(),
             b"world-nbt"
+        );
+    }
+
+    #[test]
+    fn unwraps_macos_app_bundle_contents_macos_dir() {
+        let dir = tempdir().unwrap();
+        let staged = dir.path().join("mcw-macos.zip");
+        create_test_zip(
+            &staged,
+            &[(
+                "mcw-launcher-macos-arm64/MCW Launcher.app/Contents/MacOS/mcw-launcher",
+                b"mach-o-bin",
+            )],
+        );
+        let extract_dir = dir.path().join("extract");
+        let target_exe = Path::new("/Applications/MCW Launcher.app/Contents/MacOS/mcw-launcher");
+        let resolved = extract_staged_source(&staged, target_exe, &extract_dir).unwrap();
+        assert_eq!(
+            resolved,
+            extract_dir
+                .join("mcw-launcher-macos-arm64")
+                .join("MCW Launcher.app")
+                .join("Contents")
+                .join("MacOS")
         );
     }
 }
