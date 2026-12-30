@@ -92,6 +92,34 @@ jobs:
           -p mcw-updater
           -p mcw-android
 
+      - name: Cache LWJGL3 & OpenAL Android natives
+        id: cache-lwjgl
+        uses: actions/cache@v4
+        with:
+          path: .android-natives-cache/arm64-v8a
+          key: android-lwjgl3-openal-arm64-${{ hashFiles('scripts/build-android-lwjgl.sh') }}
+
+      - name: Set up Java 8 (for LWJGL3 Ant build)
+        if: steps.cache-lwjgl.outputs.cache-hit != 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+
+      - name: Install LWJGL3/OpenAL build tools
+        if: steps.cache-lwjgl.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ant cmake ninja-build wget unzip
+
+      - name: Build or restore LWJGL3 & OpenAL Android natives
+        shell: bash
+        run: |
+          set -euo pipefail
+          JAVA8_HOME="$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")"
+          export JAVA8_HOME
+          bash scripts/build-android-lwjgl.sh .android-natives-cache/arm64-v8a apps/android/app/src/main/jniLibs/arm64-v8a
+
       - name: Build Android JNI library (arm64-v8a)
         shell: bash
         run: |
@@ -112,7 +140,7 @@ jobs:
           gradle-version: "8.11.1"
 
       - name: Test and build Android debug APK
-        run: gradle -p apps/android testDebugUnitTest assembleDebug
+        run: gradle -p apps/android :lwjgl-bridge:jar :app:testDebugUnitTest :app:assembleDebug
 
       - name: Upload Android debug APK
         uses: actions/upload-artifact@v4

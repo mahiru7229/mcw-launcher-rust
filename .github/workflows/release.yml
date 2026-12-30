@@ -321,10 +321,145 @@ jobs:
             signed-windows/signed/mcw-launcher-windows-x64.zip.sha256
           if-no-files-found: error
 
+  build-android:
+    name: Build Release (android-arm64-v8a)
+    needs: release-gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release-gate.outputs.tag }}
+
+      - name: Check if Android app exists on this tag
+        id: has-android
+        shell: bash
+        run: |
+          if [[ -d apps/android && -d crates/mcw-android ]]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping Android release build (apps/android not present on tag)."
+          fi
+
+      - name: Install Rust toolchain
+        if: steps.has-android.outputs.exists == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo registry & target
+        if: steps.has-android.outputs.exists == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Configure Android NDK linker
+        if: steps.has-android.outputs.exists == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [[ -z "$NDK_DIR" ]]; then
+            NDK_DIR="$(ls -d /usr/local/lib/android/sdk/ndk/* | sort -V | tail -n1)"
+          fi
+          NDK_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "CC_aarch64_linux_android=$NDK_BIN/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$NDK_BIN/llvm-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK_BIN/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+
+      - name: Cache LWJGL3 & OpenAL Android natives
+        if: steps.has-android.outputs.exists == 'true'
+        id: cache-lwjgl
+        uses: actions/cache@v4
+        with:
+          path: .android-natives-cache/arm64-v8a
+          key: android-lwjgl3-openal-arm64-${{ hashFiles('scripts/build-android-lwjgl.sh') }}
+
+      - name: Set up Java 8 (for LWJGL3 Ant build)
+        if: steps.has-android.outputs.exists == 'true' && steps.cache-lwjgl.outputs.cache-hit != 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+
+      - name: Install LWJGL3/OpenAL build tools
+        if: steps.has-android.outputs.exists == 'true' && steps.cache-lwjgl.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ant cmake ninja-build wget unzip
+
+      - name: Build or restore LWJGL3 & OpenAL Android natives
+        if: steps.has-android.outputs.exists == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          JAVA8_HOME="$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")"
+          export JAVA8_HOME
+          bash scripts/build-android-lwjgl.sh .android-natives-cache/arm64-v8a apps/android/app/src/main/jniLibs/arm64-v8a
+
+      - name: Build Android JNI library (arm64-v8a)
+        if: steps.has-android.outputs.exists == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --target aarch64-linux-android -p mcw-android
+          mkdir -p apps/android/app/src/main/jniLibs/arm64-v8a
+          cp target/aarch64-linux-android/release/libmcw_android.so apps/android/app/src/main/jniLibs/arm64-v8a/libmcw_android.so
+
+      - name: Set up Java 17
+        if: steps.has-android.outputs.exists == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        if: steps.has-android.outputs.exists == 'true'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Build and package Android APK
+        if: steps.has-android.outputs.exists == 'true'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          if [[ -n "$ANDROID_KEYSTORE_BASE64" ]]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > apps/android/release.keystore
+            gradle -p apps/android :lwjgl-bridge:jar :app:assembleRelease \
+              -Pandroid.injected.signing.store.file="$PWD/apps/android/release.keystore" \
+              -Pandroid.injected.signing.store.password="$ANDROID_KEYSTORE_PASSWORD" \
+              -Pandroid.injected.signing.key.alias="$ANDROID_KEY_ALIAS" \
+              -Pandroid.injected.signing.key.password="$ANDROID_KEY_PASSWORD"
+            cp apps/android/app/build/outputs/apk/release/app-release.apk dist/mcw-launcher-android-arm64-v8a.apk
+            rm -f apps/android/release.keystore
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 is not configured; building debug-signed Alpha APK."
+            gradle -p apps/android :lwjgl-bridge:jar :app:assembleDebug
+            cp apps/android/app/build/outputs/apk/debug/app-debug.apk dist/mcw-launcher-android-arm64-v8a.apk
+          fi
+          (cd dist && sha256sum mcw-launcher-android-arm64-v8a.apk > mcw-launcher-android-arm64-v8a.apk.sha256)
+          ls -lh dist/mcw-launcher-android-arm64-v8a.apk
+
+      - name: Upload Android release artifact
+        if: steps.has-android.outputs.exists == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: mcw-launcher-android-arm64-v8a
+          path: |
+            dist/mcw-launcher-android-arm64-v8a.apk
+            dist/mcw-launcher-android-arm64-v8a.apk.sha256
+          if-no-files-found: error
+
   publish-assets:
     name: Upload Assets to GitHub Release
-    needs: [release-gate, build, sign-windows]
-    if: ${{ !cancelled() && (needs.sign-windows.result == 'success' || needs.sign-windows.result == 'skipped') }}
+    needs: [release-gate, build, sign-windows, build-android]
+    if: ${{ !cancelled() && (needs.sign-windows.result == 'success' || needs.sign-windows.result == 'skipped') && (needs.build-android.result == 'success' || needs.build-android.result == 'skipped') }}
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
@@ -363,12 +498,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
-        run: >-
-          gh release upload "${{ needs.release-gate.outputs.tag }}"
-          release-assets/mcw-launcher-windows-x64.zip
-          release-assets/mcw-launcher-linux-x64.tar.gz
-          release-assets/mcw-launcher-macos-arm64.tar.gz
-          release-assets/mcw-launcher-macos-x64.tar.gz
-          release-assets/SHA256SUMS.txt
-          --repo "${{ github.repository }}"
-          --clobber
+        run: |
+          set -euo pipefail
+          ASSETS=(
+            release-assets/mcw-launcher-windows-x64.zip
+            release-assets/mcw-launcher-linux-x64.tar.gz
+            release-assets/mcw-launcher-macos-arm64.tar.gz
+            release-assets/mcw-launcher-macos-x64.tar.gz
+            release-assets/SHA256SUMS.txt
+          )
+          if [[ -f release-assets/mcw-launcher-android-arm64-v8a.apk ]]; then
+            ASSETS+=(release-assets/mcw-launcher-android-arm64-v8a.apk)
+          fi
+          gh release upload "${{ needs.release-gate.outputs.tag }}" "${ASSETS[@]}" --repo "${{ github.repository }}" --clobber
