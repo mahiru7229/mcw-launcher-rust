@@ -10,6 +10,10 @@ use zip::ZipArchive;
 
 pub const JRE8_ARM64_URL: &str = "https://github.com/PojavLauncherTeam/android-openjdk-build-multiarch/releases/download/jre8-40df388/jre8-arm64-20220811-release.tar.xz";
 pub const JRE17_ARM64_URL: &str = "https://github.com/PojavLauncherTeam/android-openjdk-build-multiarch/releases/download/jre17-ca01427/jre17-arm64-20220817-release.tar.xz";
+pub const JRE21_UNIVERSAL_URL: &str = "https://raw.githubusercontent.com/ZalithLauncher/ZalithLauncher2/main/ZalithLauncher/src/main/assets/runtimes/jre-21/universal.tar.xz";
+pub const JRE21_BIN_ARM64_URL: &str = "https://raw.githubusercontent.com/ZalithLauncher/ZalithLauncher2/main/ZalithLauncher/src/main/assets/runtimes/jre-21/bin-arm64.tar.xz";
+pub const JRE25_UNIVERSAL_URL: &str = "https://raw.githubusercontent.com/ZalithLauncher/ZalithLauncher2/main/ZalithLauncher/src/main/assets/runtimes/jre-25/universal.tar.xz";
+pub const JRE25_BIN_ARM64_URL: &str = "https://raw.githubusercontent.com/ZalithLauncher/ZalithLauncher2/main/ZalithLauncher/src/main/assets/runtimes/jre-25/bin-arm64.tar.xz";
 pub const MOBILEGLUES_LATEST_API: &str =
     "https://api.github.com/repos/MobileGL-Dev/MobileGlues-release/releases/latest";
 
@@ -129,6 +133,13 @@ fn find_jre_entry(jre_dir: &Path, name: String) -> Option<InstalledAndroidJre> {
 }
 
 pub fn scan_runtimes(runtimes_root: &Path) -> AndroidRuntimeStatus {
+    scan_runtimes_with_native_dir(runtimes_root, None)
+}
+
+pub fn scan_runtimes_with_native_dir(
+    runtimes_root: &Path,
+    app_native_lib_dir: Option<&Path>,
+) -> AndroidRuntimeStatus {
     let base = android_runtimes_dir(runtimes_root);
     let mut jres = Vec::new();
     if let Ok(rd) = fs::read_dir(base.join("jre")) {
@@ -203,6 +214,18 @@ pub fn scan_runtimes(runtimes_root: &Path) -> AndroidRuntimeStatus {
             }
         }
     }
+    if !has_so {
+        if let Some(native_dir) = app_native_lib_dir {
+            if let Ok(rd) = fs::read_dir(native_dir) {
+                has_so = rd.flatten().any(|entry| {
+                    let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    entry.path().is_file()
+                        && fname.starts_with("liblwjgl")
+                        && fname.ends_with(".so")
+                });
+            }
+        }
+    }
     jar_paths.sort();
 
     AndroidRuntimeStatus {
@@ -214,6 +237,27 @@ pub fn scan_runtimes(runtimes_root: &Path) -> AndroidRuntimeStatus {
             native_dir: lwjgl_dir.to_string_lossy().into_owned(),
         },
     }
+}
+
+pub fn select_best_jre_with_fallback(
+    jres: &[InstalledAndroidJre],
+    required_major: u32,
+    prefer_latest: bool,
+) -> Option<&InstalledAndroidJre> {
+    if jres.is_empty() {
+        return None;
+    }
+    if prefer_latest {
+        return jres.iter().max_by_key(|j| (j.major, &j.name));
+    }
+    jres.iter()
+        .find(|j| j.major == required_major)
+        .or_else(|| {
+            jres.iter()
+                .filter(|j| j.major >= required_major)
+                .min_by_key(|j| (j.major, &j.name))
+        })
+        .or_else(|| jres.iter().max_by_key(|j| (j.major, &j.name)))
 }
 
 fn safe_relative_path(raw: &Path) -> Result<PathBuf, String> {
@@ -411,41 +455,118 @@ pub fn extract_apk_arm64_libs(apk_path: &Path, dest_dir: &Path) -> Result<Vec<Pa
     Ok(extracted)
 }
 
+async fn install_split_jre(
+    runtimes_root: &Path,
+    client: &DownloadClient,
+    major: u32,
+    universal_url: &str,
+    bin_url: &str,
+) -> Result<InstalledAndroidJre, String> {
+    let base = android_runtimes_dir(runtimes_root).join("jre");
+    fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+    let univ_archive = base.join(format!(".download-jre-{major}-universal.tar.xz"));
+    let bin_archive = base.join(format!(".download-jre-{major}-bin-arm64.tar.xz"));
+    let dest_dir = base.join(format!("jre-{major}"));
+
+    client
+        .download_file(&DownloadRequest::new(universal_url, &univ_archive))
+        .await
+        .map_err(|e| format!("Failed downloading Android JRE {major} universal archive: {e}"))?;
+    if let Err(err) = client
+        .download_file(&DownloadRequest::new(bin_url, &bin_archive))
+        .await
+    {
+        let _ = fs::remove_file(&univ_archive);
+        return Err(format!(
+            "Failed downloading Android JRE {major} arm64 binary archive: {err}"
+        ));
+    }
+
+    if dest_dir.exists() {
+        let _ = fs::remove_dir_all(&dest_dir);
+    }
+    let res = extract_archive_safe(&univ_archive, &dest_dir)
+        .and_then(|()| extract_archive_safe(&bin_archive, &dest_dir));
+    let _ = fs::remove_file(&univ_archive);
+    let _ = fs::remove_file(&bin_archive);
+    res?;
+
+    find_jre_entry(&dest_dir, format!("jre-{major}")).ok_or_else(|| {
+        let _ = fs::remove_dir_all(&dest_dir);
+        format!("Downloaded split JRE {major} archive did not contain libjli.so")
+    })
+}
+
 pub async fn install_jre(
     runtimes_root: &Path,
     client: &DownloadClient,
     major: u32,
 ) -> Result<InstalledAndroidJre, String> {
-    let (url, ext) = match major {
-        8 => (JRE8_ARM64_URL, "tar.xz"),
-        17 => (JRE17_ARM64_URL, "tar.xz"),
-        other => {
-            return Err(format!(
-                "No built-in direct URL for Android JRE {other}. Use 'Import JRE (.tar.xz/.zip)' in the Runtime tab."
-            ));
+    if major == 0 {
+        let mut last_err = String::new();
+        for candidate in [25, 21, 17] {
+            match Box::pin(install_jre(runtimes_root, client, candidate)).await {
+                Ok(installed) => return Ok(installed),
+                Err(err) => last_err = err,
+            }
         }
-    };
-    let base = android_runtimes_dir(runtimes_root).join("jre");
-    fs::create_dir_all(&base).map_err(|e| e.to_string())?;
-    let archive_path = base.join(format!(".download-jre-{major}.{ext}"));
-    let dest_dir = base.join(format!("jre-{major}"));
-    let req = DownloadRequest::new(url, &archive_path);
-    client
-        .download_file(&req)
-        .await
-        .map_err(|e| format!("Failed downloading Android JRE {major}: {e}"))?;
-
-    if dest_dir.exists() {
-        let _ = fs::remove_dir_all(&dest_dir);
+        return Err(format!(
+            "Failed installing latest Android JRE fallback chain (25 -> 21 -> 17): {last_err}"
+        ));
     }
-    let extract_res = extract_archive_safe(&archive_path, &dest_dir);
-    let _ = fs::remove_file(&archive_path);
-    extract_res?;
+    match major {
+        8 | 17 => {
+            let url = if major == 8 {
+                JRE8_ARM64_URL
+            } else {
+                JRE17_ARM64_URL
+            };
+            let base = android_runtimes_dir(runtimes_root).join("jre");
+            fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+            let archive_path = base.join(format!(".download-jre-{major}.tar.xz"));
+            let dest_dir = base.join(format!("jre-{major}"));
+            let req = DownloadRequest::new(url, &archive_path);
+            client
+                .download_file(&req)
+                .await
+                .map_err(|e| format!("Failed downloading Android JRE {major}: {e}"))?;
 
-    find_jre_entry(&dest_dir, format!("jre-{major}")).ok_or_else(|| {
-        let _ = fs::remove_dir_all(&dest_dir);
-        format!("Downloaded JRE {major} archive did not contain libjli.so")
-    })
+            if dest_dir.exists() {
+                let _ = fs::remove_dir_all(&dest_dir);
+            }
+            let extract_res = extract_archive_safe(&archive_path, &dest_dir);
+            let _ = fs::remove_file(&archive_path);
+            extract_res?;
+
+            find_jre_entry(&dest_dir, format!("jre-{major}")).ok_or_else(|| {
+                let _ = fs::remove_dir_all(&dest_dir);
+                format!("Downloaded JRE {major} archive did not contain libjli.so")
+            })
+        }
+        21 => {
+            install_split_jre(
+                runtimes_root,
+                client,
+                21,
+                JRE21_UNIVERSAL_URL,
+                JRE21_BIN_ARM64_URL,
+            )
+            .await
+        }
+        25 => {
+            install_split_jre(
+                runtimes_root,
+                client,
+                25,
+                JRE25_UNIVERSAL_URL,
+                JRE25_BIN_ARM64_URL,
+            )
+            .await
+        }
+        other => Err(format!(
+            "No built-in direct URL for Android JRE {other}. Supported: 8, 17, 21, 25 (or 0 for latest). Use 'Import' for custom builds."
+        )),
+    }
 }
 
 pub async fn install_mobileglues(
@@ -595,12 +716,13 @@ pub fn patch_classpath_for_android(classpath: Vec<String>, lwjgl_jars: &[String]
     out.extend(lwjgl_jars.iter().cloned());
     for entry in classpath {
         let low = entry.to_ascii_lowercase();
+        let is_desktop_glfw = low.contains("lwjgl-glfw") && !low.contains("mcw-lwjgl-glfw");
         let is_desktop_native = low.contains("lwjgl")
             && (low.contains("natives-linux")
                 || low.contains("natives-windows")
                 || low.contains("natives-macos")
                 || low.contains("natives-osx"));
-        if !is_desktop_native {
+        if !is_desktop_native && !is_desktop_glfw {
             out.push(entry);
         }
     }
@@ -614,6 +736,7 @@ pub fn build_android_launch_env(
     natives_dir: &str,
     game_dir: &str,
     tmp_dir: &str,
+    app_native_lib_dir: Option<&str>,
 ) -> (Vec<(String, String)>, Vec<String>) {
     let mut env = vec![
         ("HOME".to_string(), game_dir.to_string()),
@@ -628,9 +751,13 @@ pub fn build_android_launch_env(
     }
     if let Some(r) = renderer {
         ld_dirs.push(r.lib_dir.clone());
+        env.push(("MCW_RENDERER_LIB".to_string(), r.lib_path.clone()));
         if r.name.to_ascii_lowercase().contains("mobileglues") {
             env.push(("MG_DIR_PATH".to_string(), r.lib_dir.clone()));
         }
+    }
+    if let Some(app_libs) = app_native_lib_dir.filter(|s| !s.is_empty()) {
+        ld_dirs.push(app_libs.to_string());
     }
     if lwjgl.installed || !lwjgl.native_dir.is_empty() {
         ld_dirs.push(lwjgl.native_dir.clone());
@@ -652,13 +779,20 @@ pub fn build_android_launch_env(
             extra_jvm.push(format!("-Dorg.lwjgl.opengl.libname={fname}"));
         }
     }
-    let lib_path_target = if lwjgl.installed {
-        &lwjgl.native_dir
-    } else {
-        natives_dir
-    };
-    if !lib_path_target.is_empty() {
-        extra_jvm.push(format!("-Dorg.lwjgl.librarypath={lib_path_target}"));
+    let mut lib_search: Vec<&str> = Vec::new();
+    if let Some(app_libs) = app_native_lib_dir.filter(|s| !s.is_empty()) {
+        lib_search.push(app_libs);
+    }
+    if lwjgl.installed && !lwjgl.native_dir.is_empty() {
+        lib_search.push(&lwjgl.native_dir);
+    }
+    if !natives_dir.is_empty() {
+        lib_search.push(natives_dir);
+    }
+    if !lib_search.is_empty() {
+        let joined = lib_search.join(":");
+        extra_jvm.push(format!("-Dorg.lwjgl.librarypath={joined}"));
+        extra_jvm.push(format!("-Djava.library.path={joined}"));
     }
     (env, extra_jvm)
 }
@@ -749,6 +883,78 @@ mod tests {
                 "/libs/lwjgl-3.3.3.jar",
                 "/libs/client.jar",
             ]
+        );
+    }
+
+    #[test]
+    fn selects_exact_jre_or_falls_back_to_latest_25() {
+        let mk = |major: u32| InstalledAndroidJre {
+            name: format!("jre-{major}"),
+            major,
+            root_dir: format!("/rt/jre-{major}"),
+            libjli_path: format!("/rt/jre-{major}/lib/jli/libjli.so"),
+            lib_dirs: vec![],
+        };
+        let jres = vec![mk(8), mk(17), mk(25)];
+        assert_eq!(
+            select_best_jre_with_fallback(&jres, 17, false)
+                .unwrap()
+                .major,
+            17
+        );
+        assert_eq!(
+            select_best_jre_with_fallback(&jres, 21, false)
+                .unwrap()
+                .major,
+            25
+        );
+        assert_eq!(
+            select_best_jre_with_fallback(&jres, 17, true)
+                .unwrap()
+                .major,
+            25
+        );
+    }
+
+    #[test]
+    fn strips_desktop_lwjgl_glfw_and_natives_from_classpath() {
+        let patched = patch_classpath_for_android(
+            vec![
+                "/libs/lwjgl-glfw-3.3.3.jar".into(),
+                "/libs/lwjgl-glfw-3.3.3-natives-linux.jar".into(),
+                "/libs/lwjgl-opengl-3.3.3.jar".into(),
+                "/libs/client.jar".into(),
+            ],
+            &["/android/lwjgl/mcw-lwjgl-glfw.jar".into()],
+        );
+        assert_eq!(
+            patched,
+            vec![
+                "/android/lwjgl/mcw-lwjgl-glfw.jar",
+                "/libs/lwjgl-opengl-3.3.3.jar",
+                "/libs/client.jar",
+            ]
+        );
+    }
+
+    #[test]
+    fn detects_bundled_lwjgl_natives_in_app_native_lib_dir() {
+        let dir = tempdir().unwrap();
+        let lwjgl_dir = android_runtimes_dir(dir.path()).join("lwjgl");
+        let app_libs = dir.path().join("native_libs");
+        fs::create_dir_all(&lwjgl_dir).unwrap();
+        fs::create_dir_all(&app_libs).unwrap();
+        fs::write(lwjgl_dir.join("mcw-lwjgl-glfw.jar"), b"jar").unwrap();
+        assert!(
+            !scan_runtimes_with_native_dir(dir.path(), Some(&app_libs))
+                .lwjgl
+                .installed
+        );
+        fs::write(app_libs.join("liblwjgl.so"), b"elf").unwrap();
+        assert!(
+            scan_runtimes_with_native_dir(dir.path(), Some(&app_libs))
+                .lwjgl
+                .installed
         );
     }
 }

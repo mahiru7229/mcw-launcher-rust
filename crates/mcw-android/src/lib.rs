@@ -77,10 +77,13 @@ pub struct AndroidLaunchPlan {
     pub env_vars: Vec<(String, String)>,
 }
 
+pub const MCW_RUNTIME_ACCESS_TOKEN_PLACEHOLDER: &str = "${MCW_RUNTIME_ACCESS_TOKEN}";
+
 pub struct McwAndroidCore {
     paths: LauncherPaths,
     rt: tokio::runtime::Runtime,
     client: DownloadClient,
+    app_native_lib_dir: Mutex<Option<PathBuf>>,
 }
 
 impl McwAndroidCore {
@@ -93,7 +96,22 @@ impl McwAndroidCore {
             .build()
             .map_err(|e| format!("Failed to start async runtime: {e}"))?;
         let client = DownloadClient::new().map_err(|e| e.to_string())?;
-        Ok(Self { paths, rt, client })
+        Ok(Self {
+            paths,
+            rt,
+            client,
+            app_native_lib_dir: Mutex::new(None),
+        })
+    }
+
+    pub fn set_native_lib_dir(&self, dir: PathBuf) {
+        if let Ok(mut guard) = self.app_native_lib_dir.lock() {
+            *guard = Some(dir);
+        }
+    }
+
+    fn native_lib_dir(&self) -> Option<PathBuf> {
+        self.app_native_lib_dir.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn dispatch(&self, action: &str, payload_json: &str) -> String {
@@ -381,13 +399,59 @@ impl McwAndroidCore {
                     .collect();
                 Ok(json!({ "installed": names }))
             }
+            "set_native_lib_dir" => {
+                let path = req_str(&payload, "path")?;
+                self.set_native_lib_dir(PathBuf::from(path));
+                Ok(json!({ "native_lib_dir": path }))
+            }
+            "resolve_play_auth" => {
+                let store = AccountStore::new(&self.paths);
+                let auth = match store.active_account().map_err(|e| e.to_string())? {
+                    None => OfflineAuth::authenticate("Player").map_err(|e| e.to_string())?,
+                    Some(acc) if acc.account_type == AccountSource::Offline => {
+                        OfflineAuth::authenticate(&acc.username).map_err(|e| e.to_string())?
+                    }
+                    Some(acc) => {
+                        let rt_token = store
+                            .load_refresh_token(&acc.uuid)
+                            .map_err(|e| format!("Microsoft session missing: {e}"))?;
+                        let login = self.rt.block_on(async {
+                            let ms = MicrosoftAuthClient::new().map_err(|e| e.to_string())?;
+                            let oauth = ms
+                                .refresh_microsoft_token(&rt_token)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            ms.complete_minecraft_chain(oauth)
+                                .await
+                                .map_err(|e| e.to_string())
+                        })?;
+                        if let Some(ref rotated) = login.refresh_token {
+                            let _ = store.store_refresh_token(&login.authentication.uuid, rotated);
+                        }
+                        login.authentication
+                    }
+                };
+                serde_json::to_value(auth).map_err(|e| e.to_string())
+            }
             "prepare_instance" => {
                 let id = req_str(&payload, "instance_id")?;
-                let plan = self.prepare_instance(id, Arc::new(NoopProgressSink))?;
+                let prefer_latest_jre = payload
+                    .get("prefer_latest_jre")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let plan = self.prepare_instance_with_options(
+                    id,
+                    prefer_latest_jre,
+                    Arc::new(NoopProgressSink),
+                )?;
                 serde_json::to_value(plan).map_err(|e| e.to_string())
             }
             "runtime_status" => {
-                let status = runtime::scan_runtimes(&self.paths.runtimes_root);
+                let native_dir = self.native_lib_dir();
+                let status = runtime::scan_runtimes_with_native_dir(
+                    &self.paths.runtimes_root,
+                    native_dir.as_deref(),
+                );
                 serde_json::to_value(status).map_err(|e| e.to_string())
             }
             "install_android_jre" => {
@@ -433,12 +497,18 @@ impl McwAndroidCore {
                     .join("logs")
                     .join("android-latest.log");
                 if !log_path.is_file() {
-                    return Ok(json!({ "text": "" }));
+                    return Ok(json!({ "text": "", "unsupported_class_version": false }));
                 }
                 let raw = fs::read_to_string(&log_path).map_err(|e| e.to_string())?;
                 let lines: Vec<&str> = raw.lines().collect();
                 let start = lines.len().saturating_sub(tail);
-                Ok(json!({ "text": lines[start..].join("\n") }))
+                let tail_owned: Vec<String> =
+                    lines[start..].iter().map(|s| (*s).to_string()).collect();
+                let unsupported = mcw_runtime::detect_unsupported_class_version(&tail_owned);
+                Ok(json!({
+                    "text": tail_owned.join("\n"),
+                    "unsupported_class_version": unsupported,
+                }))
             }
             other => Err(format!("Unknown action '{other}'")),
         }
@@ -449,14 +519,26 @@ impl McwAndroidCore {
         instance_id: &str,
         progress: Arc<dyn ProgressSink>,
     ) -> Result<AndroidLaunchPlan, String> {
+        self.prepare_instance_with_options(instance_id, false, progress)
+    }
+
+    pub fn prepare_instance_with_options(
+        &self,
+        instance_id: &str,
+        prefer_latest_jre: bool,
+        progress: Arc<dyn ProgressSink>,
+    ) -> Result<AndroidLaunchPlan, String> {
         let (instance, settings) = InstanceStore::new(&self.paths)
             .get_instance(instance_id)
             .map_err(|e| e.to_string())?;
 
         let loader_low = instance.mod_loader.name.trim().to_ascii_lowercase();
-        if matches!(loader_low.as_str(), "forge" | "neoforge") {
+        if !matches!(
+            loader_low.as_str(),
+            "vanilla" | "fabric" | "quilt" | "legacyfabric" | "legacy-fabric" | "legacy_fabric"
+        ) {
             return Err(format!(
-                "{} installers require the Android JRE runtime (Phase 2). Use Vanilla, Fabric, or Quilt for now.",
+                "Loader '{}' is not supported in Android Alpha yet. Use Vanilla, Fabric, Quilt, or Legacy Fabric.",
                 instance.mod_loader.name
             ));
         }
@@ -466,13 +548,26 @@ impl McwAndroidCore {
             .map_err(|e| e.to_string())?
         {
             Some(acc) => {
-                let auth = OfflineAuth::authenticate(&acc.username)
+                let base_auth = OfflineAuth::authenticate(&acc.username)
                     .unwrap_or_else(|_| OfflineAuth::authenticate("Player").unwrap());
+                // Never persist live Microsoft access tokens in android-launch-plan.json.
+                let access_token = if acc.account_type == AccountSource::Microsoft {
+                    MCW_RUNTIME_ACCESS_TOKEN_PLACEHOLDER.to_string()
+                } else {
+                    base_auth.access_token
+                };
+                let user_type = if acc.account_type == AccountSource::Microsoft {
+                    "msa".to_string()
+                } else {
+                    base_auth.user_type
+                };
                 (
                     mcw_models::account::Authentication {
                         player_name: acc.username,
                         uuid: acc.uuid,
-                        ..auth
+                        access_token,
+                        user_type,
+                        ..base_auth
                     },
                     acc.account_type,
                 )
@@ -585,17 +680,16 @@ impl McwAndroidCore {
             let natives_dir = self.paths.natives_dir(&metadata.id);
             fs::create_dir_all(&natives_dir).map_err(|e| e.to_string())?;
 
-            let rt_status = runtime::scan_runtimes(&self.paths.runtimes_root);
-            let selected_jre = rt_status
-                .jres
-                .iter()
-                .find(|j| j.major == required_java_major)
-                .or_else(|| {
-                    rt_status
-                        .jres
-                        .iter()
-                        .find(|j| j.major >= required_java_major)
-                });
+            let native_lib_dir = self.native_lib_dir();
+            let rt_status = runtime::scan_runtimes_with_native_dir(
+                &self.paths.runtimes_root,
+                native_lib_dir.as_deref(),
+            );
+            let selected_jre = runtime::select_best_jre_with_fallback(
+                &rt_status.jres,
+                required_java_major,
+                prefer_latest_jre,
+            );
             let selected_renderer = rt_status
                 .renderers
                 .iter()
@@ -668,6 +762,9 @@ impl McwAndroidCore {
                 &auth,
                 account_source,
             );
+            let native_lib_dir_str = native_lib_dir
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned());
             let (env_vars, android_jvm_args) = runtime::build_android_launch_env(
                 selected_jre,
                 selected_renderer,
@@ -675,6 +772,7 @@ impl McwAndroidCore {
                 &natives_str,
                 &game_dir_str,
                 &tmp_dir_str,
+                native_lib_dir_str.as_deref(),
             );
             let mut merged_jvm = android_jvm_args;
             merged_jvm.append(&mut jvm_args);
@@ -944,5 +1042,52 @@ mod tests {
         let resp = parse(&core.dispatch("does_not_exist", "{}"));
         assert_eq!(resp["ok"], false);
         assert!(resp["error"].as_str().unwrap().contains("does_not_exist"));
+    }
+
+    #[test]
+    fn resolves_offline_play_auth_and_detects_class_version_error_in_log() {
+        let dir = tempdir().unwrap();
+        let core = McwAndroidCore::new(dir.path().to_path_buf()).unwrap();
+
+        let fallback = parse(&core.dispatch("resolve_play_auth", "{}"));
+        assert_eq!(fallback["ok"], true);
+        assert_eq!(fallback["data"]["player_name"], "Player");
+
+        core.dispatch("add_offline_account", r#"{"username":"Alex"}"#);
+        let alex = parse(&core.dispatch("resolve_play_auth", "{}"));
+        assert_eq!(alex["data"]["player_name"], "Alex");
+        assert_eq!(alex["data"]["access_token"], "0");
+
+        let log_dir = core.paths.instance_dir("AlphaTest").join("logs");
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::write(
+            log_dir.join("android-latest.log"),
+            "java.lang.UnsupportedClassVersionError: compiled by a more recent version of the Java Runtime\n",
+        )
+        .unwrap();
+        let log_resp = parse(&core.dispatch("read_instance_log", r#"{"instance_id":"AlphaTest"}"#));
+        assert_eq!(log_resp["ok"], true);
+        assert_eq!(log_resp["data"]["unsupported_class_version"], true);
+    }
+
+    #[test]
+    fn validates_alpha_loaders_and_rejects_forge_before_network() {
+        let dir = tempdir().unwrap();
+        let core = McwAndroidCore::new(dir.path().to_path_buf()).unwrap();
+        for loader in ["vanilla", "fabric", "quilt", "legacyfabric"] {
+            let name = format!("Inst-{loader}");
+            let r = parse(&core.dispatch(
+                "create_instance",
+                &json!({ "name": name, "version_id": "1.20.4", "loader": loader }).to_string(),
+            ));
+            assert_eq!(r["ok"], true);
+        }
+        core.dispatch(
+            "create_instance",
+            r#"{"name":"ForgePack","version_id":"1.20.1","loader":"forge"}"#,
+        );
+        let err = parse(&core.dispatch("prepare_instance", r#"{"instance_id":"ForgePack"}"#));
+        assert_eq!(err["ok"], false);
+        assert!(err["error"].as_str().unwrap().contains("Android Alpha"));
     }
 }
