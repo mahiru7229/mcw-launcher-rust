@@ -59,11 +59,14 @@ class McwJsonTest {
         assertArrayEquals(
             arrayOf(
                 "java",
+                "-Xmx2048M",
+                "-Dos.name=Linux",
+                "-Dmcw.native.dir=/app/lib/arm64",
                 "-Djna.boot.library.path=/app/lib/arm64",
                 "-Djna.nosys=false",
                 "-Djna.nounpack=true",
-                "-Xmx2048M",
-                "-Dos.name=Linux",
+                "-Djava.library.path=/app/lib/arm64",
+                "-Dorg.lwjgl.librarypath=/app/lib/arm64",
                 "net.minecraft.client.main.Main",
                 "--username",
                 "Steve",
@@ -74,15 +77,32 @@ class McwJsonTest {
             """
             {
               "renderer_lib": "/rt/renderers/mobileglues/libmobileglues.so",
+              "natives_dir": "/cache/natives",
               "main_class": "net.minecraft.client.main.Main",
-              "jvm_args": ["-Dorg.lwjgl.opengl.libname=libmobileglues.so", "-Dorg.lwjgl.librarypath=/app/lib/arm64"],
+              "jvm_args": [
+                "-Djava.library.path=/data/app/old/lib/arm64:/cache/natives",
+                "-Dorg.lwjgl.opengl.libname=libmobileglues.so",
+                "-Dorg.lwjgl.librarypath=/data/app/old/lib/arm64",
+                "-Djava.library.path=/cache/natives"
+              ],
               "game_args": []
             }
             """.trimIndent(),
         )
-        val upgraded = buildJvmArgv(rendererPlan)
+        val upgraded = buildJvmArgv(rendererPlan, "/data/app/new/lib/arm64")
+        assertEquals(1, upgraded.count { it.startsWith("-Djava.library.path=") })
+        assertTrue(upgraded.contains("-Dmcw.native.dir=/data/app/new/lib/arm64"))
         assertTrue(upgraded.contains("-Dorg.lwjgl.opengl.libname=/rt/renderers/mobileglues/libmobileglues.so"))
-        assertTrue(upgraded.contains("-Dorg.lwjgl.librarypath=/app/lib/arm64:/rt/renderers/mobileglues"))
+        assertTrue(
+            upgraded.contains(
+                "-Djava.library.path=/rt/renderers/mobileglues:/data/app/new/lib/arm64:/cache/natives",
+            ),
+        )
+        assertTrue(
+            upgraded.contains(
+                "-Dorg.lwjgl.librarypath=/rt/renderers/mobileglues:/data/app/new/lib/arm64:/cache/natives",
+            ),
+        )
         val (keys, vals) = extractEnvArrays(plan)
         assertArrayEquals(arrayOf("JAVA_HOME", "LIBGL_ES"), keys)
         assertArrayEquals(arrayOf("/rt/jre-17", "3"), vals)

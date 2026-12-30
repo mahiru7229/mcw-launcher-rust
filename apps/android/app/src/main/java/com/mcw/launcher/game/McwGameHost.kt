@@ -13,35 +13,79 @@ fun buildJvmArgv(plan: JSONObject, nativeLibDir: String = ""): Array<String> {
     } else {
         ""
     }
-    var hasJnaPath = false
-    if (jvmArgs != null) {
-        for (i in 0 until jvmArgs.length()) {
-            val v = jvmArgs.getString(i)
-            if (v.startsWith("-Djna.boot.library.path=")) {
-                hasJnaPath = true
+    val nativesDir = plan.optNonNullString("natives_dir")
+
+    val existingExtraPaths = LinkedHashSet<String>()
+    var existingOpenGlLib = ""
+    var hasLibraryPathProp = false
+    var hasJnaPathProp = false
+
+    fun collectPathEntries(rawValue: String) {
+        rawValue.split(':').forEach { entry ->
+            val trimmed = entry.trim()
+            if (trimmed.isEmpty()) return@forEach
+            if (nativeLibDir.isNotBlank() && trimmed.startsWith("/data/app/") && trimmed != nativeLibDir) {
+                return@forEach
             }
+            existingExtraPaths.add(trimmed)
         }
     }
-    if (nativeLibDir.isNotBlank() && !hasJnaPath) {
-        args.add("-Djna.boot.library.path=$nativeLibDir")
-        args.add("-Djna.nosys=false")
-        args.add("-Djna.nounpack=true")
-    }
+
     if (jvmArgs != null) {
         for (i in 0 until jvmArgs.length()) {
             val raw = jvmArgs.getString(i)
-            val rewritten = when {
-                rendererLib.isNotBlank() && raw.startsWith("-Dorg.lwjgl.opengl.libname=") ->
-                    "-Dorg.lwjgl.opengl.libname=$rendererLib"
-                rendererDir.isNotBlank() && raw.startsWith("-Dorg.lwjgl.librarypath=") -> {
-                    val cur = raw.removePrefix("-Dorg.lwjgl.librarypath=")
-                    if (cur.split(':').any { it == rendererDir }) raw else "$raw:$rendererDir"
+            when {
+                raw.startsWith("-Djava.library.path=") -> {
+                    hasLibraryPathProp = true
+                    collectPathEntries(raw.removePrefix("-Djava.library.path="))
                 }
-                else -> raw
+                raw.startsWith("-Dorg.lwjgl.librarypath=") -> {
+                    hasLibraryPathProp = true
+                    collectPathEntries(raw.removePrefix("-Dorg.lwjgl.librarypath="))
+                }
+                raw.startsWith("-Djna.boot.library.path=") -> hasJnaPathProp = true
+                raw.startsWith("-Djna.nosys=") -> {}
+                raw.startsWith("-Djna.nounpack=") -> {}
+                raw.startsWith("-Dmcw.native.dir=") -> {}
+                raw.startsWith("-Dorg.lwjgl.opengl.libname=") -> {
+                    existingOpenGlLib = raw.removePrefix("-Dorg.lwjgl.opengl.libname=")
+                }
+                else -> args.add(raw)
             }
-            args.add(rewritten)
         }
     }
+
+    val searchSet = LinkedHashSet<String>()
+    if (rendererDir.isNotBlank()) searchSet.add(rendererDir)
+    if (nativeLibDir.isNotBlank()) searchSet.add(nativeLibDir)
+    searchSet.addAll(existingExtraPaths)
+    if (nativesDir.isNotBlank()) searchSet.add(nativesDir)
+    val searchPath = searchSet.joinToString(":")
+
+    if (nativeLibDir.isNotBlank()) {
+        args.add("-Dmcw.native.dir=$nativeLibDir")
+        args.add("-Djna.boot.library.path=$nativeLibDir")
+        args.add("-Djna.nosys=false")
+        args.add("-Djna.nounpack=true")
+    } else if (hasJnaPathProp && jvmArgs != null) {
+        for (i in 0 until jvmArgs.length()) {
+            val raw = jvmArgs.getString(i)
+            if (raw.startsWith("-Djna.boot.library.path=") || raw.startsWith("-Djna.nosys=") || raw.startsWith("-Djna.nounpack=")) {
+                args.add(raw)
+            }
+        }
+    }
+
+    if ((hasLibraryPathProp || searchSet.isNotEmpty()) && searchPath.isNotEmpty()) {
+        args.add("-Djava.library.path=$searchPath")
+        args.add("-Dorg.lwjgl.librarypath=$searchPath")
+    }
+
+    val finalOpenGlLib = if (rendererLib.isNotBlank()) rendererLib else existingOpenGlLib
+    if (finalOpenGlLib.isNotBlank()) {
+        args.add("-Dorg.lwjgl.opengl.libname=$finalOpenGlLib")
+    }
+
     val mainClass = plan.optString("main_class")
     if (mainClass.isNotBlank()) {
         args.add(mainClass)

@@ -841,6 +841,7 @@ pub fn build_android_launch_env(
         extra_jvm.push("--enable-native-access=ALL-UNNAMED".to_string());
     }
     if let Some(app_libs) = app_native_lib_dir.filter(|s| !s.is_empty()) {
+        extra_jvm.push(format!("-Dmcw.native.dir={app_libs}"));
         extra_jvm.push(format!("-Djna.boot.library.path={app_libs}"));
         extra_jvm.push("-Djna.nosys=false".to_string());
         extra_jvm.push("-Djna.nounpack=true".to_string());
@@ -1136,6 +1137,7 @@ mod tests {
             Some("/app/lib/arm64"),
         );
         assert!(extra_jvm.contains(&"--enable-native-access=ALL-UNNAMED".to_string()));
+        assert!(extra_jvm.contains(&"-Dmcw.native.dir=/app/lib/arm64".to_string()));
         assert!(extra_jvm.contains(&"-Djna.boot.library.path=/app/lib/arm64".to_string()));
         assert!(extra_jvm.contains(&"-Djna.nosys=false".to_string()));
         assert!(extra_jvm.contains(&"-Djna.nounpack=true".to_string()));

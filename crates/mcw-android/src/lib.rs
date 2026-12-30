@@ -774,8 +774,11 @@ impl McwAndroidCore {
                 &tmp_dir_str,
                 native_lib_dir_str.as_deref(),
             );
-            let mut merged_jvm = android_jvm_args;
-            merged_jvm.append(&mut jvm_args);
+            // Strip Mojang's desktop -Djava.library.path and append Android's args last so
+            // app_native_lib_dir, MobileGlues, and McwGlfwNative always take precedence.
+            jvm_args.retain(|a| !a.starts_with("-Djava.library.path="));
+            jvm_args.extend(android_jvm_args);
+            let merged_jvm = jvm_args;
 
             Ok::<AndroidLaunchPlan, String>(AndroidLaunchPlan {
                 version_id: metadata.id,

@@ -168,6 +168,97 @@ void mcw_set_cursor_grabbed(int grabbed) {
     pthread_mutex_unlock(&g_cb_lock);
 }
 
+typedef EGLDisplay (*mcw_eglGetDisplay_fn)(EGLNativeDisplayType);
+typedef EGLBoolean (*mcw_eglInitialize_fn)(EGLDisplay, EGLint *, EGLint *);
+typedef EGLBoolean (*mcw_eglChooseConfig_fn)(EGLDisplay, const EGLint *, EGLConfig *, EGLint, EGLint *);
+typedef EGLBoolean (*mcw_eglGetConfigAttrib_fn)(EGLDisplay, EGLConfig, EGLint, EGLint *);
+typedef EGLSurface (*mcw_eglCreateWindowSurface_fn)(EGLDisplay, EGLConfig, EGLNativeWindowType, const EGLint *);
+typedef EGLContext (*mcw_eglCreateContext_fn)(EGLDisplay, EGLConfig, EGLContext, const EGLint *);
+typedef EGLBoolean (*mcw_eglMakeCurrent_fn)(EGLDisplay, EGLSurface, EGLSurface, EGLContext);
+typedef EGLBoolean (*mcw_eglSwapBuffers_fn)(EGLDisplay, EGLSurface);
+typedef EGLBoolean (*mcw_eglSwapInterval_fn)(EGLDisplay, EGLint);
+typedef EGLBoolean (*mcw_eglDestroyContext_fn)(EGLDisplay, EGLContext);
+typedef EGLBoolean (*mcw_eglDestroySurface_fn)(EGLDisplay, EGLSurface);
+typedef EGLBoolean (*mcw_eglTerminate_fn)(EGLDisplay);
+typedef __eglMustCastToProperFunctionPointerType (*mcw_eglGetProcAddress_fn)(const char *);
+
+static struct {
+    int loaded;
+    int using_renderer;
+    mcw_eglGetDisplay_fn get_display;
+    mcw_eglInitialize_fn initialize;
+    mcw_eglChooseConfig_fn choose_config;
+    mcw_eglGetConfigAttrib_fn get_config_attrib;
+    mcw_eglCreateWindowSurface_fn create_window_surface;
+    mcw_eglCreateContext_fn create_context;
+    mcw_eglMakeCurrent_fn make_current;
+    mcw_eglSwapBuffers_fn swap_buffers;
+    mcw_eglSwapInterval_fn swap_interval;
+    mcw_eglDestroyContext_fn destroy_context;
+    mcw_eglDestroySurface_fn destroy_surface;
+    mcw_eglTerminate_fn terminate;
+    mcw_eglGetProcAddress_fn get_proc_address;
+} g_egl_api;
+
+static void *mcw_renderer_dlsym_locked(const char *name) {
+    if (!g_renderer_handle) {
+        const char *renderer_path = getenv("MCW_RENDERER_LIB");
+        if (renderer_path && renderer_path[0] != '\0') {
+            g_renderer_handle = dlopen(renderer_path, RTLD_LAZY | RTLD_GLOBAL);
+        }
+    }
+    return g_renderer_handle ? dlsym(g_renderer_handle, name) : NULL;
+}
+
+static void mcw_ensure_egl_api_locked(void) {
+    if (g_egl_api.loaded) return;
+    g_egl_api.loaded = 1;
+    void *s;
+    int hits = 0;
+
+    s = mcw_renderer_dlsym_locked("eglGetDisplay");
+    g_egl_api.get_display = s ? (mcw_eglGetDisplay_fn)s : eglGetDisplay;
+    if (s) hits++;
+    s = mcw_renderer_dlsym_locked("eglInitialize");
+    g_egl_api.initialize = s ? (mcw_eglInitialize_fn)s : eglInitialize;
+    if (s) hits++;
+    s = mcw_renderer_dlsym_locked("eglChooseConfig");
+    g_egl_api.choose_config = s ? (mcw_eglChooseConfig_fn)s : eglChooseConfig;
+    if (s) hits++;
+    s = mcw_renderer_dlsym_locked("eglGetConfigAttrib");
+    g_egl_api.get_config_attrib = s ? (mcw_eglGetConfigAttrib_fn)s : eglGetConfigAttrib;
+    if (s) hits++;
+    s = mcw_renderer_dlsym_locked("eglCreateWindowSurface");
+    g_egl_api.create_window_surface = s ? (mcw_eglCreateWindowSurface_fn)s : eglCreateWindowSurface;
+    if (s) hits++;
+    s = mcw_renderer_dlsym_locked("eglCreateContext");
+    g_egl_api.create_context = s ? (mcw_eglCreateContext_fn)s : eglCreateContext;
+    if (s) hits++;
+    s = mcw_renderer_dlsym_locked("eglMakeCurrent");
+    g_egl_api.make_current = s ? (mcw_eglMakeCurrent_fn)s : eglMakeCurrent;
+    if (s) hits++;
+    s = mcw_renderer_dlsym_locked("eglSwapBuffers");
+    g_egl_api.swap_buffers = s ? (mcw_eglSwapBuffers_fn)s : eglSwapBuffers;
+    if (s) hits++;
+    s = mcw_renderer_dlsym_locked("eglSwapInterval");
+    g_egl_api.swap_interval = s ? (mcw_eglSwapInterval_fn)s : eglSwapInterval;
+    if (s) hits++;
+    s = mcw_renderer_dlsym_locked("eglDestroyContext");
+    g_egl_api.destroy_context = s ? (mcw_eglDestroyContext_fn)s : eglDestroyContext;
+    if (s) hits++;
+    s = mcw_renderer_dlsym_locked("eglDestroySurface");
+    g_egl_api.destroy_surface = s ? (mcw_eglDestroySurface_fn)s : eglDestroySurface;
+    if (s) hits++;
+    s = mcw_renderer_dlsym_locked("eglTerminate");
+    g_egl_api.terminate = s ? (mcw_eglTerminate_fn)s : eglTerminate;
+    if (s) hits++;
+    s = mcw_renderer_dlsym_locked("eglGetProcAddress");
+    g_egl_api.get_proc_address = s ? (mcw_eglGetProcAddress_fn)s : eglGetProcAddress;
+    if (s) hits++;
+
+    g_egl_api.using_renderer = hits > 0 ? 1 : 0;
+}
+
 int mcw_egl_init(int req_width, int req_height) {
     (void)req_width;
     (void)req_height;
@@ -178,14 +269,15 @@ int mcw_egl_init(int req_width, int req_height) {
     }
 
     pthread_mutex_lock(&g_egl_lock);
+    mcw_ensure_egl_api_locked();
     if (g_egl_context != EGL_NO_CONTEXT && g_egl_surface != EGL_NO_SURFACE) {
         pthread_mutex_unlock(&g_egl_lock);
         return 1;
     }
 
     if (g_egl_display == EGL_NO_DISPLAY) {
-        g_egl_display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-        if (g_egl_display == EGL_NO_DISPLAY || !eglInitialize(g_egl_display, NULL, NULL)) {
+        g_egl_display = g_egl_api.get_display(EGL_DEFAULT_DISPLAY);
+        if (g_egl_display == EGL_NO_DISPLAY || !g_egl_api.initialize(g_egl_display, NULL, NULL)) {
             log_line_both("mcw_egl_init: eglInitialize failed");
             g_egl_display = EGL_NO_DISPLAY;
             pthread_mutex_unlock(&g_egl_lock);
@@ -206,17 +298,17 @@ int mcw_egl_init(int req_width, int req_height) {
     };
     EGLConfig config = NULL;
     EGLint num_configs = 0;
-    if (!eglChooseConfig(g_egl_display, config_attribs, &config, 1, &num_configs) || num_configs == 0) {
+    if (!g_egl_api.choose_config(g_egl_display, config_attribs, &config, 1, &num_configs) || num_configs == 0) {
         log_line_both("mcw_egl_init: eglChooseConfig failed");
         pthread_mutex_unlock(&g_egl_lock);
         return 0;
     }
 
     EGLint format = 0;
-    eglGetConfigAttrib(g_egl_display, config, EGL_NATIVE_VISUAL_ID, &format);
+    g_egl_api.get_config_attrib(g_egl_display, config, EGL_NATIVE_VISUAL_ID, &format);
     ANativeWindow_setBuffersGeometry(win, 0, 0, format);
 
-    g_egl_surface = eglCreateWindowSurface(g_egl_display, config, win, NULL);
+    g_egl_surface = g_egl_api.create_window_surface(g_egl_display, config, win, NULL);
     if (g_egl_surface == EGL_NO_SURFACE) {
         log_line_both("mcw_egl_init: eglCreateWindowSurface failed");
         pthread_mutex_unlock(&g_egl_lock);
@@ -224,62 +316,77 @@ int mcw_egl_init(int req_width, int req_height) {
     }
 
     const EGLint ctx_attribs[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
-    g_egl_context = eglCreateContext(g_egl_display, config, EGL_NO_CONTEXT, ctx_attribs);
+    g_egl_context = g_egl_api.create_context(g_egl_display, config, EGL_NO_CONTEXT, ctx_attribs);
     if (g_egl_context == EGL_NO_CONTEXT) {
         log_line_both("mcw_egl_init: eglCreateContext failed");
-        eglDestroySurface(g_egl_display, g_egl_surface);
+        g_egl_api.destroy_surface(g_egl_display, g_egl_surface);
         g_egl_surface = EGL_NO_SURFACE;
         pthread_mutex_unlock(&g_egl_lock);
         return 0;
     }
 
-    eglMakeCurrent(g_egl_display, g_egl_surface, g_egl_surface, g_egl_context);
+    g_egl_api.make_current(g_egl_display, g_egl_surface, g_egl_surface, g_egl_context);
+    int using_renderer = g_egl_api.using_renderer;
     pthread_mutex_unlock(&g_egl_lock);
+    char msg[256];
+    snprintf(
+        msg,
+        sizeof(msg),
+        "mcw_egl_init: context ready (%dx%d, renderer_egl=%d)",
+        req_width,
+        req_height,
+        using_renderer
+    );
+    log_line_both(msg);
     return 1;
 }
 
 int mcw_egl_make_current(int bind) {
     pthread_mutex_lock(&g_egl_lock);
+    mcw_ensure_egl_api_locked();
     if (g_egl_display == EGL_NO_DISPLAY) {
         pthread_mutex_unlock(&g_egl_lock);
         return 0;
     }
     EGLBoolean ok = bind
-        ? eglMakeCurrent(g_egl_display, g_egl_surface, g_egl_surface, g_egl_context)
-        : eglMakeCurrent(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        ? g_egl_api.make_current(g_egl_display, g_egl_surface, g_egl_surface, g_egl_context)
+        : g_egl_api.make_current(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     pthread_mutex_unlock(&g_egl_lock);
     return ok == EGL_TRUE ? 1 : 0;
 }
 
 void mcw_egl_swap_buffers(void) {
     pthread_mutex_lock(&g_egl_lock);
+    mcw_ensure_egl_api_locked();
     if (g_egl_display != EGL_NO_DISPLAY && g_egl_surface != EGL_NO_SURFACE) {
-        eglSwapBuffers(g_egl_display, g_egl_surface);
+        g_egl_api.swap_buffers(g_egl_display, g_egl_surface);
     }
     pthread_mutex_unlock(&g_egl_lock);
 }
 
 void mcw_egl_swap_interval(int interval) {
     pthread_mutex_lock(&g_egl_lock);
+    mcw_ensure_egl_api_locked();
     if (g_egl_display != EGL_NO_DISPLAY) {
-        eglSwapInterval(g_egl_display, interval);
+        g_egl_api.swap_interval(g_egl_display, interval);
     }
     pthread_mutex_unlock(&g_egl_lock);
 }
 
 void mcw_egl_destroy(void) {
     pthread_mutex_lock(&g_egl_lock);
+    mcw_ensure_egl_api_locked();
     if (g_egl_display != EGL_NO_DISPLAY) {
-        eglMakeCurrent(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        g_egl_api.make_current(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         if (g_egl_context != EGL_NO_CONTEXT) {
-            eglDestroyContext(g_egl_display, g_egl_context);
+            g_egl_api.destroy_context(g_egl_display, g_egl_context);
             g_egl_context = EGL_NO_CONTEXT;
         }
         if (g_egl_surface != EGL_NO_SURFACE) {
-            eglDestroySurface(g_egl_display, g_egl_surface);
+            g_egl_api.destroy_surface(g_egl_display, g_egl_surface);
             g_egl_surface = EGL_NO_SURFACE;
         }
-        eglTerminate(g_egl_display);
+        g_egl_api.terminate(g_egl_display);
         g_egl_display = EGL_NO_DISPLAY;
     }
     pthread_mutex_unlock(&g_egl_lock);
@@ -288,16 +395,12 @@ void mcw_egl_destroy(void) {
 void *mcw_gl_get_proc_address(const char *name) {
     if (!name || !name[0]) return NULL;
     pthread_mutex_lock(&g_egl_lock);
-    if (!g_renderer_handle) {
-        const char *renderer_path = getenv("MCW_RENDERER_LIB");
-        if (renderer_path && renderer_path[0] != '\0') {
-            g_renderer_handle = dlopen(renderer_path, RTLD_LAZY | RTLD_GLOBAL);
-        }
-    }
-    void *sym = g_renderer_handle ? dlsym(g_renderer_handle, name) : NULL;
+    mcw_ensure_egl_api_locked();
+    void *sym = mcw_renderer_dlsym_locked(name);
+    mcw_eglGetProcAddress_fn gpa = g_egl_api.get_proc_address;
     pthread_mutex_unlock(&g_egl_lock);
     if (sym) return sym;
-    return (void *)eglGetProcAddress(name);
+    return gpa ? (void *)gpa(name) : NULL;
 }
 
 typedef struct { int read_fd; } PipeReaderArgs;

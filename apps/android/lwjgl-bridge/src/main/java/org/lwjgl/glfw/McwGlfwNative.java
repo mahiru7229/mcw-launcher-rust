@@ -1,11 +1,26 @@
 package org.lwjgl.glfw;
 
+import java.io.File;
+
 public final class McwGlfwNative {
     static {
         try {
-            System.loadLibrary("mcw_gamehost");
-        } catch (UnsatisfiedLinkError ignored) {
-            // Already loaded in-process by GameActivity (:game).
+            String dir = System.getProperty("mcw.native.dir");
+            if (dir == null || dir.isEmpty()) {
+                dir = System.getenv("MCW_NATIVE_DIR");
+            }
+            if (dir != null && !dir.isEmpty()) {
+                File so = new File(dir, "libmcw_gamehost.so");
+                if (so.isFile()) {
+                    System.load(so.getAbsolutePath());
+                } else {
+                    System.loadLibrary("mcw_gamehost");
+                }
+            } else {
+                System.loadLibrary("mcw_gamehost");
+            }
+        } catch (UnsatisfiedLinkError err) {
+            System.err.println("[MCW-GLFW] Failed to load libmcw_gamehost.so: " + err.getMessage());
         }
     }
 
