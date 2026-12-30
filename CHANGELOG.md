@@ -2,6 +2,29 @@
 
 All notable changes to **MCW Launcher: Rust Edition** are documented in this file.
 
+## [1.5.0-alpha.1] - 2026-12-30
+
+First pre-release adding Android (`arm64-v8a`, branch `android`) and macOS (`arm64` / `x64`) platform support alongside the Localization Studio tool.
+
+### Added
+- **Android Alpha 1 (`arm64-v8a`, `mcw-android`, `apps/android`)**:
+  - Added `crates/mcw-android` JNI/JSON core bridge (`init`, `call`, `prepareInstance` with throttled progress callbacks) and Android `ring` AES-256-GCM token encryption fallback (`mcw-auth`).
+  - Added native Kotlin + Jetpack Compose Material 3 launcher (`apps/android/`) with `Instances`, `Mods`, `Accounts`, and `Runtime` tabs, supporting 4 initial Alpha loaders (**Vanilla**, **Fabric**, **Quilt**, **Legacy Fabric**), in-memory Microsoft OAuth token refresh before Play (`${MCW_RUNTIME_ACCESS_TOKEN}` placeholder on disk), and offline accounts.
+  - Added Android Runtime Manager (`crates/mcw-android/src/runtime.rs`) with 1-tap Android Bionic `arm64` JRE **8, 17, 21, 25** installation (including split `.tar.xz` archives for JRE 21/25), automatic fallback to latest installed JRE (`25 -> 21 -> 17`), MobileGlues renderer download/extraction, classpath patching, and `UnsupportedClassVersionError` log detection with 1-tap `Retry w/ JRE 25`.
+  - Added in-process `:game` JVM host (`apps/android/app/src/main/cpp/mcw_gamehost.c`, `dlopen(libjli.so)` + `JLI_Launch`), clean-room MIT LWJGL3/GLFW/EGL bridge (`apps/android/lwjgl-bridge/` -> `mcw-lwjgl-glfw.jar`), EGL ES 3 lifecycle, `onCursorGrabChanged` callback, and CI-built bundled OpenAL Soft (`libopenal.so`) + LWJGL3 Android natives (`scripts/build-android-lwjgl.sh`).
+  - Added Bedrock-style touch HUD (`TouchControls.kt`): Gameplay Mode (D-Pad/Joystick, look drag, hold-to-mine, tap-to-place, Hotbar 1–9) and automatic Inventory/Crafting Mode (`1x` pick/place, 320ms long-press split, `+1` drag-distribute across crafting slots, `Shift+LMB` quick-move, Drop/All), plus Android IME virtual keyboard forwarding (`MCW_EVENT_CHAR`).
+- **macOS Platform Support (`arm64` & `x64`)**:
+  - Added macOS `~/Library/Application Support/MCWLauncher` data path (`mcw-storage`), POSIX `kill(pid, 0)` run-lock checks, OS-split `keyring` (`mcw-auth`), `sysctl hw.memsize` / `vm_stat` memory detection, JDK bundle and Homebrew discovery, Adoptium `os=mac` provisioning, `system_profiler` GPU parsing, `macos` rule alias, and `-XstartOnFirstThread` injection (`mcw-runtime`, `mcw-minecraft`).
+  - Added `.app` bundle detection, macOS system fonts, clickable `.app` desktop shortcuts, and multi-OS/arch updater asset scoring (`mcw-updater`, `mcw-desktop`, `apps/updater`).
+- **Localization Studio & Live Translation Reload (`apps/translator`, `mcw-desktop`, `lang/`)**:
+  - Added `apps/translator` MCW Localization Studio GUI with live preview sync.
+  - Added live `lang/*.json` hot-reload with `--locale` / `--lang-dir` preview flags in `mcw-desktop` and completed 88 missing `vi-VN` translations.
+
+### Changed
+- **CI & Release Pipelines (`.github/workflows/ci.yml`, `.github/workflows/release.yml`)**:
+  - Added `macos-latest`, `android-core-check`, and `android-build` jobs to `.github/workflows/ci.yml` (triggered on `main` and `android` pushes).
+  - Added `macos-arm64`, `macos-x64`, and `build-android` (`mcw-launcher-android-arm64-v8a.apk`) jobs to `.github/workflows/release.yml`.
+
 ## [1.4.0] - 2026-12-28
 
 Consolidates `v1.4.0-beta.1`, `v1.4.0-beta.2`, and `v1.4.0-beta.3` into the stable `v1.4.0` release.

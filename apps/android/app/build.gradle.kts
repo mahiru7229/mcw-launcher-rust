@@ -13,8 +13,8 @@ android {
         minSdk = 26
         // shortcut: targetSdk 28 allows dlopen of downloaded JRE .so files on Android 10-15 sideloads
         targetSdk = 28
-        versionCode = 1
-        versionName = "1.4.0"
+        versionCode = 2
+        versionName = "1.5.0-alpha.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
