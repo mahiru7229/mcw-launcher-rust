@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: [windows-latest, ubuntu-latest, macos-latest]
 
     steps:
       - name: Checkout repository
@@ -47,3 +47,46 @@ jobs:
 
       - name: Run unit tests
         run: cargo test --workspace
+
+  android-core-check:
+    name: Check Core Crates (aarch64-linux-android)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Configure Android NDK linker
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [[ -z "$NDK_DIR" ]]; then
+            NDK_DIR="$(ls -d /usr/local/lib/android/sdk/ndk/* | sort -V | tail -n1)"
+          fi
+          NDK_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "Using Android NDK at: $NDK_DIR"
+          echo "CC_aarch64_linux_android=$NDK_BIN/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$NDK_BIN/llvm-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK_BIN/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+
+      - name: Check Android-targeted core crates
+        run: >-
+          cargo check --target aarch64-linux-android
+          -p mcw-models
+          -p mcw-storage
+          -p mcw-net
+          -p mcw-auth
+          -p mcw-runtime
+          -p mcw-minecraft
+          -p mcw-mods
+          -p mcw-providers
+          -p mcw-updater
