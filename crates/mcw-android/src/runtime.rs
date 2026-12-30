@@ -113,19 +113,33 @@ fn find_jre_entry(jre_dir: &Path, name: String) -> Option<InstalledAndroidJre> {
     .into_iter()
     .find(|p| p.is_file())?;
 
-    let lib_dirs: Vec<String> = [
-        "lib",
-        "lib/jli",
-        "lib/server",
-        "lib/aarch64",
-        "lib/aarch64/jli",
-        "lib/aarch64/server",
-    ]
-    .into_iter()
-    .map(|rel| jre_dir.join(rel))
-    .filter(|p| p.is_dir())
-    .map(|p| p.to_string_lossy().into_owned())
-    .collect();
+    // OpenJDK CreateExecutionEnvironment checks that LD_LIBRARY_PATH starts with
+    // "<jvm_dir>:<jre_lib_dir>" (e.g. lib/server:lib); wrong order triggers execv(bin/java).
+    let candidates: &[&str] = if jre_dir.join("lib").join("server").is_dir() {
+        &["lib/server", "lib", "lib/jli"]
+    } else if jre_dir.join("lib").join("aarch64").join("server").is_dir() {
+        &[
+            "lib/aarch64/server",
+            "lib/aarch64",
+            "lib/aarch64/jli",
+            "lib",
+        ]
+    } else {
+        &[
+            "lib/server",
+            "lib",
+            "lib/jli",
+            "lib/aarch64/server",
+            "lib/aarch64",
+            "lib/aarch64/jli",
+        ]
+    };
+    let lib_dirs: Vec<String> = candidates
+        .iter()
+        .map(|rel| rel.split('/').fold(jre_dir.to_path_buf(), |p, s| p.join(s)))
+        .filter(|p| p.is_dir())
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
 
     Some(InstalledAndroidJre {
         major: parse_jre_major(jre_dir, &name),
@@ -1080,5 +1094,40 @@ mod tests {
             .libjli_path
             .replace('\\', "/")
             .ends_with("lib/libjli.so"));
+    }
+
+    #[test]
+    fn orders_ld_library_path_with_server_before_lib_for_openjdk() {
+        let dir = tempdir().unwrap();
+        let jre25 = android_runtimes_dir(dir.path()).join("jre").join("jre-25");
+        fs::create_dir_all(jre25.join("lib").join("server")).unwrap();
+        fs::write(jre25.join("release"), "JAVA_VERSION=\"25.0.1\"\n").unwrap();
+        fs::write(jre25.join("lib").join("libjli.so"), b"elf").unwrap();
+        fs::write(jre25.join("lib").join("server").join("libjvm.so"), b"elf").unwrap();
+
+        let status = scan_runtimes(dir.path());
+        let (env, _) = build_android_launch_env(
+            Some(&status.jres[0]),
+            None,
+            &status.lwjgl,
+            "/natives",
+            "/game",
+            "/tmp",
+            Some("/app/lib/arm64"),
+        );
+        let ld = env
+            .iter()
+            .find(|(k, _)| k == "LD_LIBRARY_PATH")
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        let expected_prefix = format!(
+            "{}:{}",
+            jre25.join("lib").join("server").to_string_lossy(),
+            jre25.join("lib").to_string_lossy()
+        );
+        assert!(
+            ld == expected_prefix || ld.starts_with(&format!("{expected_prefix}:")),
+            "LD_LIBRARY_PATH '{ld}' did not start with '{expected_prefix}'"
+        );
     }
 }

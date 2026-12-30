@@ -6,14 +6,17 @@
 #include <android/log.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <jni.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define LOG_TAG "MCW-JVM"
@@ -533,6 +536,166 @@ static void free_c_argv(char **argv, int count) {
     free(argv);
 }
 
+static int file_exists(const char *path) {
+    struct stat st;
+    return path && stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static int ends_with(const char *s, const char *suffix) {
+    if (!s || !suffix) return 0;
+    size_t sl = strlen(s);
+    size_t fl = strlen(suffix);
+    return sl >= fl && strcmp(s + sl - fl, suffix) == 0;
+}
+
+static void derive_jre_home(const char *libjli_path, char *out, size_t out_sz) {
+    out[0] = '\0';
+    const char *env_home = getenv("JAVA_HOME");
+    if (env_home && env_home[0] != '\0') {
+        snprintf(out, out_sz, "%s", env_home);
+        return;
+    }
+    if (!libjli_path) return;
+    const char *marker = strstr(libjli_path, "/lib/");
+    if (marker) {
+        size_t len = (size_t)(marker - libjli_path);
+        if (len >= out_sz) len = out_sz - 1;
+        memcpy(out, libjli_path, len);
+        out[len] = '\0';
+    }
+}
+
+static void mcw_ensure_jre_ld_library_path(const char *jre_home) {
+    if (!jre_home || jre_home[0] == '\0') return;
+    char jvm_modern[1024];
+    char jvm_legacy[1024];
+    char prefix[2048];
+    snprintf(jvm_modern, sizeof(jvm_modern), "%s/lib/server/libjvm.so", jre_home);
+    snprintf(jvm_legacy, sizeof(jvm_legacy), "%s/lib/aarch64/server/libjvm.so", jre_home);
+
+    if (file_exists(jvm_modern)) {
+        snprintf(prefix, sizeof(prefix), "%s/lib/server:%s/lib", jre_home, jre_home);
+    } else if (file_exists(jvm_legacy)) {
+        snprintf(
+            prefix,
+            sizeof(prefix),
+            "%s/lib/aarch64/server:%s/lib/aarch64:%s/../lib/aarch64",
+            jre_home,
+            jre_home,
+            jre_home
+        );
+    } else {
+        return;
+    }
+
+    const char *cur = getenv("LD_LIBRARY_PATH");
+    size_t plen = strlen(prefix);
+    if (cur && strncmp(cur, prefix, plen) == 0 && (cur[plen] == '\0' || cur[plen] == ':')) {
+        return;
+    }
+
+    size_t new_len = plen + (cur && cur[0] ? strlen(cur) + 2 : 1);
+    char *updated = (char *)malloc(new_len);
+    if (!updated) return;
+    if (cur && cur[0] != '\0') {
+        snprintf(updated, new_len, "%s:%s", prefix, cur);
+    } else {
+        snprintf(updated, new_len, "%s", prefix);
+    }
+    setenv("LD_LIBRARY_PATH", updated, 1);
+    free(updated);
+
+    char msg[1024];
+    snprintf(msg, sizeof(msg), "Adjusted LD_LIBRARY_PATH prefix for OpenJDK: %s", prefix);
+    log_line_both(msg);
+}
+
+static void mcw_try_dlopen_log(const char *path, int warn_on_fail) {
+    if (!path || path[0] == '\0') return;
+    dlerror();
+    void *h = dlopen(path, RTLD_GLOBAL | RTLD_LAZY);
+    if (!h && warn_on_fail) {
+        const char *err = dlerror();
+        char msg[1024];
+        snprintf(msg, sizeof(msg), "preload dlopen('%s') failed: %s", path, err ? err : "unknown");
+        log_line_both(msg);
+    }
+}
+
+static void mcw_preload_jre_libs(const char *jre_home) {
+    if (!jre_home || jre_home[0] == '\0') return;
+    char jvm_path[1024];
+    char lib_dir[1024];
+    char msg[1024];
+    snprintf(jvm_path, sizeof(jvm_path), "%s/lib/server/libjvm.so", jre_home);
+    snprintf(lib_dir, sizeof(lib_dir), "%s/lib", jre_home);
+    if (!file_exists(jvm_path)) {
+        snprintf(jvm_path, sizeof(jvm_path), "%s/lib/aarch64/server/libjvm.so", jre_home);
+        snprintf(lib_dir, sizeof(lib_dir), "%s/lib/aarch64", jre_home);
+    }
+
+    mcw_try_dlopen_log("libc++_shared.so", 0);
+    if (file_exists(jvm_path)) {
+        dlerror();
+        if (dlopen(jvm_path, RTLD_GLOBAL | RTLD_LAZY)) {
+            snprintf(msg, sizeof(msg), "Preloaded libjvm: %s", jvm_path);
+            log_line_both(msg);
+        } else {
+            const char *err = dlerror();
+            snprintf(msg, sizeof(msg), "Preload libjvm('%s') failed: %s", jvm_path, err ? err : "unknown");
+            log_line_both(msg);
+        }
+    }
+
+    static const char *const k_core_libs[] = {
+        "libverify.so",
+        "libjava.so",
+        "libjimage.so",
+        "libzip.so",
+        "libnet.so",
+        "libnio.so",
+        "libawt.so",
+        "libawt_headless.so",
+        "libfreetype.so",
+        "libfontmanager.so",
+    };
+    char full_path[1280];
+    for (size_t i = 0; i < sizeof(k_core_libs) / sizeof(k_core_libs[0]); i++) {
+        snprintf(full_path, sizeof(full_path), "%s/%s", lib_dir, k_core_libs[i]);
+        if (file_exists(full_path)) {
+            mcw_try_dlopen_log(full_path, 0);
+        }
+    }
+
+    DIR *dir = opendir(lib_dir);
+    if (dir) {
+        struct dirent *ent;
+        while ((ent = readdir(dir)) != NULL) {
+            const char *name = ent->d_name;
+            if (!ends_with(name, ".so")) continue;
+            if (strcmp(name, "libjsig.so") == 0 || strcmp(name, "libawt_xawt.so") == 0) continue;
+            snprintf(full_path, sizeof(full_path), "%s/%s", lib_dir, name);
+            if (file_exists(full_path)) {
+                mcw_try_dlopen_log(full_path, 0);
+            }
+        }
+        closedir(dir);
+    }
+
+    mcw_try_dlopen_log("libopenal.so", 0);
+    mcw_try_dlopen_log("libfreetype.so", 0);
+}
+
+static void mcw_reset_signal_handlers(void) {
+    struct sigaction clean_sa;
+    memset(&clean_sa, 0, sizeof(clean_sa));
+    for (int sigid = SIGHUP; sigid < NSIG; sigid++) {
+        // Android warns on SIGSEGV -> SIG_DFL; JVM installs its own SIGSEGV handler during startup.
+        clean_sa.sa_handler = (sigid == SIGSEGV) ? SIG_IGN : SIG_DFL;
+        sigaction(sigid, &clean_sa, NULL);
+    }
+}
+
 JNIEXPORT jint JNICALL
 Java_com_mcw_launcher_game_McwGameHost_nativeLaunchJvm(
     JNIEnv *env,
@@ -582,6 +745,10 @@ Java_com_mcw_launcher_game_McwGameHost_nativeLaunchJvm(
 
     const char *libjli_path = (*env)->GetStringUTFChars(env, j_libjli_path, NULL);
     if (!libjli_path) return -11;
+    char jre_home[1024];
+    derive_jre_home(libjli_path, jre_home, sizeof(jre_home));
+    mcw_ensure_jre_ld_library_path(jre_home);
+
     char msg[1024];
     snprintf(msg, sizeof(msg), "Loading libjli: %s", libjli_path);
     log_line_both(msg);
@@ -596,6 +763,9 @@ Java_com_mcw_launcher_game_McwGameHost_nativeLaunchJvm(
         log_line_both(msg);
         return -11;
     }
+
+    mcw_preload_jre_libs(jre_home);
+    mcw_reset_signal_handlers();
 
     dlerror();
     JLI_Launch_fn jli_launch = (JLI_Launch_fn)dlsym(handle, "JLI_Launch");
@@ -621,7 +791,22 @@ Java_com_mcw_launcher_game_McwGameHost_nativeLaunchJvm(
 
     snprintf(msg, sizeof(msg), "Invoking JLI_Launch with %d args...", (int)argc);
     log_line_both(msg);
-    int rc = jli_launch((int)argc, c_argv, 0, NULL, 0, NULL, "", "", "java", "java", 0, 0, 0, 0);
+    int rc = jli_launch(
+        (int)argc,
+        c_argv,
+        0,
+        NULL,
+        0,
+        NULL,
+        "1.8.0-internal",
+        "1.8",
+        c_argv[0],
+        c_argv[0],
+        0,
+        1,
+        0,
+        0
+    );
     snprintf(msg, sizeof(msg), "JLI_Launch exited with code %d", rc);
     log_line_both(msg);
     free_c_argv(c_argv, (int)argc);
