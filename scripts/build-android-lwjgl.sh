@@ -10,6 +10,8 @@ CACHE_DIR="${1:-.android-natives-cache/arm64-v8a}"
 DEST_DIR="${2:-apps/android/app/src/main/jniLibs/arm64-v8a}"
 
 mkdir -p "$CACHE_DIR" "$DEST_DIR"
+CACHE_DIR="$(cd "$CACHE_DIR" && pwd)"
+DEST_DIR="$(cd "$DEST_DIR" && pwd)"
 
 if [[ -f "$CACHE_DIR/liblwjgl.so" && -f "$CACHE_DIR/libopenal.so" ]]; then
   echo "Reusing cached Android LWJGL3/OpenAL natives from $CACHE_DIR"
@@ -17,17 +19,50 @@ if [[ -f "$CACHE_DIR/liblwjgl.so" && -f "$CACHE_DIR/libopenal.so" ]]; then
   exit 0
 fi
 
-NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
-if [[ -z "$NDK_DIR" ]]; then
-  NDK_DIR="$(ls -d /usr/local/lib/android/sdk/ndk/* | sort -V | tail -n1)"
+# Prefer an NDK that still ships API 21 clang wrappers (upstream LWJGL3 defaults to API 21).
+NDK_DIR=""
+if [[ -n "${ANDROID_NDK_HOME:-}" && -x "${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang" ]]; then
+  NDK_DIR="${ANDROID_NDK_HOME}"
 fi
+if [[ -z "$NDK_DIR" ]]; then
+  for candidate in $(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V); do
+    if [[ -x "$candidate/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang" ]]; then
+      NDK_DIR="$candidate"
+      break
+    fi
+  done
+fi
+if [[ -z "$NDK_DIR" ]]; then
+  if [[ -n "${ANDROID_NDK_HOME:-}" && -d "${ANDROID_NDK_HOME}" ]]; then
+    NDK_DIR="${ANDROID_NDK_HOME}"
+  elif [[ -n "${ANDROID_NDK_LATEST_HOME:-}" && -d "${ANDROID_NDK_LATEST_HOME}" ]]; then
+    NDK_DIR="${ANDROID_NDK_LATEST_HOME}"
+  else
+    NDK_DIR="$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n1 || true)"
+  fi
+fi
+
+if [[ -z "$NDK_DIR" || ! -d "$NDK_DIR" ]]; then
+  echo "Error: could not locate Android NDK" >&2
+  exit 1
+fi
+
+NDK_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+NDK_API=21
+if [[ ! -x "$NDK_BIN/aarch64-linux-android21-clang" ]]; then
+  lowest_api="$(ls -1 "$NDK_BIN"/aarch64-linux-android*-clang 2>/dev/null | sed -E 's/.*aarch64-linux-android([0-9]+)-clang$/\1/' | sort -n | head -n1 || true)"
+  if [[ -n "$lowest_api" ]]; then
+    NDK_API="$lowest_api"
+  fi
+fi
+
 export ANDROID_NDK_HOME="$NDK_DIR"
 export ANDROID_NDK="$NDK_DIR"
 
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
-echo "Using Android NDK: $NDK_DIR"
+echo "Using Android NDK: $NDK_DIR (API $NDK_API)"
 echo "1/2 Building OpenAL Soft 1.24.2 (arm64-v8a)..."
 git clone --depth 1 --branch 1.24.2 https://github.com/kcat/openal-soft.git "$WORK_DIR/openal-soft"
 cmake -S "$WORK_DIR/openal-soft" -B "$WORK_DIR/openal-build" -G Ninja \
@@ -52,10 +87,23 @@ mkdir -p "$LWJGL_NATIVE/openal"
 cp -f "$CACHE_DIR/libopenal.so" "$LWJGL_NATIVE/openal/libopenal.so"
 
 pushd "$WORK_DIR/lwjgl3" >/dev/null
+# Keep our OpenAL Soft 1.24.2 build (avoid GNU wget -nc exit 1 when destination exists),
+# drop the unnecessary release JAR target, and align NDK API level if API 21 is absent.
+sed -i '/libopenal\.so/d' ci_build_android.bash
+sed -i 's/wget -nc /wget -q /g' ci_build_android.bash
+sed -i 's/yes | ant /ant /g' ci_build_android.bash
+sed -i 's/compile compile-native release/compile compile-native/g' ci_build_android.bash
+sed -i '/find bin\/RELEASE/d' ci_build_android.bash
+if [[ "$NDK_API" != "21" ]]; then
+  sed -i "s/21-clang/${NDK_API}-clang/g" ci_build_android.bash
+  sed -i "s/name=\"ndk.abi\" value=\"21\"/name=\"ndk.abi\" value=\"${NDK_API}\"/g" config/linux/build.xml
+fi
 export LWJGL_BUILD_ARCH=arm64
-bash ci_build_android.bash
-cp -f bin/out/*.so "$OLDPWD/$CACHE_DIR/"
+bash ci_build_android.bash </dev/null
+cp -f bin/out/*.so "$CACHE_DIR/"
 popd >/dev/null
 
+test -f "$CACHE_DIR/liblwjgl.so"
+test -f "$CACHE_DIR/libopenal.so"
 cp -f "$CACHE_DIR"/*.so "$DEST_DIR/"
 ls -lh "$DEST_DIR"
