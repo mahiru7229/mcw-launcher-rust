@@ -3,6 +3,7 @@ package org.lwjgl.glfw;
 import org.lwjgl.BufferUtils;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.system.SharedLibrary;
 
 import java.nio.ByteBuffer;
 import java.nio.DoubleBuffer;
@@ -232,6 +233,9 @@ public final class GLFW {
     private static double timeOriginSec = System.nanoTime() / 1_000_000_000.0;
     private static String clipboard = "";
     private static final Map<Integer, Integer> hints = new HashMap<>();
+    private static final Map<Long, Long> windowUserPointers = new HashMap<>();
+    private static final Map<Long, Long> monitorUserPointers = new HashMap<>();
+    private static final Map<Integer, Long> joystickUserPointers = new HashMap<>();
     private static final int[] keyStates = new int[GLFW_KEY_LAST + 1];
     private static final int[] mouseStates = new int[8];
 
@@ -275,7 +279,25 @@ public final class GLFW {
         return true;
     }
 
+    public static SharedLibrary getLibrary() { return null; }
+
     public static void glfwInitHint(int hint, int value) {}
+    public static void glfwInitAllocator(GLFWAllocator allocator) {}
+
+    public static void glfwGetVersion(IntBuffer major, IntBuffer minor, IntBuffer rev) {
+        if (major != null && major.hasRemaining()) major.put(major.position(), 3);
+        if (minor != null && minor.hasRemaining()) minor.put(minor.position(), 3);
+        if (rev != null && rev.hasRemaining()) rev.put(rev.position(), 3);
+    }
+
+    public static void glfwGetVersion(int[] major, int[] minor, int[] rev) {
+        if (major != null && major.length > 0) major[0] = 3;
+        if (minor != null && minor.length > 0) minor[0] = 3;
+        if (rev != null && rev.length > 0) rev[0] = 3;
+    }
+
+    public static boolean glfwExtensionSupported(CharSequence extension) { return false; }
+    public static boolean glfwExtensionSupported(ByteBuffer extension) { return false; }
 
     public static void glfwTerminate() {
         McwGlfwNative.nativeDestroyEgl();
@@ -381,7 +403,28 @@ public final class GLFW {
         if (windowFocusCallback != null) windowFocusCallback.invoke(window, true);
     }
     public static void glfwRequestWindowAttention(long window) {}
+    public static long glfwGetWindowMonitor(long window) { return 0L; }
     public static void glfwSetWindowMonitor(long window, long monitor, int x, int y, int w, int h, int rate) {}
+    public static float glfwGetWindowOpacity(long window) { return 1.0f; }
+    public static long glfwGetWindowUserPointer(long window) {
+        Long p = windowUserPointers.get(window);
+        return p == null ? 0L : p;
+    }
+    public static void glfwSetWindowUserPointer(long window, long pointer) {
+        windowUserPointers.put(window, pointer);
+    }
+    public static void glfwGetWindowFrameSize(long window, IntBuffer left, IntBuffer top, IntBuffer right, IntBuffer bottom) {
+        if (left != null && left.hasRemaining()) left.put(left.position(), 0);
+        if (top != null && top.hasRemaining()) top.put(top.position(), 0);
+        if (right != null && right.hasRemaining()) right.put(right.position(), 0);
+        if (bottom != null && bottom.hasRemaining()) bottom.put(bottom.position(), 0);
+    }
+    public static void glfwGetWindowFrameSize(long window, int[] left, int[] top, int[] right, int[] bottom) {
+        if (left != null && left.length > 0) left[0] = 0;
+        if (top != null && top.length > 0) top[0] = 0;
+        if (right != null && right.length > 0) right[0] = 0;
+        if (bottom != null && bottom.length > 0) bottom[0] = 0;
+    }
     public static int glfwGetWindowAttrib(long window, int attrib) {
         return attrib == GLFW_FOCUSED || attrib == GLFW_VISIBLE ? GLFW_TRUE : GLFW_FALSE;
     }
@@ -472,6 +515,24 @@ public final class GLFW {
         if (x != null && x.length > 0) x[0] = 1.0f;
         if (y != null && y.length > 0) y[0] = 1.0f;
     }
+    public static void glfwGetMonitorPhysicalSize(long monitor, IntBuffer widthMM, IntBuffer heightMM) {
+        if (widthMM != null && widthMM.hasRemaining()) widthMM.put(widthMM.position(), 150);
+        if (heightMM != null && heightMM.hasRemaining()) heightMM.put(heightMM.position(), 70);
+    }
+    public static void glfwGetMonitorPhysicalSize(long monitor, int[] widthMM, int[] heightMM) {
+        if (widthMM != null && widthMM.length > 0) widthMM[0] = 150;
+        if (heightMM != null && heightMM.length > 0) heightMM[0] = 70;
+    }
+    public static long glfwGetMonitorUserPointer(long monitor) {
+        Long p = monitorUserPointers.get(monitor);
+        return p == null ? 0L : p;
+    }
+    public static void glfwSetMonitorUserPointer(long monitor, long pointer) {
+        monitorUserPointers.put(monitor, pointer);
+    }
+    public static GLFWGammaRamp glfwGetGammaRamp(long monitor) { return null; }
+    public static void glfwSetGamma(long monitor, float gamma) {}
+    public static void glfwSetGammaRamp(long monitor, GLFWGammaRamp ramp) {}
 
     public static void glfwSetInputMode(long window, int mode, int value) {
         if (mode == GLFW_CURSOR) {
@@ -533,6 +594,19 @@ public final class GLFW {
 
     public static boolean glfwJoystickPresent(int jid) { return false; }
     public static boolean glfwJoystickIsGamepad(int jid) { return false; }
+    public static FloatBuffer glfwGetJoystickAxes(int jid) { return null; }
+    public static ByteBuffer glfwGetJoystickButtons(int jid) { return null; }
+    public static ByteBuffer glfwGetJoystickHats(int jid) { return null; }
+    public static String glfwGetJoystickName(int jid) { return null; }
+    public static String glfwGetJoystickGUID(int jid) { return null; }
+    public static String glfwGetGamepadName(int jid) { return null; }
+    public static long glfwGetJoystickUserPointer(int jid) {
+        Long p = joystickUserPointers.get(jid);
+        return p == null ? 0L : p;
+    }
+    public static void glfwSetJoystickUserPointer(int jid, long pointer) {
+        joystickUserPointers.put(jid, pointer);
+    }
     public static boolean glfwUpdateGamepadMappings(ByteBuffer string) { return false; }
     public static boolean glfwGetGamepadState(int jid, GLFWGamepadState state) { return false; }
 

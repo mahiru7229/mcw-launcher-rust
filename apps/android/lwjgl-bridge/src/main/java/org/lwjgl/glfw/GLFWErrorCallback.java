@@ -13,6 +13,16 @@ public abstract class GLFWErrorCallback implements GLFWErrorCallbackI, AutoClose
         };
     }
 
+    public static GLFWErrorCallback create(long functionPointer) {
+        return new GLFWErrorCallback() {
+            @Override public void invoke(int error, long description) {}
+        };
+    }
+
+    public static GLFWErrorCallback createSafe(long functionPointer) {
+        return functionPointer == 0L ? null : create(functionPointer);
+    }
+
     public static GLFWErrorCallback createPrint() {
         return createPrint(System.err);
     }
@@ -21,6 +31,14 @@ public abstract class GLFWErrorCallback implements GLFWErrorCallbackI, AutoClose
         return new GLFWErrorCallback() {
             @Override public void invoke(int error, long description) {
                 stream.println("[GLFW Error 0x" + Integer.toHexString(error) + "] " + getDescription(description));
+            }
+        };
+    }
+
+    public static GLFWErrorCallback createThrow() {
+        return new GLFWErrorCallback() {
+            @Override public void invoke(int error, long description) {
+                throw new IllegalStateException("GLFW error [0x" + Integer.toHexString(error) + "]: " + getDescription(description));
             }
         };
     }

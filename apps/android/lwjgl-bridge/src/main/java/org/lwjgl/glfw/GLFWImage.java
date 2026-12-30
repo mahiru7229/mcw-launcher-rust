@@ -1,6 +1,7 @@
 package org.lwjgl.glfw;
 
 import org.lwjgl.BufferUtils;
+import org.lwjgl.system.Checks;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.system.NativeResource;
@@ -57,6 +58,10 @@ public class GLFWImage extends Struct<GLFWImage> implements NativeResource {
         return new GLFWImage(address, null);
     }
 
+    public static GLFWImage createSafe(long address) {
+        return address == 0L ? null : new GLFWImage(address, null);
+    }
+
     public static Buffer malloc(int capacity) {
         return new Buffer(MemoryUtil.nmemAllocChecked(__checkMalloc(capacity, SIZEOF)), capacity);
     }
@@ -79,6 +84,38 @@ public class GLFWImage extends Struct<GLFWImage> implements NativeResource {
 
     public static Buffer create(long address, int capacity) {
         return new Buffer(address, capacity);
+    }
+
+    public static Buffer createSafe(long address, int capacity) {
+        return address == 0L ? null : new Buffer(address, capacity);
+    }
+
+    @Deprecated public static GLFWImage mallocStack() { return malloc(MemoryStack.stackGet()); }
+    @Deprecated public static GLFWImage callocStack() { return calloc(MemoryStack.stackGet()); }
+    @Deprecated public static GLFWImage mallocStack(MemoryStack stack) { return malloc(stack); }
+    @Deprecated public static GLFWImage callocStack(MemoryStack stack) { return calloc(stack); }
+    @Deprecated public static Buffer mallocStack(int capacity) { return malloc(capacity, MemoryStack.stackGet()); }
+    @Deprecated public static Buffer callocStack(int capacity) { return calloc(capacity, MemoryStack.stackGet()); }
+    @Deprecated public static Buffer mallocStack(int capacity, MemoryStack stack) { return malloc(capacity, stack); }
+    @Deprecated public static Buffer callocStack(int capacity, MemoryStack stack) { return calloc(capacity, stack); }
+
+    public static int nwidth(long struct) { return MemoryUtil.memGetInt(struct + WIDTH); }
+    public static int nheight(long struct) { return MemoryUtil.memGetInt(struct + HEIGHT); }
+    public static ByteBuffer npixels(long struct, int capacity) {
+        return MemoryUtil.memByteBufferSafe(MemoryUtil.memGetAddress(struct + PIXELS), capacity);
+    }
+    public static void nwidth(long struct, int value) { MemoryUtil.memPutInt(struct + WIDTH, value); }
+    public static void nheight(long struct, int value) { MemoryUtil.memPutInt(struct + HEIGHT, value); }
+    public static void npixels(long struct, ByteBuffer value) {
+        MemoryUtil.memPutAddress(struct + PIXELS, MemoryUtil.memAddressSafe(value));
+    }
+    public static void validate(long struct) {
+        Checks.check(MemoryUtil.memGetAddress(struct + PIXELS));
+    }
+
+    public GLFWImage set(GLFWImage src) {
+        MemoryUtil.memCopy(src.address(), address(), SIZEOF);
+        return this;
     }
 
     public GLFWImage width(int value) {

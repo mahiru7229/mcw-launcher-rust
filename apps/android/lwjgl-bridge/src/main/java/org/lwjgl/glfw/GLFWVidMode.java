@@ -38,6 +38,25 @@ public class GLFWVidMode extends Struct<GLFWVidMode> {
         return new GLFWVidMode(address, null);
     }
 
+    public static GLFWVidMode createSafe(long address) {
+        return address == 0L ? null : new GLFWVidMode(address, null);
+    }
+
+    public static Buffer create(long address, int capacity) {
+        return new Buffer(address, capacity);
+    }
+
+    public static Buffer createSafe(long address, int capacity) {
+        return address == 0L ? null : new Buffer(address, capacity);
+    }
+
+    public static int nwidth(long struct) { return MemoryUtil.memGetInt(struct + WIDTH); }
+    public static int nheight(long struct) { return MemoryUtil.memGetInt(struct + HEIGHT); }
+    public static int nredBits(long struct) { return MemoryUtil.memGetInt(struct + REDBITS); }
+    public static int ngreenBits(long struct) { return MemoryUtil.memGetInt(struct + GREENBITS); }
+    public static int nblueBits(long struct) { return MemoryUtil.memGetInt(struct + BLUEBITS); }
+    public static int nrefreshRate(long struct) { return MemoryUtil.memGetInt(struct + REFRESHRATE); }
+
     public static GLFWVidMode of(int w, int h, int r, int g, int b, int hz) {
         ByteBuffer buf = BufferUtils.createByteBuffer(SIZEOF);
         write(MemoryUtil.memAddress(buf), w, h, r, g, b, hz);
