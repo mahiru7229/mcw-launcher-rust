@@ -15,4 +15,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "MCWLauncherAndroid"
-include(":app")
+include(":app", ":lwjgl-bridge")

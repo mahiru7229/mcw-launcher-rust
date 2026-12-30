@@ -1,5 +1,8 @@
-// shortcut: single-surface in-process JLI_Launch host; add full GLFW/Caciocavallo/OpenAL shims after alpha smoke test
+// Clean-room MIT LWJGL3 / GLFW / EGL bridge host for MCW Launcher Android Alpha.
+// Binds Minecraft's org.lwjgl.glfw calls to SurfaceView (ANativeWindow), EGL ES 3, and MobileGlues.
 
+#include <EGL/egl.h>
+#include <GLES3/gl3.h>
 #include <android/log.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
@@ -21,6 +24,7 @@
 #define MCW_EVENT_MOUSE_BTN 2
 #define MCW_EVENT_CURSOR_POS 3
 #define MCW_EVENT_SCROLL 4
+#define MCW_EVENT_CHAR 5
 #define MCW_EVENT_QUEUE_CAP 256
 
 typedef struct {
@@ -36,18 +40,28 @@ static ANativeWindow *g_window = NULL;
 static int g_window_width = 0;
 static int g_window_height = 0;
 
+static pthread_mutex_t g_egl_lock = PTHREAD_MUTEX_INITIALIZER;
+static EGLDisplay g_egl_display = EGL_NO_DISPLAY;
+static EGLSurface g_egl_surface = EGL_NO_SURFACE;
+static EGLContext g_egl_context = EGL_NO_CONTEXT;
+static void *g_renderer_handle = NULL;
+
 static pthread_mutex_t g_event_lock = PTHREAD_MUTEX_INITIALIZER;
 static McwInputEvent g_events[MCW_EVENT_QUEUE_CAP];
 static int g_event_head = 0;
 static int g_event_tail = 0;
 
+static pthread_mutex_t g_cb_lock = PTHREAD_MUTEX_INITIALIZER;
+static JavaVM *g_jvm = NULL;
+static jobject g_cb_listener = NULL;
+static jmethodID g_cb_cursor_method = NULL;
+static volatile int g_cursor_grabbed = 0;
+
 static char g_log_path[1024];
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void append_log_file(const char *buf, size_t len) {
-    if (g_log_path[0] == '\0' || len == 0) {
-        return;
-    }
+    if (g_log_path[0] == '\0' || len == 0) return;
     pthread_mutex_lock(&g_log_lock);
     FILE *fp = fopen(g_log_path, "ab");
     if (fp != NULL) {
@@ -75,7 +89,6 @@ static void push_event(McwInputEvent ev) {
     pthread_mutex_unlock(&g_event_lock);
 }
 
-// Exported symbols for Android LWJGL/EGL shims.
 ANativeWindow *mcw_get_native_window(void) {
     pthread_mutex_lock(&g_window_lock);
     ANativeWindow *win = g_window;
@@ -114,9 +127,177 @@ int mcw_poll_input_event(int *type, int *a, int *b, double *x, double *y) {
     return 1;
 }
 
-typedef struct {
-    int read_fd;
-} PipeReaderArgs;
+void mcw_set_cursor_grabbed(int grabbed) {
+    int norm = grabbed ? 1 : 0;
+    g_cursor_grabbed = norm;
+
+    pthread_mutex_lock(&g_cb_lock);
+    JavaVM *jvm = g_jvm;
+    jobject listener = g_cb_listener;
+    jmethodID method = g_cb_cursor_method;
+    if (!jvm || !listener || !method) {
+        pthread_mutex_unlock(&g_cb_lock);
+        return;
+    }
+    JNIEnv *env = NULL;
+    int did_attach = 0;
+    jint status = (*jvm)->GetEnv(jvm, (void **)&env, JNI_VERSION_1_6);
+    if (status == JNI_EDETACHED) {
+        if ((*jvm)->AttachCurrentThread(jvm, &env, NULL) != JNI_OK || !env) {
+            pthread_mutex_unlock(&g_cb_lock);
+            return;
+        }
+        did_attach = 1;
+    } else if (status != JNI_OK || !env) {
+        pthread_mutex_unlock(&g_cb_lock);
+        return;
+    }
+    if ((*env)->PushLocalFrame(env, 4) == 0) {
+        (*env)->CallVoidMethod(env, listener, method, norm ? JNI_TRUE : JNI_FALSE);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+        (*env)->PopLocalFrame(env, NULL);
+    }
+    if (did_attach) {
+        (*jvm)->DetachCurrentThread(jvm);
+    }
+    pthread_mutex_unlock(&g_cb_lock);
+}
+
+int mcw_egl_init(int req_width, int req_height) {
+    (void)req_width;
+    (void)req_height;
+    ANativeWindow *win = mcw_get_native_window();
+    if (!win) {
+        log_line_both("mcw_egl_init: ANativeWindow is NULL");
+        return 0;
+    }
+
+    pthread_mutex_lock(&g_egl_lock);
+    if (g_egl_context != EGL_NO_CONTEXT && g_egl_surface != EGL_NO_SURFACE) {
+        pthread_mutex_unlock(&g_egl_lock);
+        return 1;
+    }
+
+    if (g_egl_display == EGL_NO_DISPLAY) {
+        g_egl_display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+        if (g_egl_display == EGL_NO_DISPLAY || !eglInitialize(g_egl_display, NULL, NULL)) {
+            log_line_both("mcw_egl_init: eglInitialize failed");
+            g_egl_display = EGL_NO_DISPLAY;
+            pthread_mutex_unlock(&g_egl_lock);
+            return 0;
+        }
+    }
+
+    const EGLint config_attribs[] = {
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+        EGL_RED_SIZE, 8,
+        EGL_GREEN_SIZE, 8,
+        EGL_BLUE_SIZE, 8,
+        EGL_ALPHA_SIZE, 8,
+        EGL_DEPTH_SIZE, 24,
+        EGL_STENCIL_SIZE, 8,
+        EGL_NONE
+    };
+    EGLConfig config = NULL;
+    EGLint num_configs = 0;
+    if (!eglChooseConfig(g_egl_display, config_attribs, &config, 1, &num_configs) || num_configs == 0) {
+        log_line_both("mcw_egl_init: eglChooseConfig failed");
+        pthread_mutex_unlock(&g_egl_lock);
+        return 0;
+    }
+
+    EGLint format = 0;
+    eglGetConfigAttrib(g_egl_display, config, EGL_NATIVE_VISUAL_ID, &format);
+    ANativeWindow_setBuffersGeometry(win, 0, 0, format);
+
+    g_egl_surface = eglCreateWindowSurface(g_egl_display, config, win, NULL);
+    if (g_egl_surface == EGL_NO_SURFACE) {
+        log_line_both("mcw_egl_init: eglCreateWindowSurface failed");
+        pthread_mutex_unlock(&g_egl_lock);
+        return 0;
+    }
+
+    const EGLint ctx_attribs[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
+    g_egl_context = eglCreateContext(g_egl_display, config, EGL_NO_CONTEXT, ctx_attribs);
+    if (g_egl_context == EGL_NO_CONTEXT) {
+        log_line_both("mcw_egl_init: eglCreateContext failed");
+        eglDestroySurface(g_egl_display, g_egl_surface);
+        g_egl_surface = EGL_NO_SURFACE;
+        pthread_mutex_unlock(&g_egl_lock);
+        return 0;
+    }
+
+    eglMakeCurrent(g_egl_display, g_egl_surface, g_egl_surface, g_egl_context);
+    pthread_mutex_unlock(&g_egl_lock);
+    return 1;
+}
+
+int mcw_egl_make_current(int bind) {
+    pthread_mutex_lock(&g_egl_lock);
+    if (g_egl_display == EGL_NO_DISPLAY) {
+        pthread_mutex_unlock(&g_egl_lock);
+        return 0;
+    }
+    EGLBoolean ok = bind
+        ? eglMakeCurrent(g_egl_display, g_egl_surface, g_egl_surface, g_egl_context)
+        : eglMakeCurrent(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    pthread_mutex_unlock(&g_egl_lock);
+    return ok == EGL_TRUE ? 1 : 0;
+}
+
+void mcw_egl_swap_buffers(void) {
+    pthread_mutex_lock(&g_egl_lock);
+    if (g_egl_display != EGL_NO_DISPLAY && g_egl_surface != EGL_NO_SURFACE) {
+        eglSwapBuffers(g_egl_display, g_egl_surface);
+    }
+    pthread_mutex_unlock(&g_egl_lock);
+}
+
+void mcw_egl_swap_interval(int interval) {
+    pthread_mutex_lock(&g_egl_lock);
+    if (g_egl_display != EGL_NO_DISPLAY) {
+        eglSwapInterval(g_egl_display, interval);
+    }
+    pthread_mutex_unlock(&g_egl_lock);
+}
+
+void mcw_egl_destroy(void) {
+    pthread_mutex_lock(&g_egl_lock);
+    if (g_egl_display != EGL_NO_DISPLAY) {
+        eglMakeCurrent(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (g_egl_context != EGL_NO_CONTEXT) {
+            eglDestroyContext(g_egl_display, g_egl_context);
+            g_egl_context = EGL_NO_CONTEXT;
+        }
+        if (g_egl_surface != EGL_NO_SURFACE) {
+            eglDestroySurface(g_egl_display, g_egl_surface);
+            g_egl_surface = EGL_NO_SURFACE;
+        }
+        eglTerminate(g_egl_display);
+        g_egl_display = EGL_NO_DISPLAY;
+    }
+    pthread_mutex_unlock(&g_egl_lock);
+}
+
+void *mcw_gl_get_proc_address(const char *name) {
+    if (!name || !name[0]) return NULL;
+    pthread_mutex_lock(&g_egl_lock);
+    if (!g_renderer_handle) {
+        const char *renderer_path = getenv("MCW_RENDERER_LIB");
+        if (renderer_path && renderer_path[0] != '\0') {
+            g_renderer_handle = dlopen(renderer_path, RTLD_LAZY | RTLD_GLOBAL);
+        }
+    }
+    void *sym = g_renderer_handle ? dlsym(g_renderer_handle, name) : NULL;
+    pthread_mutex_unlock(&g_egl_lock);
+    if (sym) return sym;
+    return (void *)eglGetProcAddress(name);
+}
+
+typedef struct { int read_fd; } PipeReaderArgs;
 
 static void *pipe_reader_thread(void *arg) {
     PipeReaderArgs *ctx = (PipeReaderArgs *)arg;
@@ -155,10 +336,7 @@ static void start_stdio_redirect(const char *log_path) {
     close(pipefd[1]);
 
     PipeReaderArgs *args = (PipeReaderArgs *)malloc(sizeof(PipeReaderArgs));
-    if (!args) {
-        close(pipefd[0]);
-        return;
-    }
+    if (!args) { close(pipefd[0]); return; }
     args->read_fd = pipefd[0];
     pthread_t tid;
     if (pthread_create(&tid, NULL, pipe_reader_thread, args) == 0) {
@@ -200,12 +378,47 @@ Java_com_mcw_launcher_game_McwGameHost_nativeSetSurface(
 }
 
 JNIEXPORT void JNICALL
+Java_com_mcw_launcher_game_McwGameHost_nativeRegisterCallback(
+    JNIEnv *env, jclass clazz, jobject listener
+) {
+    (void)clazz;
+    pthread_mutex_lock(&g_cb_lock);
+    if (g_cb_listener) {
+        (*env)->DeleteGlobalRef(env, g_cb_listener);
+        g_cb_listener = NULL;
+        g_cb_cursor_method = NULL;
+    }
+    if (listener != NULL) {
+        (*env)->GetJavaVM(env, &g_jvm);
+        jobject ref = (*env)->NewGlobalRef(env, listener);
+        jclass lcls = (*env)->GetObjectClass(env, listener);
+        jmethodID mid = lcls ? (*env)->GetMethodID(env, lcls, "onCursorGrabChanged", "(Z)V") : NULL;
+        if (ref && mid) {
+            g_cb_listener = ref;
+            g_cb_cursor_method = mid;
+        } else if (ref) {
+            (*env)->DeleteGlobalRef(env, ref);
+        }
+        if (lcls) (*env)->DeleteLocalRef(env, lcls);
+    }
+    pthread_mutex_unlock(&g_cb_lock);
+}
+
+JNIEXPORT void JNICALL
 Java_com_mcw_launcher_game_McwGameHost_nativePushKey(
     JNIEnv *env, jclass clazz, jint key_code, jint action
 ) {
-    (void)env;
-    (void)clazz;
+    (void)env; (void)clazz;
     McwInputEvent ev = {MCW_EVENT_KEY, (int)key_code, (int)action, 0.0, 0.0};
+    push_event(ev);
+}
+
+JNIEXPORT void JNICALL
+Java_com_mcw_launcher_game_McwGameHost_nativePushChar(
+    JNIEnv *env, jclass clazz, jint codepoint
+) {
+    (void)env; (void)clazz;
+    McwInputEvent ev = {MCW_EVENT_CHAR, (int)codepoint, 0, 0.0, 0.0};
     push_event(ev);
 }
 
@@ -213,8 +426,7 @@ JNIEXPORT void JNICALL
 Java_com_mcw_launcher_game_McwGameHost_nativePushMouseButton(
     JNIEnv *env, jclass clazz, jint button, jint action
 ) {
-    (void)env;
-    (void)clazz;
+    (void)env; (void)clazz;
     McwInputEvent ev = {MCW_EVENT_MOUSE_BTN, (int)button, (int)action, 0.0, 0.0};
     push_event(ev);
 }
@@ -223,8 +435,7 @@ JNIEXPORT void JNICALL
 Java_com_mcw_launcher_game_McwGameHost_nativePushCursorPos(
     JNIEnv *env, jclass clazz, jdouble x, jdouble y
 ) {
-    (void)env;
-    (void)clazz;
+    (void)env; (void)clazz;
     McwInputEvent ev = {MCW_EVENT_CURSOR_POS, 0, 0, (double)x, (double)y};
     push_event(ev);
 }
@@ -233,17 +444,92 @@ JNIEXPORT void JNICALL
 Java_com_mcw_launcher_game_McwGameHost_nativePushScroll(
     JNIEnv *env, jclass clazz, jdouble dx, jdouble dy
 ) {
-    (void)env;
-    (void)clazz;
+    (void)env; (void)clazz;
     McwInputEvent ev = {MCW_EVENT_SCROLL, 0, 0, (double)dx, (double)dy};
     push_event(ev);
 }
 
+// JNI bindings for clean-room org.lwjgl.glfw.McwGlfwNative
+JNIEXPORT jboolean JNICALL
+Java_org_lwjgl_glfw_McwGlfwNative_nativeInitEgl(JNIEnv *env, jclass clazz, jint width, jint height) {
+    (void)env; (void)clazz;
+    return mcw_egl_init((int)width, (int)height) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_lwjgl_glfw_McwGlfwNative_nativeMakeCurrent(JNIEnv *env, jclass clazz, jboolean bind) {
+    (void)env; (void)clazz;
+    return mcw_egl_make_current(bind ? 1 : 0) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_org_lwjgl_glfw_McwGlfwNative_nativeSwapBuffers(JNIEnv *env, jclass clazz) {
+    (void)env; (void)clazz;
+    mcw_egl_swap_buffers();
+}
+
+JNIEXPORT void JNICALL
+Java_org_lwjgl_glfw_McwGlfwNative_nativeSwapInterval(JNIEnv *env, jclass clazz, jint interval) {
+    (void)env; (void)clazz;
+    mcw_egl_swap_interval((int)interval);
+}
+
+JNIEXPORT void JNICALL
+Java_org_lwjgl_glfw_McwGlfwNative_nativeDestroyEgl(JNIEnv *env, jclass clazz) {
+    (void)env; (void)clazz;
+    mcw_egl_destroy();
+}
+
+JNIEXPORT jint JNICALL
+Java_org_lwjgl_glfw_McwGlfwNative_nativeGetWidth(JNIEnv *env, jclass clazz) {
+    (void)env; (void)clazz;
+    return (jint)mcw_get_window_width();
+}
+
+JNIEXPORT jint JNICALL
+Java_org_lwjgl_glfw_McwGlfwNative_nativeGetHeight(JNIEnv *env, jclass clazz) {
+    (void)env; (void)clazz;
+    return (jint)mcw_get_window_height();
+}
+
+JNIEXPORT void JNICALL
+Java_org_lwjgl_glfw_McwGlfwNative_nativeSetCursorGrabbed(JNIEnv *env, jclass clazz, jboolean grabbed) {
+    (void)env; (void)clazz;
+    mcw_set_cursor_grabbed(grabbed ? 1 : 0);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_lwjgl_glfw_McwGlfwNative_nativePollEvent(
+    JNIEnv *env, jclass clazz, jintArray out_ints, jdoubleArray out_doubles
+) {
+    (void)clazz;
+    if (!out_ints || !out_doubles) return JNI_FALSE;
+    int type = 0, a = 0, b = 0;
+    double x = 0.0, y = 0.0;
+    if (!mcw_poll_input_event(&type, &a, &b, &x, &y)) return JNI_FALSE;
+    jint iv[3] = {(jint)type, (jint)a, (jint)b};
+    jdouble dv[2] = {(jdouble)x, (jdouble)y};
+    (*env)->SetIntArrayRegion(env, out_ints, 0, 3, iv);
+    (*env)->SetDoubleArrayRegion(env, out_doubles, 0, 2, dv);
+    return JNI_TRUE;
+}
+
+JNIEXPORT jlong JNICALL
+Java_org_lwjgl_glfw_McwGlfwNative_nativeGetGlProcAddress(
+    JNIEnv *env, jclass clazz, jstring j_name
+) {
+    (void)clazz;
+    if (!j_name) return 0;
+    const char *name = (*env)->GetStringUTFChars(env, j_name, NULL);
+    if (!name) return 0;
+    void *addr = mcw_gl_get_proc_address(name);
+    (*env)->ReleaseStringUTFChars(env, j_name, name);
+    return (jlong)(uintptr_t)addr;
+}
+
 static void free_c_argv(char **argv, int count) {
     if (!argv) return;
-    for (int i = 0; i < count; i++) {
-        free(argv[i]);
-    }
+    for (int i = 0; i < count; i++) free(argv[i]);
     free(argv);
 }
 
@@ -259,15 +545,11 @@ Java_com_mcw_launcher_game_McwGameHost_nativeLaunchJvm(
     jobjectArray j_argv
 ) {
     (void)clazz;
-    if (!j_libjli_path || !j_working_dir || !j_argv) {
-        return -1;
-    }
+    if (!j_libjli_path || !j_working_dir || !j_argv) return -1;
 
     const char *log_file = j_log_file ? (*env)->GetStringUTFChars(env, j_log_file, NULL) : NULL;
     start_stdio_redirect(log_file);
-    if (j_log_file && log_file) {
-        (*env)->ReleaseStringUTFChars(env, j_log_file, log_file);
-    }
+    if (j_log_file && log_file) (*env)->ReleaseStringUTFChars(env, j_log_file, log_file);
 
     if (j_env_keys && j_env_vals) {
         jsize n_keys = (*env)->GetArrayLength(env, j_env_keys);
@@ -279,9 +561,7 @@ Java_com_mcw_launcher_game_McwGameHost_nativeLaunchJvm(
             if (jk && jv) {
                 const char *k = (*env)->GetStringUTFChars(env, jk, NULL);
                 const char *v = (*env)->GetStringUTFChars(env, jv, NULL);
-                if (k && v && k[0] != '\0') {
-                    setenv(k, v, 1);
-                }
+                if (k && v && k[0] != '\0') setenv(k, v, 1);
                 if (k) (*env)->ReleaseStringUTFChars(env, jk, k);
                 if (v) (*env)->ReleaseStringUTFChars(env, jv, v);
             }
@@ -301,9 +581,7 @@ Java_com_mcw_launcher_game_McwGameHost_nativeLaunchJvm(
     (*env)->ReleaseStringUTFChars(env, j_working_dir, working_dir);
 
     const char *libjli_path = (*env)->GetStringUTFChars(env, j_libjli_path, NULL);
-    if (!libjli_path) {
-        return -11;
-    }
+    if (!libjli_path) return -11;
     char msg[1024];
     snprintf(msg, sizeof(msg), "Loading libjli: %s", libjli_path);
     log_line_both(msg);
@@ -327,19 +605,12 @@ Java_com_mcw_launcher_game_McwGameHost_nativeLaunchJvm(
     }
 
     jsize argc = (*env)->GetArrayLength(env, j_argv);
-    if (argc <= 0) {
-        return -2;
-    }
+    if (argc <= 0) return -2;
     char **c_argv = (char **)calloc((size_t)argc, sizeof(char *));
-    if (!c_argv) {
-        return -3;
-    }
+    if (!c_argv) return -3;
     for (jsize i = 0; i < argc; i++) {
         jstring item = (jstring)(*env)->GetObjectArrayElement(env, j_argv, i);
-        if (!item) {
-            c_argv[i] = strdup("");
-            continue;
-        }
+        if (!item) { c_argv[i] = strdup(""); continue; }
         const char *utf = (*env)->GetStringUTFChars(env, item, NULL);
         c_argv[i] = strdup(utf ? utf : "");
         if (utf) (*env)->ReleaseStringUTFChars(env, item, utf);
@@ -348,14 +619,7 @@ Java_com_mcw_launcher_game_McwGameHost_nativeLaunchJvm(
 
     snprintf(msg, sizeof(msg), "Invoking JLI_Launch with %d args...", (int)argc);
     log_line_both(msg);
-    int rc = jli_launch(
-        (int)argc, c_argv,
-        0, NULL,
-        0, NULL,
-        "", "",
-        "java", "java",
-        0, 0, 0, 0
-    );
+    int rc = jli_launch((int)argc, c_argv, 0, NULL, 0, NULL, "", "", "java", "java", 0, 0, 0, 0);
     snprintf(msg, sizeof(msg), "JLI_Launch exited with code %d", rc);
     log_line_both(msg);
     free_c_argv(c_argv, (int)argc);

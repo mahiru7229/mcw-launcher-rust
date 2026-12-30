@@ -51,6 +51,16 @@ android {
     }
 }
 
+val copyLwjglBridgeJar = tasks.register<Copy>("copyLwjglBridgeJar") {
+    dependsOn(":lwjgl-bridge:jar")
+    from(project(":lwjgl-bridge").layout.buildDirectory.file("libs/mcw-lwjgl-glfw.jar"))
+    into(layout.projectDirectory.dir("src/main/assets/runtime"))
+}
+
+tasks.named("preBuild") {
+    dependsOn(copyLwjglBridgeJar)
+}
+
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2024.12.01"))
     implementation("androidx.compose.ui:ui")

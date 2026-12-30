@@ -48,5 +48,7 @@ apps/android/.gradle/
 apps/android/local.properties
 apps/android/**/build/
 apps/android/app/src/main/jniLibs/
+apps/android/app/src/main/assets/runtime/
+.android-natives-cache/
 *.apk
 *.aab
