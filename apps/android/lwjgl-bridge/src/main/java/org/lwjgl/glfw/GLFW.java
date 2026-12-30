@@ -439,10 +439,12 @@ public final class GLFW {
     public static GLFWVidMode glfwGetVideoMode(long monitor) {
         int sw = McwGlfwNative.nativeGetWidth();
         int sh = McwGlfwNative.nativeGetHeight();
-        return new GLFWVidMode(sw > 0 ? sw : windowWidth, sh > 0 ? sh : windowHeight, 8, 8, 8, 60);
+        return GLFWVidMode.of(sw > 0 ? sw : windowWidth, sh > 0 ? sh : windowHeight, 8, 8, 8, 60);
     }
     public static GLFWVidMode.Buffer glfwGetVideoModes(long monitor) {
-        return new GLFWVidMode.Buffer(new GLFWVidMode[] { glfwGetVideoMode(monitor) });
+        int sw = McwGlfwNative.nativeGetWidth();
+        int sh = McwGlfwNative.nativeGetHeight();
+        return GLFWVidMode.ofSingle(sw > 0 ? sw : windowWidth, sh > 0 ? sh : windowHeight, 8, 8, 8, 60);
     }
     public static void glfwGetMonitorPos(long monitor, IntBuffer x, IntBuffer y) {
         if (x != null && x.hasRemaining()) x.put(x.position(), 0);

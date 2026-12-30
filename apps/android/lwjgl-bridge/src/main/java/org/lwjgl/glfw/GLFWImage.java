@@ -1,82 +1,164 @@
 package org.lwjgl.glfw;
 
+import org.lwjgl.BufferUtils;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.system.NativeResource;
+import org.lwjgl.system.Struct;
+import org.lwjgl.system.StructBuffer;
 
 import java.nio.ByteBuffer;
 
-public class GLFWImage implements AutoCloseable {
-    private int width;
-    private int height;
-    private ByteBuffer pixels;
+public class GLFWImage extends Struct<GLFWImage> implements NativeResource {
+    public static final int SIZEOF = 16;
+    public static final int ALIGNOF = 8;
 
-    public static GLFWImage malloc() { return new GLFWImage(); }
-    public static GLFWImage malloc(MemoryStack stack) { return new GLFWImage(); }
-    public static GLFWImage calloc() { return new GLFWImage(); }
-    public static GLFWImage calloc(MemoryStack stack) { return new GLFWImage(); }
-    public static GLFWImage create() { return new GLFWImage(); }
+    public static final int WIDTH = 0;
+    public static final int HEIGHT = 4;
+    public static final int PIXELS = 8;
 
-    public static Buffer malloc(int capacity) { return new Buffer(capacity); }
-    public static Buffer malloc(int capacity, MemoryStack stack) { return new Buffer(capacity); }
-    public static Buffer calloc(int capacity) { return new Buffer(capacity); }
-    public static Buffer calloc(int capacity, MemoryStack stack) { return new Buffer(capacity); }
-    public static Buffer create(int capacity) { return new Buffer(capacity); }
+    protected GLFWImage(long address, ByteBuffer container) {
+        super(address, container);
+    }
 
-    public GLFWImage width(int value) { this.width = value; return this; }
-    public GLFWImage height(int value) { this.height = value; return this; }
-    public GLFWImage pixels(ByteBuffer value) { this.pixels = value; return this; }
-    public GLFWImage set(int width, int height, ByteBuffer pixels) {
-        this.width = width;
-        this.height = height;
-        this.pixels = pixels;
+    public GLFWImage(ByteBuffer container) {
+        super(MemoryUtil.memAddress(container), __checkContainer(container, SIZEOF));
+    }
+
+    @Override
+    protected GLFWImage create(long address, ByteBuffer container) {
+        return new GLFWImage(address, container);
+    }
+
+    @Override
+    public int sizeof() { return SIZEOF; }
+
+    public static GLFWImage malloc() {
+        return new GLFWImage(MemoryUtil.nmemAllocChecked(SIZEOF), null);
+    }
+
+    public static GLFWImage malloc(MemoryStack stack) {
+        return new GLFWImage(stack.nmalloc(ALIGNOF, SIZEOF), null);
+    }
+
+    public static GLFWImage calloc() {
+        return new GLFWImage(MemoryUtil.nmemCallocChecked(1, SIZEOF), null);
+    }
+
+    public static GLFWImage calloc(MemoryStack stack) {
+        return new GLFWImage(stack.ncalloc(ALIGNOF, 1, SIZEOF), null);
+    }
+
+    public static GLFWImage create() {
+        return new GLFWImage(BufferUtils.createByteBuffer(SIZEOF));
+    }
+
+    public static GLFWImage create(long address) {
+        return new GLFWImage(address, null);
+    }
+
+    public static Buffer malloc(int capacity) {
+        return new Buffer(MemoryUtil.nmemAllocChecked(__checkMalloc(capacity, SIZEOF)), capacity);
+    }
+
+    public static Buffer malloc(int capacity, MemoryStack stack) {
+        return new Buffer(stack.nmalloc(ALIGNOF, capacity * SIZEOF), capacity);
+    }
+
+    public static Buffer calloc(int capacity) {
+        return new Buffer(MemoryUtil.nmemCallocChecked(capacity, SIZEOF), capacity);
+    }
+
+    public static Buffer calloc(int capacity, MemoryStack stack) {
+        return new Buffer(stack.ncalloc(ALIGNOF, capacity, SIZEOF), capacity);
+    }
+
+    public static Buffer create(int capacity) {
+        return new Buffer(__create(capacity, SIZEOF));
+    }
+
+    public static Buffer create(long address, int capacity) {
+        return new Buffer(address, capacity);
+    }
+
+    public GLFWImage width(int value) {
+        MemoryUtil.memPutInt(address() + WIDTH, value);
         return this;
     }
 
-    public int width() { return width; }
-    public int height() { return height; }
-    public ByteBuffer pixels() { return pixels; }
+    public GLFWImage height(int value) {
+        MemoryUtil.memPutInt(address() + HEIGHT, value);
+        return this;
+    }
 
-    public void free() {}
+    public GLFWImage pixels(ByteBuffer value) {
+        MemoryUtil.memPutAddress(address() + PIXELS, MemoryUtil.memAddressSafe(value));
+        return this;
+    }
 
-    @Override
-    public void close() { free(); }
+    public GLFWImage set(int width, int height, ByteBuffer pixels) {
+        width(width);
+        height(height);
+        pixels(pixels);
+        return this;
+    }
 
-    public static class Buffer implements AutoCloseable {
-        private final GLFWImage[] items;
-        private int pos = 0;
+    public int width() { return MemoryUtil.memGetInt(address() + WIDTH); }
+    public int height() { return MemoryUtil.memGetInt(address() + HEIGHT); }
 
-        public Buffer(int capacity) {
-            this.items = new GLFWImage[Math.max(0, capacity)];
-            for (int i = 0; i < this.items.length; i++) {
-                this.items[i] = new GLFWImage();
-            }
+    public ByteBuffer pixels() {
+        return MemoryUtil.memByteBufferSafe(MemoryUtil.memGetAddress(address() + PIXELS), width() * height() * 4);
+    }
+
+    public ByteBuffer pixels(int capacity) {
+        return MemoryUtil.memByteBufferSafe(MemoryUtil.memGetAddress(address() + PIXELS), capacity);
+    }
+
+    public static class Buffer extends StructBuffer<GLFWImage, Buffer> implements NativeResource {
+        private static final GLFWImage ELEMENT_FACTORY = GLFWImage.create(-1L);
+
+        public Buffer(ByteBuffer container) {
+            super(container, container.remaining() / SIZEOF);
         }
 
-        public int position() { return pos; }
-        public int limit() { return items.length; }
-        public int remaining() { return Math.max(0, items.length - pos); }
+        public Buffer(long address, int cap) {
+            super(address, null, -1, 0, cap, cap);
+        }
 
-        public Buffer position(int newPosition) {
-            if (newPosition < 0 || newPosition > items.length) {
-                throw new IllegalArgumentException("Invalid position: " + newPosition);
-            }
-            this.pos = newPosition;
+        Buffer(long address, ByteBuffer container, int mark, int pos, int lim, int cap) {
+            super(address, container, mark, pos, lim, cap);
+        }
+
+        @Override
+        protected Buffer self() { return this; }
+
+        @Override
+        protected GLFWImage getElementFactory() { return ELEMENT_FACTORY; }
+
+        public int width() { return MemoryUtil.memGetInt(address() + WIDTH); }
+        public int height() { return MemoryUtil.memGetInt(address() + HEIGHT); }
+
+        public ByteBuffer pixels() {
+            return MemoryUtil.memByteBufferSafe(MemoryUtil.memGetAddress(address() + PIXELS), width() * height() * 4);
+        }
+
+        public ByteBuffer pixels(int capacity) {
+            return MemoryUtil.memByteBufferSafe(MemoryUtil.memGetAddress(address() + PIXELS), capacity);
+        }
+
+        public Buffer width(int value) {
+            MemoryUtil.memPutInt(address() + WIDTH, value);
             return this;
         }
 
-        public Buffer width(int value) { items[pos].width(value); return this; }
-        public Buffer height(int value) { items[pos].height(value); return this; }
-        public Buffer pixels(ByteBuffer value) { items[pos].pixels(value); return this; }
+        public Buffer height(int value) {
+            MemoryUtil.memPutInt(address() + HEIGHT, value);
+            return this;
+        }
 
-        public int width() { return items[pos].width(); }
-        public int height() { return items[pos].height(); }
-        public ByteBuffer pixels() { return items[pos].pixels(); }
-
-        public GLFWImage get() { return items[pos++]; }
-        public GLFWImage get(int index) { return items[index]; }
-
-        public void free() {}
-
-        @Override
-        public void close() { free(); }
+        public Buffer pixels(ByteBuffer value) {
+            MemoryUtil.memPutAddress(address() + PIXELS, MemoryUtil.memAddressSafe(value));
+            return this;
+        }
     }
 }
