@@ -131,6 +131,8 @@ object McwGameHost {
     external fun nativePushMouseButton(button: Int, action: Int)
     external fun nativePushCursorPos(x: Double, y: Double)
     external fun nativePushScroll(dx: Double, dy: Double)
+    external fun nativeGetFps(): Int
+    external fun nativeGetGlInfo(): String
     external fun nativeLaunchJvm(
         libjliPath: String,
         workingDir: String,

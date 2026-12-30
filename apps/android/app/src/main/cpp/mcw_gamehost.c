@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #define LOG_TAG "MCW-JVM"
@@ -47,6 +48,14 @@ static pthread_mutex_t g_egl_lock = PTHREAD_MUTEX_INITIALIZER;
 static EGLDisplay g_egl_display = EGL_NO_DISPLAY;
 static EGLSurface g_egl_surface = EGL_NO_SURFACE;
 static EGLContext g_egl_context = EGL_NO_CONTEXT;
+static EGLConfig g_egl_config = NULL;
+static EGLint g_egl_format = 0;
+static volatile int g_surface_dirty = 0;
+static volatile int g_surface_lost = 0;
+static volatile int g_current_fps = 0;
+static char g_gl_info[256] = "";
+static int64_t g_fps_window_start_ns = 0;
+static int g_fps_frames = 0;
 static void *g_renderer_handle = NULL;
 
 static pthread_mutex_t g_event_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -325,7 +334,28 @@ int mcw_egl_init(int req_width, int req_height) {
         return 0;
     }
 
+    g_egl_config = config;
+    g_egl_format = format;
+    g_surface_dirty = 0;
+    g_surface_lost = 0;
     g_egl_api.make_current(g_egl_display, g_egl_surface, g_egl_surface, g_egl_context);
+
+    typedef const GLubyte *(*mcw_glGetString_fn)(GLenum);
+    void *gs_sym = mcw_renderer_dlsym_locked("glGetString");
+    if (!gs_sym && g_egl_api.get_proc_address) {
+        gs_sym = (void *)g_egl_api.get_proc_address("glGetString");
+    }
+    mcw_glGetString_fn gs = gs_sym ? (mcw_glGetString_fn)gs_sym : glGetString;
+    const char *gl_ren = gs ? (const char *)gs(GL_RENDERER) : NULL;
+    const char *gl_ver = gs ? (const char *)gs(GL_VERSION) : NULL;
+    if (gl_ren && gl_ver) {
+        snprintf(g_gl_info, sizeof(g_gl_info), "%s | %s", gl_ren, gl_ver);
+    } else if (gl_ver) {
+        snprintf(g_gl_info, sizeof(g_gl_info), "%s", gl_ver);
+    } else {
+        snprintf(g_gl_info, sizeof(g_gl_info), "OpenGL ES 3.2");
+    }
+
     int using_renderer = g_egl_api.using_renderer;
     pthread_mutex_unlock(&g_egl_lock);
     char msg[256];
@@ -356,10 +386,51 @@ int mcw_egl_make_current(int bind) {
 }
 
 void mcw_egl_swap_buffers(void) {
+    if (g_surface_lost) {
+        usleep(30000);
+        return;
+    }
+
+    ANativeWindow *pending_win = NULL;
+    if (g_surface_dirty) {
+        pending_win = mcw_get_native_window();
+    }
+
     pthread_mutex_lock(&g_egl_lock);
     mcw_ensure_egl_api_locked();
+    if (g_surface_dirty && pending_win != NULL && g_egl_display != EGL_NO_DISPLAY &&
+        g_egl_context != EGL_NO_CONTEXT && g_egl_config != NULL) {
+        g_egl_api.make_current(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (g_egl_surface != EGL_NO_SURFACE) {
+            g_egl_api.destroy_surface(g_egl_display, g_egl_surface);
+            g_egl_surface = EGL_NO_SURFACE;
+        }
+        ANativeWindow_setBuffersGeometry(pending_win, 0, 0, g_egl_format);
+        g_egl_surface = g_egl_api.create_window_surface(g_egl_display, g_egl_config, pending_win, NULL);
+        if (g_egl_surface != EGL_NO_SURFACE) {
+            g_egl_api.make_current(g_egl_display, g_egl_surface, g_egl_surface, g_egl_context);
+            g_surface_dirty = 0;
+            log_line_both("mcw_egl_swap_buffers: rebound EGL surface after resume");
+        }
+    }
     if (g_egl_display != EGL_NO_DISPLAY && g_egl_surface != EGL_NO_SURFACE) {
         g_egl_api.swap_buffers(g_egl_display, g_egl_surface);
+        struct timespec ts;
+        if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+            int64_t now_ns = (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+            if (g_fps_window_start_ns == 0) {
+                g_fps_window_start_ns = now_ns;
+                g_fps_frames = 1;
+            } else {
+                g_fps_frames++;
+                int64_t elapsed = now_ns - g_fps_window_start_ns;
+                if (elapsed >= 1000000000LL) {
+                    g_current_fps = (int)((g_fps_frames * 1000000000LL) / elapsed);
+                    g_fps_window_start_ns = now_ns;
+                    g_fps_frames = 0;
+                }
+            }
+        }
     }
     pthread_mutex_unlock(&g_egl_lock);
 }
@@ -474,13 +545,34 @@ Java_com_mcw_launcher_game_McwGameHost_nativeSetSurface(
     }
     if (surface != NULL) {
         g_window = ANativeWindow_fromSurface(env, surface);
-        g_window_width = (int)width;
-        g_window_height = (int)height;
+        if (width > 0 && height > 0) {
+            g_window_width = (int)width;
+            g_window_height = (int)height;
+        }
+        g_surface_lost = 0;
+        g_surface_dirty = 1;
     } else {
-        g_window_width = 0;
-        g_window_height = 0;
+        // Keep last non-zero dimensions so Minecraft does not resize to 0x0 while backgrounded.
+        g_surface_lost = 1;
+        g_surface_dirty = 0;
     }
     pthread_mutex_unlock(&g_window_lock);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_mcw_launcher_game_McwGameHost_nativeGetFps(JNIEnv *env, jclass clazz) {
+    (void)env; (void)clazz;
+    return (jint)g_current_fps;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_mcw_launcher_game_McwGameHost_nativeGetGlInfo(JNIEnv *env, jclass clazz) {
+    (void)clazz;
+    pthread_mutex_lock(&g_egl_lock);
+    const char *info = g_gl_info[0] != '\0' ? g_gl_info : "OpenGL ES 3.2";
+    jstring out = (*env)->NewStringUTF(env, info);
+    pthread_mutex_unlock(&g_egl_lock);
+    return out;
 }
 
 JNIEXPORT void JNICALL
