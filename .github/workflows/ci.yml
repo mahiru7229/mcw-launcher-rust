@@ -48,8 +48,8 @@ jobs:
       - name: Run unit tests
         run: cargo test --workspace
 
-  android-core-check:
-    name: Check Core Crates (aarch64-linux-android)
+  android-build:
+    name: Build Android Core & Debug APK
     runs-on: ubuntu-latest
 
     steps:
@@ -90,3 +90,33 @@ jobs:
           -p mcw-mods
           -p mcw-providers
           -p mcw-updater
+          -p mcw-android
+
+      - name: Build Android JNI library (arm64-v8a)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --target aarch64-linux-android -p mcw-android
+          mkdir -p apps/android/app/src/main/jniLibs/arm64-v8a
+          cp target/aarch64-linux-android/release/libmcw_android.so apps/android/app/src/main/jniLibs/arm64-v8a/libmcw_android.so
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Test and build Android debug APK
+        run: gradle -p apps/android testDebugUnitTest assembleDebug
+
+      - name: Upload Android debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: mcw-launcher-android-debug-apk
+          path: apps/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
