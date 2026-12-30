@@ -1,0 +1,844 @@
+// shortcut: JSON-over-JNI bridge; switch to UniFFI only if high-frequency binary FFI calls are needed
+
+use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
+use jni::{JNIEnv, JavaVM};
+use mcw_auth::{AccountStore, MicrosoftAuthClient, OfflineAuth, StoredAccount};
+use mcw_minecraft::arguments::ArgumentContext;
+use mcw_minecraft::{
+    ArgumentBuilder, AssetManager, ClasspathBuilder, LibraryManager, LoaderKind, ModLoaderService,
+    VersionManifestService,
+};
+use mcw_models::account::AccountSource;
+use mcw_models::instance::ModLoader;
+use mcw_models::progress::{NoopProgressSink, ProgressEvent, ProgressSink, ProgressStage};
+use mcw_models::{APP_VERSION, LAUNCHER_NAME};
+use mcw_mods::ModManager;
+use mcw_net::{DownloadClient, DownloadRequest};
+use mcw_providers::{ApiCache, ModrinthClient, ModrinthSearchParams};
+use mcw_runtime::{
+    detect_available_memory_mb, detect_mods_required_java, detect_total_memory_mb, JavaMajorPolicy,
+};
+use mcw_storage::{atomic_write_json, InstanceStore, LauncherPaths};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+static CORE: OnceLock<Mutex<Option<Arc<McwAndroidCore>>>> = OnceLock::new();
+
+fn core_slot() -> &'static Mutex<Option<Arc<McwAndroidCore>>> {
+    CORE.get_or_init(|| Mutex::new(None))
+}
+
+fn ok_json<T: Serialize>(data: T) -> String {
+    match serde_json::to_value(data) {
+        Ok(val) => json!({ "ok": true, "data": val }).to_string(),
+        Err(e) => err_json(format!("Serialization error: {e}")),
+    }
+}
+
+fn err_json(msg: impl Into<String>) -> String {
+    json!({ "ok": false, "error": msg.into() }).to_string()
+}
+
+fn req_str<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("Missing or empty string field '{key}'"))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AndroidLaunchPlan {
+    pub version_id: String,
+    pub main_class: String,
+    pub working_dir: String,
+    pub natives_dir: String,
+    pub required_java_major: u32,
+    pub classpath: Vec<String>,
+    pub jvm_args: Vec<String>,
+    pub game_args: Vec<String>,
+    pub android_runtime_ready: bool,
+}
+
+pub struct McwAndroidCore {
+    paths: LauncherPaths,
+    rt: tokio::runtime::Runtime,
+    client: DownloadClient,
+}
+
+impl McwAndroidCore {
+    pub fn new(root: PathBuf) -> Result<Self, String> {
+        let paths = LauncherPaths::portable(root);
+        paths.initialize().map_err(|e| e.to_string())?;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|e| format!("Failed to start async runtime: {e}"))?;
+        let client = DownloadClient::new().map_err(|e| e.to_string())?;
+        Ok(Self { paths, rt, client })
+    }
+
+    pub fn dispatch(&self, action: &str, payload_json: &str) -> String {
+        match self.dispatch_inner(action, payload_json) {
+            Ok(val) => ok_json(val),
+            Err(err) => err_json(err),
+        }
+    }
+
+    fn plan_path(&self, instance_id: &str) -> PathBuf {
+        self.paths
+            .instance_dir(instance_id)
+            .join(".mcw")
+            .join("android-launch-plan.json")
+    }
+
+    fn dispatch_inner(&self, action: &str, payload_json: &str) -> Result<Value, String> {
+        let payload: Value = if payload_json.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(payload_json).map_err(|e| format!("Invalid JSON payload: {e}"))?
+        };
+
+        match action {
+            "system_info" => Ok(json!({
+                "root": self.paths.project_root.to_string_lossy(),
+                "total_memory_mb": detect_total_memory_mb(),
+                "available_memory_mb": detect_available_memory_mb(),
+                "arch": std::env::consts::ARCH,
+                "app_version": APP_VERSION,
+            })),
+            "list_instances" => {
+                let list = InstanceStore::new(&self.paths)
+                    .list_instances()
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_value(list).map_err(|e| e.to_string())
+            }
+            "create_instance" => {
+                let name = req_str(&payload, "name")?;
+                let version_id = req_str(&payload, "version_id")?;
+                let loader_name = payload
+                    .get("loader")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("vanilla")
+                    .to_ascii_lowercase();
+                let loader_version = payload
+                    .get("loader_version")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(if loader_name == "vanilla" {
+                        "-1"
+                    } else {
+                        "latest"
+                    });
+                let loader = ModLoader {
+                    name: loader_name,
+                    version: loader_version.to_string(),
+                };
+                let (inst, _) = InstanceStore::new(&self.paths)
+                    .create_instance(name, version_id, loader)
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_value(inst).map_err(|e| e.to_string())
+            }
+            "delete_instance" => {
+                let id = req_str(&payload, "instance_id")?;
+                InstanceStore::new(&self.paths)
+                    .delete_instance(id)
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({ "deleted": id }))
+            }
+            "get_launch_plan" => {
+                let id = req_str(&payload, "instance_id")?;
+                let path = self.plan_path(id);
+                if !path.is_file() {
+                    return Ok(Value::Null);
+                }
+                let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+                serde_json::from_str(&raw).map_err(|e| e.to_string())
+            }
+            "list_accounts" => {
+                let list = AccountStore::new(&self.paths)
+                    .list()
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_value(list).map_err(|e| e.to_string())
+            }
+            "add_offline_account" => {
+                let username = req_str(&payload, "username")?;
+                let auth = OfflineAuth::authenticate(username).map_err(|e| e.to_string())?;
+                let acc = StoredAccount {
+                    uuid: auth.uuid,
+                    username: auth.player_name,
+                    account_type: AccountSource::Offline,
+                    skin_url: None,
+                    active: true,
+                };
+                let saved = AccountStore::new(&self.paths)
+                    .upsert(acc, true)
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_value(saved).map_err(|e| e.to_string())
+            }
+            "set_active_account" => {
+                let id = req_str(&payload, "uuid")?;
+                let store = AccountStore::new(&self.paths);
+                let acc = store.find(id).map_err(|e| e.to_string())?;
+                let saved = store.upsert(acc, true).map_err(|e| e.to_string())?;
+                serde_json::to_value(saved).map_err(|e| e.to_string())
+            }
+            "remove_account" => {
+                let id = req_str(&payload, "uuid")?;
+                let removed = AccountStore::new(&self.paths)
+                    .remove(id)
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_value(removed).map_err(|e| e.to_string())
+            }
+            "ms_device_code_start" => {
+                let dc = self.rt.block_on(async {
+                    MicrosoftAuthClient::new()
+                        .map_err(|e| e.to_string())?
+                        .request_device_code()
+                        .await
+                        .map_err(|e| e.to_string())
+                })?;
+                serde_json::to_value(dc).map_err(|e| e.to_string())
+            }
+            "ms_device_code_poll" => {
+                let device_code = req_str(&payload, "device_code")?.to_string();
+                let interval = payload
+                    .get("interval")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(5);
+                let expires_in = payload
+                    .get("expires_in")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(900);
+                let login = self.rt.block_on(async {
+                    let ms = MicrosoftAuthClient::new().map_err(|e| e.to_string())?;
+                    let oauth = ms
+                        .poll_device_code(&device_code, interval, expires_in)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    ms.complete_minecraft_chain(oauth)
+                        .await
+                        .map_err(|e| e.to_string())
+                })?;
+                let store = AccountStore::new(&self.paths);
+                if let Some(ref rt) = login.refresh_token {
+                    store
+                        .store_refresh_token(&login.authentication.uuid, rt)
+                        .map_err(|e| e.to_string())?;
+                }
+                let acc = StoredAccount {
+                    uuid: login.authentication.uuid,
+                    username: login.profile.name.clone(),
+                    account_type: AccountSource::Microsoft,
+                    skin_url: login.profile.active_skin_url(),
+                    active: true,
+                };
+                let saved = store.upsert(acc, true).map_err(|e| e.to_string())?;
+                serde_json::to_value(saved).map_err(|e| e.to_string())
+            }
+            "list_versions" => {
+                let include_snapshots = payload
+                    .get("include_snapshots")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let refresh = payload
+                    .get("refresh")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let limit = payload.get("limit").and_then(|v| v.as_u64()).unwrap_or(40) as usize;
+                let manifest = self.rt.block_on(async {
+                    VersionManifestService::new(&self.paths, &self.client)
+                        .get_manifest(refresh)
+                        .await
+                        .map_err(|e| e.to_string())
+                })?;
+                let mut versions: Vec<_> = manifest
+                    .versions
+                    .into_iter()
+                    .filter(|v| include_snapshots || v.version_type == "release")
+                    .collect();
+                versions.truncate(limit);
+                serde_json::to_value(versions).map_err(|e| e.to_string())
+            }
+            "list_mods" => {
+                let id = req_str(&payload, "instance_id")?;
+                let mods_dir = self.paths.minecraft_dir(id).join("mods");
+                let mods = ModManager::new(&mods_dir).list();
+                serde_json::to_value(mods).map_err(|e| e.to_string())
+            }
+            "toggle_mod" => {
+                let id = req_str(&payload, "instance_id")?;
+                let file_name = req_str(&payload, "file_name")?;
+                let enable = payload
+                    .get("enable")
+                    .and_then(|v| v.as_bool())
+                    .ok_or_else(|| "Missing boolean field 'enable'".to_string())?;
+                let mods_dir = self.paths.minecraft_dir(id).join("mods");
+                let updated = ModManager::new(&mods_dir)
+                    .set_enabled(file_name, enable)
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({ "path": updated.to_string_lossy() }))
+            }
+            "delete_mod" => {
+                let id = req_str(&payload, "instance_id")?;
+                let file_name = req_str(&payload, "file_name")?;
+                let mods_dir = self.paths.minecraft_dir(id).join("mods");
+                ModManager::new(&mods_dir)
+                    .delete(file_name)
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({ "deleted": file_name }))
+            }
+            "search_modrinth" => {
+                let query = payload
+                    .get("query")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let game_version = payload
+                    .get("game_version")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::from);
+                let loader = payload
+                    .get("loader")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("vanilla"))
+                    .map(String::from);
+                let limit = payload
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(20)
+                    .min(50) as u32;
+                let cache = ApiCache::shared(&self.paths.cache_root.join("modrinth.sqlite")).ok();
+                let res = self.rt.block_on(async {
+                    ModrinthClient::new(cache)
+                        .map_err(|e| e.to_string())?
+                        .search(&ModrinthSearchParams {
+                            query,
+                            project_type: "mod".to_string(),
+                            loader,
+                            game_version,
+                            limit,
+                            ..Default::default()
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                })?;
+                serde_json::to_value(res).map_err(|e| e.to_string())
+            }
+            "install_modrinth" => {
+                let id = req_str(&payload, "instance_id")?;
+                let project_id = req_str(&payload, "project_id")?;
+                let (inst, _) = InstanceStore::new(&self.paths)
+                    .get_instance(id)
+                    .map_err(|e| e.to_string())?;
+                let mods_dir = self.paths.minecraft_dir(id).join("mods");
+                fs::create_dir_all(&mods_dir).map_err(|e| e.to_string())?;
+                let cache = ApiCache::shared(&self.paths.cache_root.join("modrinth.sqlite")).ok();
+                let installed = self.rt.block_on(async {
+                    ModrinthClient::new(cache)
+                        .map_err(|e| e.to_string())?
+                        .install_with_dependencies(
+                            project_id,
+                            &inst.version_id,
+                            &inst.mod_loader.name,
+                            &mods_dir,
+                            &self.client,
+                        )
+                        .await
+                        .map_err(|e| e.to_string())
+                })?;
+                let names: Vec<String> = installed
+                    .into_iter()
+                    .map(|f| {
+                        f.file_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or_default()
+                            .to_string()
+                    })
+                    .collect();
+                Ok(json!({ "installed": names }))
+            }
+            "prepare_instance" => {
+                let id = req_str(&payload, "instance_id")?;
+                let plan = self.prepare_instance(id, Arc::new(NoopProgressSink))?;
+                serde_json::to_value(plan).map_err(|e| e.to_string())
+            }
+            other => Err(format!("Unknown action '{other}'")),
+        }
+    }
+
+    pub fn prepare_instance(
+        &self,
+        instance_id: &str,
+        progress: Arc<dyn ProgressSink>,
+    ) -> Result<AndroidLaunchPlan, String> {
+        let (instance, settings) = InstanceStore::new(&self.paths)
+            .get_instance(instance_id)
+            .map_err(|e| e.to_string())?;
+
+        let loader_low = instance.mod_loader.name.trim().to_ascii_lowercase();
+        if matches!(loader_low.as_str(), "forge" | "neoforge") {
+            return Err(format!(
+                "{} installers require the Android JRE runtime (Phase 2). Use Vanilla, Fabric, or Quilt for now.",
+                instance.mod_loader.name
+            ));
+        }
+
+        let (auth, account_source) = match AccountStore::new(&self.paths)
+            .active_account()
+            .map_err(|e| e.to_string())?
+        {
+            Some(acc) => {
+                let auth = OfflineAuth::authenticate(&acc.username)
+                    .unwrap_or_else(|_| OfflineAuth::authenticate("Player").unwrap());
+                (
+                    mcw_models::account::Authentication {
+                        player_name: acc.username,
+                        uuid: acc.uuid,
+                        ..auth
+                    },
+                    acc.account_type,
+                )
+            }
+            None => (
+                OfflineAuth::authenticate("Player").map_err(|e| e.to_string())?,
+                AccountSource::Offline,
+            ),
+        };
+
+        let game_dir = self.paths.minecraft_dir(&instance.instance_id);
+        fs::create_dir_all(&game_dir).map_err(|e| e.to_string())?;
+
+        let plan = self.rt.block_on(async {
+            progress.on_progress(ProgressEvent {
+                stage: ProgressStage::FetchingManifest,
+                message: format!("Fetching manifest for {}...", instance.version_id),
+                current: 0,
+                total: 1,
+            });
+            let manifest_svc = VersionManifestService::new(&self.paths, &self.client);
+            let entry = manifest_svc
+                .find_version(&instance.version_id, false)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            progress.on_progress(ProgressEvent {
+                stage: ProgressStage::DownloadingMetadata,
+                message: format!("Downloading metadata for {}...", entry.id),
+                current: 0,
+                total: 1,
+            });
+            let base_meta = manifest_svc
+                .load_version_metadata(&entry)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            let client_art = base_meta
+                .downloads
+                .as_ref()
+                .and_then(|d| d.client.as_ref())
+                .ok_or_else(|| {
+                    format!(
+                        "Version '{}' is missing client download metadata",
+                        base_meta.id
+                    )
+                })?;
+            let client_jar = self.paths.client_jar(&base_meta.id);
+            progress.on_progress(ProgressEvent {
+                stage: ProgressStage::DownloadingClient,
+                message: format!("Downloading client JAR ({})...", base_meta.id),
+                current: 0,
+                total: 1,
+            });
+            let client_req = DownloadRequest::new(&client_art.url, &client_jar)
+                .with_sha1(client_art.sha1.clone())
+                .with_size(client_art.size);
+            self.client
+                .download_file(&client_req)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            let metadata = if let Some(kind) = LoaderKind::parse(&instance.mod_loader.name) {
+                progress.on_progress(ProgressEvent {
+                    stage: ProgressStage::InstallingModLoader,
+                    message: format!("Resolving {} loader...", kind.as_str()),
+                    current: 0,
+                    total: 1,
+                });
+                let clean_ver = instance.mod_loader.version.trim();
+                let ver_arg = if clean_ver.is_empty() {
+                    "latest"
+                } else {
+                    clean_ver
+                };
+                ModLoaderService::new(&self.paths, &self.client)
+                    .install_and_merge(kind, &base_meta, ver_arg)
+                    .await
+                    .map_err(|e| e.to_string())?
+            } else {
+                base_meta
+            };
+
+            let metadata_java = metadata.java_version.as_ref().map(|j| j.major_version);
+            let mut required_java_major =
+                JavaMajorPolicy::required_for_minecraft(&base_jar_id(&metadata.id), metadata_java)
+                    .map_err(|e| e.to_string())?;
+            let mods_dir = game_dir.join("mods");
+            if mods_dir.is_dir() && !instance.mod_loader.is_vanilla() {
+                let detected =
+                    tokio::task::spawn_blocking(move || detect_mods_required_java(&mods_dir))
+                        .await
+                        .unwrap_or(8);
+                required_java_major = required_java_major.max(detected);
+            }
+
+            let lib_mgr = LibraryManager::new(&self.paths, &self.client);
+            let asset_mgr = AssetManager::new(&self.paths, &self.client);
+            let ((), prepared_assets) = tokio::try_join!(
+                lib_mgr.ensure_libraries(&metadata, Arc::clone(&progress)),
+                asset_mgr.ensure_assets_for_instance(
+                    &metadata,
+                    Some(&game_dir),
+                    Arc::clone(&progress),
+                ),
+            )
+            .map_err(|e| e.to_string())?;
+
+            let libraries_dir = self.paths.libraries_dir();
+            let natives_dir = self.paths.natives_dir(&metadata.id);
+            fs::create_dir_all(&natives_dir).map_err(|e| e.to_string())?;
+
+            let classpath_str = ClasspathBuilder::build(&metadata, &client_jar, &libraries_dir);
+            let sep = if cfg!(windows) { ';' } else { ':' };
+            let classpath: Vec<String> = classpath_str
+                .split(sep)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+
+            let mut ctx_values = HashMap::new();
+            ctx_values.insert("auth_player_name".to_string(), auth.player_name.clone());
+            ctx_values.insert("version_name".to_string(), metadata.id.clone());
+            ctx_values.insert(
+                "game_directory".to_string(),
+                game_dir.to_string_lossy().to_string(),
+            );
+            ctx_values.insert(
+                "assets_root".to_string(),
+                self.paths.assets_dir().to_string_lossy().to_string(),
+            );
+            ctx_values.insert(
+                "game_assets".to_string(),
+                prepared_assets
+                    .game_assets_dir
+                    .to_string_lossy()
+                    .to_string(),
+            );
+            ctx_values.insert("assets_index_name".to_string(), prepared_assets.index_id);
+            ctx_values.insert("auth_uuid".to_string(), auth.uuid.clone());
+            ctx_values.insert("auth_access_token".to_string(), auth.access_token.clone());
+            ctx_values.insert("auth_session".to_string(), "0".to_string());
+            ctx_values.insert("auth_xuid".to_string(), auth.xuid.clone());
+            ctx_values.insert("clientid".to_string(), auth.client_id.clone());
+            ctx_values.insert("user_type".to_string(), auth.user_type.clone());
+            ctx_values.insert(
+                "version_type".to_string(),
+                if metadata.version_type.is_empty() {
+                    "release".to_string()
+                } else {
+                    metadata.version_type.clone()
+                },
+            );
+            ctx_values.insert(
+                "natives_directory".to_string(),
+                natives_dir.to_string_lossy().to_string(),
+            );
+            ctx_values.insert("launcher_name".to_string(), LAUNCHER_NAME.to_string());
+            ctx_values.insert("launcher_version".to_string(), APP_VERSION.to_string());
+            ctx_values.insert("classpath".to_string(), classpath_str);
+            ctx_values.insert(
+                "library_directory".to_string(),
+                libraries_dir.to_string_lossy().to_string(),
+            );
+            ctx_values.insert("classpath_separator".to_string(), sep.to_string());
+
+            let (jvm_args, game_args) = ArgumentBuilder::build(
+                &metadata,
+                &ArgumentContext::new(ctx_values),
+                &settings,
+                &auth,
+                account_source,
+            );
+
+            Ok::<AndroidLaunchPlan, String>(AndroidLaunchPlan {
+                version_id: metadata.id,
+                main_class: metadata.main_class,
+                working_dir: game_dir.to_string_lossy().into_owned(),
+                natives_dir: natives_dir.to_string_lossy().into_owned(),
+                required_java_major,
+                classpath,
+                jvm_args,
+                game_args,
+                // shortcut: Phase 2 adds Android JRE + LWJGL Android + GLES renderer to set this true
+                android_runtime_ready: false,
+            })
+        })?;
+
+        atomic_write_json(&self.plan_path(&instance.instance_id), &plan)
+            .map_err(|e| e.to_string())?;
+        progress.on_progress(ProgressEvent {
+            stage: ProgressStage::Completed,
+            message: "Ready (Android game runtime arrives in Phase 2)".to_string(),
+            current: 1,
+            total: 1,
+        });
+        Ok(plan)
+    }
+}
+
+fn base_jar_id(id: &str) -> String {
+    id.to_string()
+}
+
+struct JniProgressSink {
+    jvm: JavaVM,
+    callback: GlobalRef,
+    last_state: Mutex<(String, Instant)>,
+}
+
+impl ProgressSink for JniProgressSink {
+    fn on_progress(&self, event: ProgressEvent) {
+        let stage = format!("{:?}", event.stage);
+        let done = event.total > 0 && event.current >= event.total;
+        if let Ok(mut guard) = self.last_state.lock() {
+            let now = Instant::now();
+            if guard.0 == stage && !done && now.duration_since(guard.1) < Duration::from_millis(80)
+            {
+                return;
+            }
+            guard.0 = stage.clone();
+            guard.1 = now;
+        }
+        let Ok(mut env) = self.jvm.attach_current_thread() else {
+            return;
+        };
+        let _ = env.with_local_frame(8, |env| -> jni::errors::Result<()> {
+            let j_stage = env.new_string(&stage)?;
+            let j_msg = env.new_string(&event.message)?;
+            let _ = env.call_method(
+                self.callback.as_obj(),
+                "onProgress",
+                "(Ljava/lang/String;Ljava/lang/String;JJ)V",
+                &[
+                    JValue::Object(&j_stage),
+                    JValue::Object(&j_msg),
+                    JValue::Long(event.current as i64),
+                    JValue::Long(event.total as i64),
+                ],
+            );
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            Ok(())
+        });
+    }
+}
+
+fn read_jstring(env: &mut JNIEnv<'_>, s: &JString<'_>) -> Result<String, String> {
+    env.get_string(s)
+        .map(|j| j.into())
+        .map_err(|e| format!("Invalid JNI string: {e}"))
+}
+
+fn make_jstring<'local>(env: &mut JNIEnv<'local>, text: &str) -> JString<'local> {
+    env.new_string(text).unwrap_or_default()
+}
+
+fn get_core() -> Result<Arc<McwAndroidCore>, String> {
+    let guard = core_slot()
+        .lock()
+        .map_err(|_| "Core mutex poisoned".to_string())?;
+    guard
+        .as_ref()
+        .map(Arc::clone)
+        .ok_or_else(|| "McwNative.init() has not been called".to_string())
+}
+
+#[no_mangle]
+#[allow(non_snake_case)]
+pub extern "system" fn Java_com_mcw_launcher_core_McwNative_init<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    root_path: JString<'local>,
+) -> JString<'local> {
+    let res = (|| -> Result<Value, String> {
+        let root = read_jstring(&mut env, &root_path)?;
+        let core = Arc::new(McwAndroidCore::new(PathBuf::from(&root))?);
+        let mut guard = core_slot()
+            .lock()
+            .map_err(|_| "Core mutex poisoned".to_string())?;
+        *guard = Some(core);
+        Ok(json!({ "root": root, "app_version": APP_VERSION }))
+    })();
+    let out = match res {
+        Ok(v) => ok_json(v),
+        Err(e) => err_json(e),
+    };
+    make_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+#[allow(non_snake_case)]
+pub extern "system" fn Java_com_mcw_launcher_core_McwNative_call<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    action: JString<'local>,
+    payload: JString<'local>,
+) -> JString<'local> {
+    let out = (|| -> Result<String, String> {
+        let act = read_jstring(&mut env, &action)?;
+        let pay = read_jstring(&mut env, &payload)?;
+        let core = get_core()?;
+        Ok(core.dispatch(&act, &pay))
+    })()
+    .unwrap_or_else(err_json);
+    make_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+#[allow(non_snake_case)]
+pub extern "system" fn Java_com_mcw_launcher_core_McwNative_prepareInstance<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    instance_id: JString<'local>,
+    callback: JObject<'local>,
+) -> JString<'local> {
+    let out = (|| -> Result<String, String> {
+        let id = read_jstring(&mut env, &instance_id)?;
+        let core = get_core()?;
+        let sink: Arc<dyn ProgressSink> = if callback.is_null() {
+            Arc::new(NoopProgressSink)
+        } else {
+            let jvm = env.get_java_vm().map_err(|e| e.to_string())?;
+            let global = env.new_global_ref(callback).map_err(|e| e.to_string())?;
+            Arc::new(JniProgressSink {
+                jvm,
+                callback: global,
+                last_state: Mutex::new((String::new(), Instant::now())),
+            })
+        };
+        let plan = core.prepare_instance(&id, sink)?;
+        Ok(ok_json(plan))
+    })()
+    .unwrap_or_else(err_json);
+    make_jstring(&mut env, &out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn parse(raw: &str) -> Value {
+        serde_json::from_str(raw).unwrap()
+    }
+
+    #[test]
+    fn core_initializes_and_reports_system_info() {
+        let dir = tempdir().unwrap();
+        let core = McwAndroidCore::new(dir.path().to_path_buf()).unwrap();
+        let resp = parse(&core.dispatch("system_info", "{}"));
+        assert_eq!(resp["ok"], true);
+        assert!(resp["data"]["total_memory_mb"].as_u64().unwrap() >= 512);
+        assert_eq!(resp["data"]["app_version"], APP_VERSION);
+    }
+
+    #[test]
+    fn offline_account_crud_and_validation() {
+        let dir = tempdir().unwrap();
+        let core = McwAndroidCore::new(dir.path().to_path_buf()).unwrap();
+
+        let bad = parse(&core.dispatch("add_offline_account", r#"{"username":"   "}"#));
+        assert_eq!(bad["ok"], false);
+
+        let added = parse(&core.dispatch("add_offline_account", r#"{"username":"Steve"}"#));
+        assert_eq!(added["ok"], true);
+        let uuid = added["data"]["uuid"].as_str().unwrap().to_string();
+
+        let list = parse(&core.dispatch("list_accounts", "{}"));
+        assert_eq!(list["data"].as_array().unwrap().len(), 1);
+
+        let switched =
+            parse(&core.dispatch("set_active_account", &json!({ "uuid": uuid }).to_string()));
+        assert_eq!(switched["ok"], true);
+
+        let removed = parse(&core.dispatch("remove_account", &json!({ "uuid": uuid }).to_string()));
+        assert_eq!(removed["ok"], true);
+        assert!(parse(&core.dispatch("list_accounts", "{}"))["data"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn instance_crud_and_mod_toggle_delete() {
+        let dir = tempdir().unwrap();
+        let core = McwAndroidCore::new(dir.path().to_path_buf()).unwrap();
+
+        let created = parse(&core.dispatch(
+            "create_instance",
+            r#"{"name":"Survival","version_id":"1.21.4","loader":"fabric","loader_version":"latest"}"#,
+        ));
+        assert_eq!(created["ok"], true);
+        assert_eq!(created["data"]["instance_id"], "Survival");
+
+        let plan = parse(&core.dispatch("get_launch_plan", r#"{"instance_id":"Survival"}"#));
+        assert_eq!(plan["ok"], true);
+        assert!(plan["data"].is_null());
+
+        let mods_dir = core.paths.minecraft_dir("Survival").join("mods");
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::write(mods_dir.join("test-mod.jar"), b"stub").unwrap();
+
+        let toggle_off = parse(&core.dispatch(
+            "toggle_mod",
+            r#"{"instance_id":"Survival","file_name":"test-mod.jar","enable":false}"#,
+        ));
+        assert_eq!(toggle_off["ok"], true);
+        assert!(mods_dir.join("test-mod.jar.disabled").is_file());
+
+        let del_mod = parse(&core.dispatch(
+            "delete_mod",
+            r#"{"instance_id":"Survival","file_name":"test-mod.jar.disabled"}"#,
+        ));
+        assert_eq!(del_mod["ok"], true);
+        assert!(!mods_dir.join("test-mod.jar.disabled").exists());
+
+        let del_inst = parse(&core.dispatch("delete_instance", r#"{"instance_id":"Survival"}"#));
+        assert_eq!(del_inst["ok"], true);
+        assert!(parse(&core.dispatch("list_instances", "{}"))["data"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn unknown_action_returns_error_envelope() {
+        let dir = tempdir().unwrap();
+        let core = McwAndroidCore::new(dir.path().to_path_buf()).unwrap();
+        let resp = parse(&core.dispatch("does_not_exist", "{}"));
+        assert_eq!(resp["ok"], false);
+        assert!(resp["error"].as_str().unwrap().contains("does_not_exist"));
+    }
+}

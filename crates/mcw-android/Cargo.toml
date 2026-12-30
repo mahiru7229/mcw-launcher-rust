@@ -1,0 +1,27 @@
+[package]
+name = "mcw-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "mcw_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni = "0.21"
+mcw-auth.workspace = true
+mcw-minecraft.workspace = true
+mcw-models.workspace = true
+mcw-mods.workspace = true
+mcw-net.workspace = true
+mcw-providers.workspace = true
+mcw-runtime.workspace = true
+mcw-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
