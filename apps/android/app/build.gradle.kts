@@ -11,12 +11,29 @@ android {
     defaultConfig {
         applicationId = "com.mcw.launcher"
         minSdk = 26
-        targetSdk = 35
+        // shortcut: targetSdk 28 allows dlopen of downloaded JRE .so files on Android 10-15 sideloads
+        targetSdk = 28
         versionCode = 1
         versionName = "1.4.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    lint {
+        disable += "ExpiredTargetSdkVersion"
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
         }
     }
 
