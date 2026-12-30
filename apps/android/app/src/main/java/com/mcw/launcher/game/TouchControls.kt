@@ -155,6 +155,7 @@ fun BedrockTouchHud(
     fbHeight: Int,
     showLogs: Boolean,
     onToggleLogs: () -> Unit,
+    onCopyLog: () -> Unit,
     onStopGame: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -329,6 +330,7 @@ fun BedrockTouchHud(
                 }
             }
             HudPill(if (showLogs) "Hide Logs" else "Logs", onClick = onToggleLogs)
+            HudPill("Copy", onClick = onCopyLog)
             Button(
                 onClick = onStopGame,
                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xB3DC2626)),

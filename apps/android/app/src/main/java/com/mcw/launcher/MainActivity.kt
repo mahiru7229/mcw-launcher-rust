@@ -55,9 +55,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mcw.launcher.core.McwNative
+import com.mcw.launcher.core.collectInstanceLog
+import com.mcw.launcher.core.collectLauncherLog
+import com.mcw.launcher.core.copyToClipboard
 import com.mcw.launcher.core.optNonNullString
 import com.mcw.launcher.game.GameActivity
 import kotlinx.coroutines.Dispatchers
@@ -96,10 +100,18 @@ private fun McwAndroidApp(dataRoot: String) {
     var ready by remember { mutableStateOf(false) }
     var tab by remember { mutableStateOf(Tab.Instances) }
     var status by remember { mutableStateOf("Initializing core...") }
+    var statusHistory by remember { mutableStateOf(emptyList<String>()) }
     var instances by remember { mutableStateOf(emptyList<JSONObject>()) }
     var accounts by remember { mutableStateOf(emptyList<JSONObject>()) }
     var systemInfo by remember { mutableStateOf<JSONObject?>(null) }
     var selectedInstanceId by remember { mutableStateOf<String?>(null) }
+
+    val pushStatus: (String) -> Unit = { msg ->
+        status = msg
+        if (msg.isNotBlank()) {
+            statusHistory = (statusHistory + msg).takeLast(40)
+        }
+    }
 
     suspend fun refreshCore() {
         McwNative.callAsync("list_instances").onSuccess { data ->
@@ -135,15 +147,43 @@ private fun McwAndroidApp(dataRoot: String) {
                     JSONObject().put("path", context.applicationInfo.nativeLibraryDir),
                 )
                 ready = true
-                status = ""
+                pushStatus("")
                 refreshCore()
             }
-            .onFailure { status = "Init failed: ${it.message}" }
+            .onFailure { pushStatus("Init failed: ${it.message}") }
     }
 
     Scaffold(
         topBar = {
-            TopAppBar(title = { Text("MCW Launcher") })
+            TopAppBar(
+                title = { Text("MCW Launcher", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                actions = {
+                    TextButton(
+                        onClick = {
+                            scope.launch {
+                                val report = withContext(Dispatchers.IO) {
+                                    collectLauncherLog(context, dataRoot, systemInfo, statusHistory)
+                                }
+                                val lines = copyToClipboard(context, "MCW Launcher Log", report)
+                                pushStatus("Copied launcher log ($lines lines)")
+                            }
+                        },
+                    ) { Text("App Log") }
+                    TextButton(
+                        enabled = selectedInstanceId != null,
+                        onClick = {
+                            val id = selectedInstanceId ?: return@TextButton
+                            scope.launch {
+                                val report = withContext(Dispatchers.IO) {
+                                    collectInstanceLog(dataRoot, id)
+                                }
+                                val lines = copyToClipboard(context, "MCW Instance Log ($id)", report)
+                                pushStatus("Copied log for $id ($lines lines)")
+                            }
+                        },
+                    ) { Text("Game Log") }
+                },
+            )
         },
         bottomBar = {
             NavigationBar {
@@ -179,8 +219,9 @@ private fun McwAndroidApp(dataRoot: String) {
                 Tab.Instances -> InstancesTab(
                     dataRoot = dataRoot,
                     instances = instances,
-                    onStatus = { status = it },
+                    onStatus = pushStatus,
                     onRefresh = { scope.launch { refreshCore() } },
+                    onSelectInstance = { selectedInstanceId = it },
                     onSelectForMods = {
                         selectedInstanceId = it
                         tab = Tab.Mods
@@ -190,16 +231,16 @@ private fun McwAndroidApp(dataRoot: String) {
                     instances = instances,
                     selectedId = selectedInstanceId,
                     onSelect = { selectedInstanceId = it },
-                    onStatus = { status = it },
+                    onStatus = pushStatus,
                 )
                 Tab.Accounts -> AccountsTab(
                     accounts = accounts,
-                    onStatus = { status = it },
+                    onStatus = pushStatus,
                     onRefresh = { scope.launch { refreshCore() } },
                 )
                 Tab.Runtime -> RuntimeTab(
                     systemInfo = systemInfo,
-                    onStatus = { status = it },
+                    onStatus = pushStatus,
                 )
             }
         }
@@ -212,6 +253,7 @@ private fun InstancesTab(
     instances: List<JSONObject>,
     onStatus: (String) -> Unit,
     onRefresh: () -> Unit,
+    onSelectInstance: (String) -> Unit,
     onSelectForMods: (String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -252,6 +294,7 @@ private fun InstancesTab(
                         Button(
                             enabled = busyId == null,
                             onClick = {
+                                onSelectInstance(id)
                                 scope.launch {
                                     McwNative.callAsync("get_launch_plan", JSONObject().put("instance_id", id))
                                         .onSuccess { data ->
@@ -283,6 +326,7 @@ private fun InstancesTab(
                         OutlinedButton(
                             enabled = busyId == null,
                             onClick = {
+                                onSelectInstance(id)
                                 busyId = id
                                 progressMsg = "Preparing $id..."
                                 progressFrac = 0f
@@ -301,6 +345,7 @@ private fun InstancesTab(
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         TextButton(onClick = {
+                            onSelectInstance(id)
                             scope.launch {
                                 McwNative.callAsync("get_launch_plan", JSONObject().put("instance_id", id))
                                     .onSuccess { data ->
@@ -312,6 +357,7 @@ private fun InstancesTab(
                             }
                         }) { Text("Plan") }
                         TextButton(onClick = {
+                            onSelectInstance(id)
                             scope.launch {
                                 McwNative.callAsync("read_instance_log", JSONObject().put("instance_id", id))
                                     .onSuccess { data ->
@@ -465,10 +511,21 @@ private fun InstancesTab(
                     Button(onClick = { logDialog = null }) { Text("Close") }
                 }
             },
-            dismissButton = if (badJava) {
-                { TextButton(onClick = { logDialog = null }) { Text("Close") } }
-            } else {
-                null
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = {
+                        scope.launch {
+                            val full = withContext(Dispatchers.IO) {
+                                collectInstanceLog(dataRoot, instId)
+                            }.ifBlank { text }
+                            val lines = copyToClipboard(context, "MCW Instance Log ($instId)", full)
+                            onStatus("Copied log for $instId ($lines lines)")
+                        }
+                    }) { Text("Copy") }
+                    if (badJava) {
+                        TextButton(onClick = { logDialog = null }) { Text("Close") }
+                    }
+                }
             },
         )
     }

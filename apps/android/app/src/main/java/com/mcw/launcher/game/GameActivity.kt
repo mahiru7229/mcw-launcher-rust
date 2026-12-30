@@ -9,8 +9,10 @@ import android.view.SurfaceView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -21,6 +23,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -38,6 +41,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.mcw.launcher.core.collectInstanceLogFromFiles
+import com.mcw.launcher.core.copyToClipboard
 import com.mcw.launcher.core.optNonNullString
 import kotlinx.coroutines.delay
 import org.json.JSONObject
@@ -139,12 +144,20 @@ class GameActivity : ComponentActivity() {
                         },
                     )
 
+                    val copyFullInstanceLog = {
+                        val workDir = plan.optNonNullString("working_dir", filesDir.absolutePath)
+                        val full = collectInstanceLogFromFiles(logFile, File(workDir, "crash-reports"))
+                        copyToClipboard(this@GameActivity, "MCW Instance Log", full)
+                        Unit
+                    }
+
                     BedrockTouchHud(
                         cursorGrabbed = cursorGrabbedState.value,
                         fbWidth = fbW,
                         fbHeight = fbH,
                         showLogs = showLogs,
                         onToggleLogs = { showLogs = !showLogs },
+                        onCopyLog = copyFullInstanceLog,
                         onStopGame = {
                             finish()
                             Process.killProcess(Process.myPid())
@@ -161,21 +174,30 @@ class GameActivity : ComponentActivity() {
                             color = Color(0xCC0D1117),
                             shape = RoundedCornerShape(8.dp),
                         ) {
-                            Column(modifier = Modifier.padding(10.dp).verticalScroll(rememberScrollState())) {
-                                if (exitCode != null) {
+                            Column(modifier = Modifier.padding(10.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
                                     Text(
-                                        "JVM exited with code $exitCode",
-                                        color = Color(0xFFF87171),
+                                        if (exitCode != null) "JVM exited with code $exitCode" else "Instance Log",
+                                        color = if (exitCode != null) Color(0xFFF87171) else Color(0xFF93C5FD),
                                         fontSize = 11.sp,
                                         fontFamily = FontFamily.Monospace,
                                     )
+                                    TextButton(onClick = copyFullInstanceLog) {
+                                        Text("Copy Full Log", fontSize = 11.sp)
+                                    }
                                 }
-                                Text(
-                                    logText,
-                                    color = Color(0xFFE5E7EB),
-                                    fontSize = 10.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                )
+                                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                                    Text(
+                                        logText,
+                                        color = Color(0xFFE5E7EB),
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                    )
+                                }
                             }
                         }
                     }
@@ -190,7 +212,7 @@ class GameActivity : ComponentActivity() {
         val libjli = plan.optNonNullString("libjli_path")
         val workDir = plan.optNonNullString("working_dir", filesDir.absolutePath)
         val (envKeys, envVals) = extractEnvArrays(plan)
-        val argv = buildJvmArgv(plan)
+        val argv = buildJvmArgv(plan, applicationInfo.nativeLibraryDir)
         Thread({
             jvmExitCode = if (libjli.isBlank() || !File(libjli).isFile) {
                 logFile?.appendText("Missing or invalid libjli_path ('$libjli') in AndroidLaunchPlan. Install an Android JRE in Runtime tab, then re-run Download.\n")
