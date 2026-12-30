@@ -68,7 +68,7 @@ git clone --depth 1 --branch 1.24.2 https://github.com/kcat/openal-soft.git "$WO
 cmake -S "$WORK_DIR/openal-soft" -B "$WORK_DIR/openal-build" -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE="$NDK_DIR/build/cmake/android.toolchain.cmake" \
   -DANDROID_ABI=arm64-v8a \
-  -DANDROID_PLATFORM=android-26 \
+  -DANDROID_PLATFORM=android-24 \
   -DCMAKE_BUILD_TYPE=Release \
   -DLIBTYPE=SHARED \
   -DALSOFT_UTILS=OFF \

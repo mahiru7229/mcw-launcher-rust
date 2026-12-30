@@ -10,19 +10,15 @@ android {
 
     defaultConfig {
         applicationId = "com.mcw.launcher"
-        minSdk = 26
-        // shortcut: targetSdk 28 allows dlopen of downloaded JRE .so files on Android 10-15 sideloads
-        targetSdk = 28
+        minSdk = 24
+        // shortcut: targetSdk 35 satisfies Android 14-17 install checks while keeping legacy packaging for in-process JVM loading
+        targetSdk = 35
         versionCode = 2
         versionName = "1.5.0-alpha.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
-    }
-
-    lint {
-        disable += "ExpiredTargetSdkVersion"
     }
 
     packaging {

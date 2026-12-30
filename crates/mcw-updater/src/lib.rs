@@ -395,19 +395,27 @@ pub fn select_platform_asset_for(
                 }
             }
             "android" => {
-                if !is_apk {
+                if !is_apk && !(is_android && is_zip) {
                     0
                 } else {
-                    let arm_apk = lower_name.contains("arm64-v8a") || is_arm;
-                    let x64_apk = lower_name.contains("x86_64") || lower_name.contains("x64");
-                    let arch_match = (wants_arm && arm_apk) || (wants_x64 && x64_apk);
-                    let universal = lower_name.contains("universal") || (!arm_apk && !x64_apk);
-                    if arch_match && is_android {
-                        100
+                    let arm_pkg = lower_name.contains("arm64-v8a") || is_arm;
+                    let x64_pkg = lower_name.contains("x86_64") || lower_name.contains("x64");
+                    let arch_match = (wants_arm && arm_pkg) || (wants_x64 && x64_pkg);
+                    let universal = lower_name.contains("universal") || (!arm_pkg && !x64_pkg);
+                    if is_android && is_zip {
+                        if arch_match {
+                            100
+                        } else if universal {
+                            92
+                        } else {
+                            75
+                        }
+                    } else if arch_match && is_android {
+                        95
                     } else if universal {
-                        90
+                        88
                     } else {
-                        75
+                        70
                     }
                 }
             }
@@ -764,6 +772,18 @@ mod tests {
                 .unwrap()
                 .url,
             "https://example.com/android-arm64.apk"
+        );
+
+        let mut with_android_zip = assets;
+        with_android_zip.push(json!({
+            "name": "mcw-launcher-android-arm64-v8a.zip",
+            "browser_download_url": "https://example.com/android-arm64.zip"
+        }));
+        assert_eq!(
+            select_platform_asset_for(&with_android_zip, "android", "aarch64")
+                .unwrap()
+                .url,
+            "https://example.com/android-arm64.zip"
         );
 
         let desktop_only = vec![json!({
