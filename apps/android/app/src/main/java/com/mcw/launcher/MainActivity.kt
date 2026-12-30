@@ -8,6 +8,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -19,9 +21,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PlayArrow
@@ -52,6 +57,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -63,7 +69,10 @@ import com.mcw.launcher.core.collectInstanceLog
 import com.mcw.launcher.core.collectLauncherLog
 import com.mcw.launcher.core.copyToClipboard
 import com.mcw.launcher.core.optNonNullString
+import com.mcw.launcher.game.DebugOverlayConfig
 import com.mcw.launcher.game.GameActivity
+import com.mcw.launcher.game.loadDebugConfig
+import com.mcw.launcher.game.saveDebugConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -86,6 +95,7 @@ class MainActivity : ComponentActivity() {
 private enum class Tab(val label: String) {
     Instances("Instances"),
     Mods("Mods"),
+    Logs("Logs"),
     Accounts("Accounts"),
     Runtime("Runtime"),
 }
@@ -191,6 +201,7 @@ private fun McwAndroidApp(dataRoot: String) {
                     val icon = when (entry) {
                         Tab.Instances -> Icons.Default.PlayArrow
                         Tab.Mods -> Icons.Default.Extension
+                        Tab.Logs -> Icons.Default.Description
                         Tab.Accounts -> Icons.Default.AccountCircle
                         Tab.Runtime -> Icons.Default.Memory
                     }
@@ -233,12 +244,23 @@ private fun McwAndroidApp(dataRoot: String) {
                     onSelect = { selectedInstanceId = it },
                     onStatus = pushStatus,
                 )
+                Tab.Logs -> LogsTab(
+                    dataRoot = dataRoot,
+                    instances = instances,
+                    selectedId = selectedInstanceId,
+                    systemInfo = systemInfo,
+                    statusHistory = statusHistory,
+                    onSelect = { selectedInstanceId = it },
+                    onClearStatusHistory = { statusHistory = emptyList() },
+                    onStatus = pushStatus,
+                )
                 Tab.Accounts -> AccountsTab(
                     accounts = accounts,
                     onStatus = pushStatus,
                     onRefresh = { scope.launch { refreshCore() } },
                 )
                 Tab.Runtime -> RuntimeTab(
+                    dataRoot = dataRoot,
                     systemInfo = systemInfo,
                     onStatus = pushStatus,
                 )
@@ -313,6 +335,7 @@ private fun InstancesTab(
                                                 val intent = Intent(context, GameActivity::class.java)
                                                     .putExtra(GameActivity.EXTRA_PLAN_JSON, plan.toString())
                                                     .putExtra(GameActivity.EXTRA_LOG_PATH, logPath)
+                                                    .putExtra(GameActivity.EXTRA_DATA_ROOT, dataRoot)
                                                 if (auth != null) {
                                                     intent.putExtra(GameActivity.EXTRA_AUTH_JSON, auth.toString())
                                                 }
@@ -501,6 +524,7 @@ private fun InstancesTab(
                                 val intent = Intent(context, GameActivity::class.java)
                                     .putExtra(GameActivity.EXTRA_PLAN_JSON, plan.toString())
                                     .putExtra(GameActivity.EXTRA_LOG_PATH, logPath)
+                                    .putExtra(GameActivity.EXTRA_DATA_ROOT, dataRoot)
                                 if (auth != null) intent.putExtra(GameActivity.EXTRA_AUTH_JSON, auth.toString())
                                 context.startActivity(intent)
                             }.onFailure { onStatus("Retry failed: ${it.message}") }
@@ -806,7 +830,146 @@ private fun copyUriToCache(context: android.content.Context, uri: Uri): File {
 }
 
 @Composable
+private fun LogsTab(
+    dataRoot: String,
+    instances: List<JSONObject>,
+    selectedId: String?,
+    systemInfo: JSONObject?,
+    statusHistory: List<String>,
+    onSelect: (String) -> Unit,
+    onClearStatusHistory: () -> Unit,
+    onStatus: (String) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    var showAppLog by remember { mutableStateOf(true) }
+    var errorsOnly by remember { mutableStateOf(false) }
+    var fullText by remember { mutableStateOf("Loading log...") }
+
+    suspend fun reload() {
+        fullText = withContext(Dispatchers.IO) {
+            if (showAppLog) {
+                collectLauncherLog(context, dataRoot, systemInfo, statusHistory)
+            } else {
+                val id = selectedId ?: instances.firstOrNull()?.optString("instance_id")
+                if (id.isNullOrBlank()) {
+                    "(no instance selected)"
+                } else {
+                    collectInstanceLog(dataRoot, id)
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(showAppLog, selectedId, statusHistory.size) { reload() }
+
+    val displayText = remember(fullText, errorsOnly) {
+        if (!errorsOnly) {
+            fullText
+        } else {
+            val needles = listOf("WARN", "ERROR", "Exception", "Error", "failed", "FATAL")
+            fullText.lines()
+                .filter { line -> needles.any { line.contains(it) } }
+                .joinToString("\n")
+                .ifBlank { "(no warnings or errors matched)" }
+        }
+    }
+
+    Column(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(
+                selected = showAppLog,
+                onClick = { showAppLog = true },
+                label = { Text("App Log") },
+            )
+            FilterChip(
+                selected = !showAppLog,
+                onClick = { showAppLog = false },
+                label = { Text("Instance Log") },
+            )
+            Spacer(modifier = Modifier.weight(1f))
+            FilterChip(
+                selected = !errorsOnly,
+                onClick = { errorsOnly = false },
+                label = { Text("All") },
+            )
+            FilterChip(
+                selected = errorsOnly,
+                onClick = { errorsOnly = true },
+                label = { Text("Warn/Err") },
+            )
+        }
+
+        if (!showAppLog && instances.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                instances.forEach { inst ->
+                    val id = inst.optString("instance_id")
+                    FilterChip(
+                        selected = id == selectedId,
+                        onClick = { onSelect(id) },
+                        label = { Text(inst.optString("name", id)) },
+                    )
+                }
+            }
+        }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { scope.launch { reload() } }) { Text("Refresh") }
+            Button(onClick = {
+                val lines = copyToClipboard(
+                    context,
+                    if (showAppLog) "MCW Launcher Log" else "MCW Instance Log",
+                    fullText,
+                )
+                onStatus("Copied $lines lines")
+            }) { Text("Copy") }
+            OutlinedButton(onClick = {
+                scope.launch {
+                    if (showAppLog) {
+                        onClearStatusHistory()
+                    } else {
+                        val id = selectedId ?: instances.firstOrNull()?.optString("instance_id")
+                        if (!id.isNullOrBlank()) {
+                            withContext(Dispatchers.IO) {
+                                runCatching {
+                                    File(dataRoot, "instances/$id/logs/android-latest.log").writeText("")
+                                }
+                            }
+                        }
+                    }
+                    reload()
+                    onStatus(if (showAppLog) "Cleared launcher status history" else "Cleared instance log")
+                }
+            }) { Text("Clear") }
+        }
+
+        SelectionContainer(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .background(Color(0xFF0D1117), RoundedCornerShape(8.dp))
+                .padding(10.dp)
+                .verticalScroll(rememberScrollState()),
+        ) {
+            Text(
+                text = displayText,
+                color = Color(0xFFE5E7EB),
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+            )
+        }
+    }
+}
+
+@Composable
 private fun RuntimeTab(
+    dataRoot: String,
     systemInfo: JSONObject?,
     onStatus: (String) -> Unit,
 ) {
@@ -964,5 +1127,35 @@ private fun RuntimeTab(
                 }
             }
         }
+        item {
+            var dbg by remember(dataRoot) { mutableStateOf(loadDebugConfig(dataRoot)) }
+            fun updateDbg(next: DebugOverlayConfig) {
+                dbg = next
+                saveDebugConfig(dataRoot, next)
+            }
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Debug Overlay (In-Game)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    DebugSettingRow("Enable Debug HUD", dbg.enabled) { updateDbg(dbg.copy(enabled = it)) }
+                    DebugSettingRow("FPS", dbg.showFps) { updateDbg(dbg.copy(showFps = it)) }
+                    DebugSettingRow("RAM (App + System)", dbg.showRam) { updateDbg(dbg.copy(showRam = it)) }
+                    DebugSettingRow("DISPLAY (Res / Hz / Mode)", dbg.showDisplay) { updateDbg(dbg.copy(showDisplay = it)) }
+                    DebugSettingRow("CPU (ABI / Cores)", dbg.showCpu) { updateDbg(dbg.copy(showCpu = it)) }
+                    DebugSettingRow("GPU (Renderer / GL)", dbg.showGpu) { updateDbg(dbg.copy(showGpu = it)) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DebugSettingRow(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, style = MaterialTheme.typography.bodySmall)
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
