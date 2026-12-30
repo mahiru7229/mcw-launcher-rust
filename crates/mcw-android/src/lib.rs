@@ -146,6 +146,8 @@ pub struct AndroidLaunchPlan {
     pub lwjgl_ready: bool,
     #[serde(default)]
     pub env_vars: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_incompatible_mods: Vec<String>,
 }
 
 pub const MCW_RUNTIME_ACCESS_TOKEN_PLACEHOLDER: &str = "${MCW_RUNTIME_ACCESS_TOKEN}";
@@ -1057,6 +1059,10 @@ impl McwAndroidCore {
             other => return Err(format!("Unsupported modpack provider '{other}'")),
         };
 
+        let _ = runtime::disable_android_incompatible_mods(
+            &self.paths.minecraft_dir(&report.instance_id).join("mods"),
+        );
+
         progress.on_progress(ProgressEvent {
             stage: ProgressStage::Completed,
             message: format!("Installed {}", report.instance_id),
@@ -1208,6 +1214,7 @@ impl McwAndroidCore {
                 JavaMajorPolicy::required_for_minecraft(&base_jar_id(&metadata.id), metadata_java)
                     .map_err(|e| e.to_string())?;
             let mods_dir = game_dir.join("mods");
+            let disabled_incompatible_mods = runtime::disable_android_incompatible_mods(&mods_dir);
             if mods_dir.is_dir() && !instance.mod_loader.is_vanilla() {
                 let detected =
                     tokio::task::spawn_blocking(move || detect_mods_required_java(&mods_dir))
@@ -1349,6 +1356,7 @@ impl McwAndroidCore {
                 renderer_lib: selected_renderer.map(|r| r.lib_path.clone()),
                 lwjgl_ready: rt_status.lwjgl.installed,
                 env_vars,
+                disabled_incompatible_mods,
             })
         })?;
 

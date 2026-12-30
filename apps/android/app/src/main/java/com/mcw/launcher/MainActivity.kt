@@ -543,7 +543,17 @@ private fun InstancesTab(
                                         progressMsg = msg
                                         progressFrac = if (tot > 0) (cur.toFloat() / tot).coerceIn(0f, 1f) else 0f
                                     }.onSuccess { data ->
-                                        onStatus("Downloaded $id")
+                                        val disabledMods = (data as? JSONObject)
+                                            ?.optJSONArray("disabled_incompatible_mods")
+                                            ?.let { arr -> (0 until arr.length()).map { arr.optString(it) } }
+                                            .orEmpty()
+                                        onStatus(
+                                            if (disabledMods.isNotEmpty()) {
+                                                "Downloaded $id (disabled desktop-only: ${disabledMods.joinToString()})"
+                                            } else {
+                                                "Downloaded $id"
+                                            },
+                                        )
                                         planDialog = data as? JSONObject
                                     }.onFailure { onStatus("Prepare failed: ${it.message}") }
                                     busyId = null
@@ -896,6 +906,14 @@ private fun InstancesTab(
 
     planDialog?.let { plan ->
         val cpCount = plan.optJSONArray("classpath")?.length() ?: 0
+        val disabledMods = plan.optJSONArray("disabled_incompatible_mods")
+            ?.let { arr -> (0 until arr.length()).map { arr.optString(it) } }
+            .orEmpty()
+        val disabledNote = if (disabledMods.isNotEmpty()) {
+            "\nAuto-disabled (desktop-only): ${disabledMods.joinToString()}"
+        } else {
+            ""
+        }
         AlertDialog(
             onDismissRequest = { planDialog = null },
             title = { Text("Launch Plan: ${plan.optString("version_id")}") },
@@ -907,7 +925,7 @@ private fun InstancesTab(
                         "Renderer: ${plan.optNonNullString("renderer_lib").ifBlank { "missing" }}\n" +
                         "LWJGL ready: ${plan.optBoolean("lwjgl_ready")}\n" +
                         "Classpath entries: $cpCount\n" +
-                        "Runtime ready: ${plan.optBoolean("android_runtime_ready")}",
+                        "Runtime ready: ${plan.optBoolean("android_runtime_ready")}$disabledNote",
                 )
             },
             confirmButton = { Button(onClick = { planDialog = null }) { Text("OK") } },

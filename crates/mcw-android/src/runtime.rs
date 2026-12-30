@@ -832,6 +832,7 @@ pub fn build_android_launch_env(
 
     let mut extra_jvm = vec![
         "-Dos.name=Linux".to_string(),
+        "-Djava.awt.headless=true".to_string(),
         format!("-Duser.home={game_dir}"),
         format!("-Djava.io.tmpdir={tmp_dir}"),
         format!("-Dorg.lwjgl.system.SharedLibraryExtractPath={tmp_dir}"),
@@ -872,6 +873,44 @@ pub fn build_android_launch_env(
         extra_jvm.push(format!("-Djava.library.path={joined}"));
     }
     (env, extra_jvm)
+}
+
+/// Disables known desktop-only mods that crash Android GLFW bridges (e.g. Ixeris).
+pub fn disable_android_incompatible_mods(mods_dir: &Path) -> Vec<String> {
+    if !mods_dir.is_dir() {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(mods_dir) else {
+        return Vec::new();
+    };
+    let mut disabled = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = file_name.to_ascii_lowercase();
+        let Some(stem) = lower.strip_suffix(".jar") else {
+            continue;
+        };
+        let incompatible =
+            stem == "ixeris" || stem.starts_with("ixeris-") || stem.starts_with("ixeris_");
+        if !incompatible {
+            continue;
+        }
+        let dest = mods_dir.join(format!("{file_name}.disabled"));
+        if dest.exists() {
+            let _ = fs::remove_file(&dest);
+        }
+        if fs::rename(&path, &dest).is_ok() {
+            disabled.push(file_name.to_string());
+        }
+    }
+    disabled.sort();
+    disabled
 }
 
 #[cfg(test)]
@@ -1165,5 +1204,29 @@ mod tests {
             ld == expected_prefix || ld.starts_with(&format!("{expected_prefix}:")),
             "LD_LIBRARY_PATH '{ld}' did not start with '{expected_prefix}'"
         );
+    }
+
+    #[test]
+    fn disables_known_android_incompatible_mods_and_sets_headless_awt() {
+        let dir = tempdir().unwrap();
+        let mods_dir = dir.path().join("mods");
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::write(mods_dir.join("ixeris-4.6.5+1.21.11-fabric.jar"), b"stub").unwrap();
+        fs::write(mods_dir.join("sodium-0.8.12+mc1.21.11.jar"), b"stub").unwrap();
+        fs::write(mods_dir.join("lithium.jar"), b"stub").unwrap();
+
+        let disabled = disable_android_incompatible_mods(&mods_dir);
+        assert_eq!(disabled, vec!["ixeris-4.6.5+1.21.11-fabric.jar"]);
+        assert!(mods_dir
+            .join("ixeris-4.6.5+1.21.11-fabric.jar.disabled")
+            .is_file());
+        assert!(!mods_dir.join("ixeris-4.6.5+1.21.11-fabric.jar").exists());
+        assert!(mods_dir.join("sodium-0.8.12+mc1.21.11.jar").is_file());
+        assert!(mods_dir.join("lithium.jar").is_file());
+
+        let status = scan_runtimes(dir.path());
+        let (_, extra_jvm) =
+            build_android_launch_env(None, None, &status.lwjgl, "/n", "/g", "/t", None);
+        assert!(extra_jvm.contains(&"-Djava.awt.headless=true".to_string()));
     }
 }
