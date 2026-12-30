@@ -52,6 +52,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
@@ -86,6 +87,7 @@ enum class HudGroup(val label: String) {
     ACTION("Actions"),
     HOTBAR("Hotbar"),
     INV("Inv"),
+    DEBUG("Debug"),
 }
 
 const val MCW_RUNTIME_ACCESS_TOKEN_PLACEHOLDER = "\${MCW_RUNTIME_ACCESS_TOKEN}"
@@ -172,6 +174,7 @@ private fun HudLayoutConfig.posOf(group: HudGroup): HudControlPos = when (group)
     HudGroup.ACTION -> actionPad
     HudGroup.HOTBAR -> hotbar
     HudGroup.INV -> invStrip
+    HudGroup.DEBUG -> debugHud
 }
 
 private fun HudLayoutConfig.withPos(group: HudGroup, pos: HudControlPos): HudLayoutConfig =
@@ -180,6 +183,7 @@ private fun HudLayoutConfig.withPos(group: HudGroup, pos: HudControlPos): HudLay
         HudGroup.ACTION -> copy(actionPad = pos.clamped())
         HudGroup.HOTBAR -> copy(hotbar = pos.clamped())
         HudGroup.INV -> copy(invStrip = pos.clamped())
+        HudGroup.DEBUG -> copy(debugHud = pos.clamped())
     }
 
 @Composable
@@ -411,12 +415,13 @@ fun BedrockTouchHud(
 
                 // Subtle non-blocking pointer dot so exact menu/inventory touch coordinates are visible.
                 if (pointerScreenX >= 0f && pointerScreenY >= 0f) {
+                    val dotHalfPx = with(LocalDensity.current) { 6.dp.toPx() }
                     Box(
                         modifier = Modifier
                             .offset {
                                 IntOffset(
-                                    (pointerScreenX - 6f).roundToInt(),
-                                    (pointerScreenY - 6f).roundToInt(),
+                                    (pointerScreenX - dotHalfPx).roundToInt(),
+                                    (pointerScreenY - dotHalfPx).roundToInt(),
                                 )
                             }
                             .size(12.dp)
@@ -610,37 +615,54 @@ fun BedrockTouchHud(
             }
         }
 
-        // Non-blocking Debug Overlay telemetry box.
-        if (debugConfig.enabled) {
-            Surface(
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(start = 10.dp, top = 44.dp),
-                color = Color(0x990B1120),
-                shape = RoundedCornerShape(6.dp),
+        // Draggable/scalable Debug Overlay telemetry box (visible when enabled or in Edit HUD mode).
+        if (debugConfig.enabled || editMode) {
+            val metrics = buildList {
+                if (debugConfig.showFps) add("FPS: $liveFps" to Color(0xFF34D399))
+                if (debugConfig.showRam) add("RAM: ${liveRam.ifBlank { "--" }}" to Color.White)
+                if (debugConfig.showDisplay) {
+                    add(
+                        "DSP: ${fbWidth}x${fbHeight}@${refreshHz}Hz • ${if (cursorGrabbed) "Game" else "Menu"}" to Color.White,
+                    )
+                }
+                if (debugConfig.showCpu) {
+                    val abi = Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64"
+                    val cores = Runtime.getRuntime().availableProcessors()
+                    add("CPU: $abi • ${cores}c" to Color.White)
+                }
+                if (debugConfig.showGpu) {
+                    add("GPU: ${liveGpu.ifBlank { "OpenGL ES 3.2" }}" to Color(0xFF93C5FD))
+                }
+                if (isEmpty()) add("Debug HUD" to Color(0xFF9CA3AF))
+            }
+            DraggableHudGroup(
+                group = HudGroup.DEBUG,
+                pos = hudLayout.debugHud,
+                viewSize = viewSize,
+                editMode = editMode,
+                selected = selectedGroup == HudGroup.DEBUG,
+                onSelect = { selectedGroup = HudGroup.DEBUG },
+                onMove = { next -> hudLayout = hudLayout.withPos(HudGroup.DEBUG, next) },
             ) {
-                Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
-                    if (debugConfig.showFps) {
-                        Text("FPS: $liveFps", color = Color(0xFF34D399), fontSize = 10.sp, fontFamily = FontFamily.Monospace)
-                    }
-                    if (debugConfig.showRam) {
-                        Text("RAM: $liveRam", color = Color.White, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
-                    }
-                    if (debugConfig.showDisplay) {
-                        Text(
-                            "DSP: ${fbWidth}x${fbHeight} @ ${refreshHz}Hz • ${if (cursorGrabbed) "Game" else "Menu"}",
-                            color = Color.White,
-                            fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace,
-                        )
-                    }
-                    if (debugConfig.showCpu) {
-                        val abi = Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64"
-                        val cores = Runtime.getRuntime().availableProcessors()
-                        Text("CPU: $abi • $cores cores", color = Color.White, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
-                    }
-                    if (debugConfig.showGpu) {
-                        Text("GPU: $liveGpu", color = Color(0xFF93C5FD), fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                Surface(
+                    color = Color(0x990B1120),
+                    shape = RoundedCornerShape(6.dp),
+                ) {
+                    if (debugConfig.horizontal) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            metrics.forEach { (text, color) ->
+                                Text(text, color = color, fontSize = 10.sp, fontFamily = FontFamily.Monospace, maxLines = 1)
+                            }
+                        }
+                    } else {
+                        Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
+                            metrics.forEach { (text, color) ->
+                                Text(text, color = color, fontSize = 10.sp, fontFamily = FontFamily.Monospace, maxLines = 1)
+                            }
+                        }
                     }
                 }
             }
@@ -652,11 +674,11 @@ fun BedrockTouchHud(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(end = 10.dp, top = 44.dp)
-                    .width(210.dp),
+                    .width(230.dp),
                 color = Color(0xE60F172A),
                 shape = RoundedCornerShape(10.dp),
             ) {
-                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -670,11 +692,29 @@ fun BedrockTouchHud(
                         saveDebugConfig(dataRoot, next)
                     }
                     DebugSwitchRow("Enable HUD", debugConfig.enabled) { updateDebug(debugConfig.copy(enabled = it)) }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Layout", color = Color(0xFFE5E7EB), fontSize = 11.sp)
+                        HudPill("Vertical", active = !debugConfig.horizontal) {
+                            updateDebug(debugConfig.copy(horizontal = false))
+                        }
+                        HudPill("Horizontal", active = debugConfig.horizontal) {
+                            updateDebug(debugConfig.copy(horizontal = true))
+                        }
+                    }
                     DebugSwitchRow("FPS", debugConfig.showFps) { updateDebug(debugConfig.copy(showFps = it)) }
                     DebugSwitchRow("RAM", debugConfig.showRam) { updateDebug(debugConfig.copy(showRam = it)) }
                     DebugSwitchRow("DISPLAY", debugConfig.showDisplay) { updateDebug(debugConfig.copy(showDisplay = it)) }
                     DebugSwitchRow("CPU", debugConfig.showCpu) { updateDebug(debugConfig.copy(showCpu = it)) }
                     DebugSwitchRow("GPU", debugConfig.showGpu) { updateDebug(debugConfig.copy(showGpu = it)) }
+                    HudPill("Move / Scale HUD") {
+                        selectedGroup = HudGroup.DEBUG
+                        editMode = true
+                        showDebugPanel = false
+                    }
                 }
             }
         }
@@ -933,13 +973,14 @@ private fun BedrockJoystick() {
 }
 
 @Composable
-private fun HudPill(label: String, onClick: () -> Unit) {
+private fun HudPill(label: String, active: Boolean = false, onClick: () -> Unit) {
+    val latestOnClick by rememberUpdatedState(onClick)
     Surface(
-        color = Color(0x881F2937),
+        color = if (active) Color(0xDD10B981) else Color(0x881F2937),
         shape = RoundedCornerShape(6.dp),
         modifier = Modifier
             .height(32.dp)
-            .pointerInput(label) { detectTapGestures { onClick() } },
+            .pointerInput(label) { detectTapGestures { latestOnClick() } },
     ) {
         Box(modifier = Modifier.padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
             Text(label, color = Color.White, fontSize = 11.sp)

@@ -36,12 +36,14 @@ data class HudLayoutConfig(
     val actionPad: HudControlPos = HudControlPos(0.88f, 0.76f, 1f),
     val hotbar: HudControlPos = HudControlPos(0.50f, 0.92f, 1f),
     val invStrip: HudControlPos = HudControlPos(0.07f, 0.50f, 1f),
+    val debugHud: HudControlPos = HudControlPos(0.16f, 0.16f, 1f),
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("move_pad", movePad.toJson())
         .put("action_pad", actionPad.toJson())
         .put("hotbar", hotbar.toJson())
         .put("inv_strip", invStrip.toJson())
+        .put("debug_hud", debugHud.toJson())
 
     companion object {
         fun fromJson(obj: JSONObject?): HudLayoutConfig {
@@ -52,6 +54,7 @@ data class HudLayoutConfig(
                 actionPad = HudControlPos.fromJson(obj.optJSONObject("action_pad"), d.actionPad),
                 hotbar = HudControlPos.fromJson(obj.optJSONObject("hotbar"), d.hotbar),
                 invStrip = HudControlPos.fromJson(obj.optJSONObject("inv_strip"), d.invStrip),
+                debugHud = HudControlPos.fromJson(obj.optJSONObject("debug_hud"), d.debugHud),
             )
         }
     }
@@ -59,6 +62,7 @@ data class HudLayoutConfig(
 
 data class DebugOverlayConfig(
     val enabled: Boolean = false,
+    val horizontal: Boolean = false,
     val showFps: Boolean = true,
     val showRam: Boolean = true,
     val showDisplay: Boolean = true,
@@ -67,6 +71,7 @@ data class DebugOverlayConfig(
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("enabled", enabled)
+        .put("horizontal", horizontal)
         .put("show_fps", showFps)
         .put("show_ram", showRam)
         .put("show_display", showDisplay)
@@ -78,6 +83,7 @@ data class DebugOverlayConfig(
             if (obj == null) return DebugOverlayConfig()
             return DebugOverlayConfig(
                 enabled = obj.optBoolean("enabled", false),
+                horizontal = obj.optBoolean("horizontal", false),
                 showFps = obj.optBoolean("show_fps", true),
                 showRam = obj.optBoolean("show_ram", true),
                 showDisplay = obj.optBoolean("show_display", true),

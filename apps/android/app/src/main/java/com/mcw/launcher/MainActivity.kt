@@ -1137,6 +1137,21 @@ private fun RuntimeTab(
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("Debug Overlay (In-Game)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     DebugSettingRow("Enable Debug HUD", dbg.enabled) { updateDbg(dbg.copy(enabled = it)) }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        FilterChip(
+                            selected = !dbg.horizontal,
+                            onClick = { updateDbg(dbg.copy(horizontal = false)) },
+                            label = { Text("Vertical") },
+                        )
+                        FilterChip(
+                            selected = dbg.horizontal,
+                            onClick = { updateDbg(dbg.copy(horizontal = true)) },
+                            label = { Text("Horizontal") },
+                        )
+                    }
                     DebugSettingRow("FPS", dbg.showFps) { updateDbg(dbg.copy(showFps = it)) }
                     DebugSettingRow("RAM (App + System)", dbg.showRam) { updateDbg(dbg.copy(showRam = it)) }
                     DebugSettingRow("DISPLAY (Res / Hz / Mode)", dbg.showDisplay) { updateDbg(dbg.copy(showDisplay = it)) }

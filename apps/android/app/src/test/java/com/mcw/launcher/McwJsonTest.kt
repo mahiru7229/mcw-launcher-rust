@@ -147,15 +147,19 @@ class McwJsonTest {
             actionPad = HudControlPos(0.84f, 0.65f, 0.9f),
             hotbar = HudControlPos(0.50f, 0.90f, 1.0f),
             invStrip = HudControlPos(0.08f, 0.45f, 1.1f),
+            debugHud = HudControlPos(0.22f, 0.20f, 1.05f),
         )
         val parsedLayout = HudLayoutConfig.fromJson(layout.toJson())
         assertEquals(0.18f, parsedLayout.movePad.xFrac, 0.001f)
         assertEquals(1.2f, parsedLayout.movePad.scale, 0.001f)
         assertEquals(0.84f, parsedLayout.actionPad.xFrac, 0.001f)
         assertEquals(0.08f, parsedLayout.invStrip.xFrac, 0.001f)
+        assertEquals(0.22f, parsedLayout.debugHud.xFrac, 0.001f)
+        assertEquals(1.05f, parsedLayout.debugHud.scale, 0.001f)
 
         val dbg = DebugOverlayConfig(
             enabled = true,
+            horizontal = true,
             showFps = true,
             showRam = false,
             showDisplay = true,

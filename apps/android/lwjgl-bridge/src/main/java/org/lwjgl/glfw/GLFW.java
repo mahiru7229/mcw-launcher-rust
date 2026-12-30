@@ -227,6 +227,7 @@ public final class GLFW {
     private static boolean shouldClose = false;
     private static int windowWidth = 1280;
     private static int windowHeight = 720;
+    private static boolean pendingSizeSync = true;
     private static int cursorMode = GLFW_CURSOR_NORMAL;
     private static double cursorX = 0.0;
     private static double cursorY = 0.0;
@@ -328,6 +329,7 @@ public final class GLFW {
             return 0L;
         }
         shouldClose = false;
+        pendingSizeSync = true;
         return MAIN_WINDOW;
     }
 
@@ -376,9 +378,10 @@ public final class GLFW {
         }
         int sw = McwGlfwNative.nativeGetWidth();
         int sh = McwGlfwNative.nativeGetHeight();
-        if (sw > 0 && sh > 0 && (sw != windowWidth || sh != windowHeight)) {
+        if (sw > 0 && sh > 0 && (pendingSizeSync || sw != windowWidth || sh != windowHeight)) {
             windowWidth = sw;
             windowHeight = sh;
+            pendingSizeSync = false;
             if (windowSizeCallback != null) windowSizeCallback.invoke(MAIN_WINDOW, sw, sh);
             if (framebufferSizeCallback != null) framebufferSizeCallback.invoke(MAIN_WINDOW, sw, sh);
         }
@@ -468,7 +471,7 @@ public final class GLFW {
         if (y != null && y.length > 0) y[0] = 1.0f;
     }
     public static void glfwSetWindowPos(long window, int x, int y) {}
-    public static void glfwSetWindowSize(long window, int w, int h) { windowWidth = w; windowHeight = h; }
+    public static void glfwSetWindowSize(long window, int w, int h) { windowWidth = w; windowHeight = h; pendingSizeSync = true; }
     public static void glfwSetWindowSizeLimits(long window, int minW, int minH, int maxW, int maxH) {}
     public static void glfwSetWindowAspectRatio(long window, int numer, int denom) {}
 
@@ -662,11 +665,13 @@ public final class GLFW {
     public static GLFWFramebufferSizeCallback glfwSetFramebufferSizeCallback(long w, GLFWFramebufferSizeCallbackI cb) {
         GLFWFramebufferSizeCallback prev = framebufferSizeCallback;
         framebufferSizeCallback = cb == null ? null : (cb instanceof GLFWFramebufferSizeCallback ? (GLFWFramebufferSizeCallback) cb : GLFWFramebufferSizeCallback.create(cb));
+        if (cb != null) pendingSizeSync = true;
         return prev;
     }
     public static GLFWWindowSizeCallback glfwSetWindowSizeCallback(long w, GLFWWindowSizeCallbackI cb) {
         GLFWWindowSizeCallback prev = windowSizeCallback;
         windowSizeCallback = cb == null ? null : (cb instanceof GLFWWindowSizeCallback ? (GLFWWindowSizeCallback) cb : GLFWWindowSizeCallback.create(cb));
+        if (cb != null) pendingSizeSync = true;
         return prev;
     }
     public static GLFWWindowPosCallback glfwSetWindowPosCallback(long w, GLFWWindowPosCallbackI cb) {
