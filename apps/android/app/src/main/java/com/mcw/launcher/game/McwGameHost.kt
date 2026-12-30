@@ -40,6 +40,7 @@ fun extractEnvArrays(plan: JSONObject): Pair<Array<String>, Array<String>> {
 
 object McwGameHost {
     init {
+        runCatching { System.loadLibrary("c++_shared") }
         System.loadLibrary("mcw_gamehost")
     }
 

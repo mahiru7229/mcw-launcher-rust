@@ -8,8 +8,10 @@ use std::io::{self, BufReader, BufWriter};
 use std::path::{Component, Path, PathBuf};
 use zip::ZipArchive;
 
-pub const JRE8_ARM64_URL: &str = "https://github.com/PojavLauncherTeam/android-openjdk-build-multiarch/releases/download/jre8-40df388/jre8-arm64-20220811-release.tar.xz";
-pub const JRE17_ARM64_URL: &str = "https://github.com/PojavLauncherTeam/android-openjdk-build-multiarch/releases/download/jre17-ca01427/jre17-arm64-20220817-release.tar.xz";
+pub const JRE8_UNIVERSAL_URL: &str = "https://raw.githubusercontent.com/ZalithLauncher/ZalithLauncher2/main/ZalithLauncher/src/main/assets/runtimes/jre-8/universal.tar.xz";
+pub const JRE8_BIN_ARM64_URL: &str = "https://raw.githubusercontent.com/ZalithLauncher/ZalithLauncher2/main/ZalithLauncher/src/main/assets/runtimes/jre-8/bin-arm64.tar.xz";
+pub const JRE17_UNIVERSAL_URL: &str = "https://raw.githubusercontent.com/ZalithLauncher/ZalithLauncher2/main/ZalithLauncher/src/main/assets/runtimes/jre-17/universal.tar.xz";
+pub const JRE17_BIN_ARM64_URL: &str = "https://raw.githubusercontent.com/ZalithLauncher/ZalithLauncher2/main/ZalithLauncher/src/main/assets/runtimes/jre-17/bin-arm64.tar.xz";
 pub const JRE21_UNIVERSAL_URL: &str = "https://raw.githubusercontent.com/ZalithLauncher/ZalithLauncher2/main/ZalithLauncher/src/main/assets/runtimes/jre-21/universal.tar.xz";
 pub const JRE21_BIN_ARM64_URL: &str = "https://raw.githubusercontent.com/ZalithLauncher/ZalithLauncher2/main/ZalithLauncher/src/main/assets/runtimes/jre-21/bin-arm64.tar.xz";
 pub const JRE25_UNIVERSAL_URL: &str = "https://raw.githubusercontent.com/ZalithLauncher/ZalithLauncher2/main/ZalithLauncher/src/main/assets/runtimes/jre-25/universal.tar.xz";
@@ -99,7 +101,9 @@ fn parse_jre_major(jre_dir: &Path, name: &str) -> u32 {
 
 fn find_jre_entry(jre_dir: &Path, name: String) -> Option<InstalledAndroidJre> {
     let libjli = [
+        jre_dir.join("lib").join("libjli.so"),
         jre_dir.join("lib").join("jli").join("libjli.so"),
+        jre_dir.join("lib").join("aarch64").join("libjli.so"),
         jre_dir
             .join("lib")
             .join("aarch64")
@@ -566,33 +570,25 @@ pub async fn install_jre(
         ));
     }
     match major {
-        8 | 17 => {
-            let url = if major == 8 {
-                JRE8_ARM64_URL
-            } else {
-                JRE17_ARM64_URL
-            };
-            let base = android_runtimes_dir(runtimes_root).join("jre");
-            fs::create_dir_all(&base).map_err(|e| e.to_string())?;
-            let archive_path = base.join(format!(".download-jre-{major}.tar.xz"));
-            let dest_dir = base.join(format!("jre-{major}"));
-            let req = DownloadRequest::new(url, &archive_path);
-            client
-                .download_file(&req)
-                .await
-                .map_err(|e| format!("Failed downloading Android JRE {major}: {e}"))?;
-
-            if dest_dir.exists() {
-                let _ = fs::remove_dir_all(&dest_dir);
-            }
-            let extract_res = extract_archive_safe(&archive_path, &dest_dir);
-            let _ = fs::remove_file(&archive_path);
-            extract_res?;
-
-            find_jre_entry(&dest_dir, format!("jre-{major}")).ok_or_else(|| {
-                let _ = fs::remove_dir_all(&dest_dir);
-                format!("Downloaded JRE {major} archive did not contain libjli.so")
-            })
+        8 => {
+            install_split_jre(
+                runtimes_root,
+                client,
+                8,
+                JRE8_UNIVERSAL_URL,
+                JRE8_BIN_ARM64_URL,
+            )
+            .await
+        }
+        17 => {
+            install_split_jre(
+                runtimes_root,
+                client,
+                17,
+                JRE17_UNIVERSAL_URL,
+                JRE17_BIN_ARM64_URL,
+            )
+            .await
         }
         21 => {
             install_split_jre(
@@ -1066,5 +1062,23 @@ mod tests {
             builder.finish().unwrap();
         }
         assert!(extract_tar_reader(&buf[..], dir.path()).is_err());
+    }
+
+    #[test]
+    fn detects_flat_lib_libjli_layout_for_jre_17_21_25() {
+        let dir = tempdir().unwrap();
+        let jre25 = android_runtimes_dir(dir.path()).join("jre").join("jre-25");
+        fs::create_dir_all(jre25.join("lib").join("server")).unwrap();
+        fs::write(jre25.join("release"), "JAVA_VERSION=\"25.0.1\"\n").unwrap();
+        fs::write(jre25.join("lib").join("libjli.so"), b"elf").unwrap();
+        fs::write(jre25.join("lib").join("server").join("libjvm.so"), b"elf").unwrap();
+
+        let status = scan_runtimes(dir.path());
+        assert_eq!(status.jres.len(), 1);
+        assert_eq!(status.jres[0].major, 25);
+        assert!(status.jres[0]
+            .libjli_path
+            .replace('\\', "/")
+            .ends_with("lib/libjli.so"));
     }
 }

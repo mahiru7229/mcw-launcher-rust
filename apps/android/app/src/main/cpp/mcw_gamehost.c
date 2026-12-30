@@ -586,6 +586,8 @@ Java_com_mcw_launcher_game_McwGameHost_nativeLaunchJvm(
     snprintf(msg, sizeof(msg), "Loading libjli: %s", libjli_path);
     log_line_both(msg);
 
+    // Ensure libc++_shared.so is globally loaded before Android Bionic JRE 17-25 libjli.so / libjvm.so.
+    dlopen("libc++_shared.so", RTLD_GLOBAL | RTLD_LAZY);
     void *handle = dlopen(libjli_path, RTLD_GLOBAL | RTLD_LAZY);
     (*env)->ReleaseStringUTFChars(env, j_libjli_path, libjli_path);
     if (!handle) {
