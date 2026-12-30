@@ -837,17 +837,25 @@ pub fn build_android_launch_env(
         format!("-Dorg.lwjgl.system.SharedLibraryExtractPath={tmp_dir}"),
         format!("-Djna.tmpdir={tmp_dir}"),
     ];
+    if jre.is_some_and(|j| j.major >= 21) {
+        extra_jvm.push("--enable-native-access=ALL-UNNAMED".to_string());
+    }
     if let Some(app_libs) = app_native_lib_dir.filter(|s| !s.is_empty()) {
         extra_jvm.push(format!("-Djna.boot.library.path={app_libs}"));
         extra_jvm.push("-Djna.nosys=false".to_string());
         extra_jvm.push("-Djna.nounpack=true".to_string());
     }
     if let Some(r) = renderer {
-        if let Some(fname) = Path::new(&r.lib_path).file_name().and_then(|n| n.to_str()) {
-            extra_jvm.push(format!("-Dorg.lwjgl.opengl.libname={fname}"));
+        if !r.lib_path.is_empty() {
+            extra_jvm.push(format!("-Dorg.lwjgl.opengl.libname={}", r.lib_path));
         }
     }
     let mut lib_search: Vec<&str> = Vec::new();
+    if let Some(r) = renderer {
+        if !r.lib_dir.is_empty() {
+            lib_search.push(&r.lib_dir);
+        }
+    }
     if let Some(app_libs) = app_native_lib_dir.filter(|s| !s.is_empty()) {
         lib_search.push(app_libs);
     }
@@ -1112,19 +1120,35 @@ mod tests {
         fs::write(jre25.join("lib").join("libjli.so"), b"elf").unwrap();
         fs::write(jre25.join("lib").join("server").join("libjvm.so"), b"elf").unwrap();
 
+        let renderer = InstalledRenderer {
+            name: "mobileglues".to_string(),
+            lib_path: "/rt/renderers/mobileglues/libmobileglues.so".to_string(),
+            lib_dir: "/rt/renderers/mobileglues".to_string(),
+        };
         let status = scan_runtimes(dir.path());
         let (env, extra_jvm) = build_android_launch_env(
             Some(&status.jres[0]),
-            None,
+            Some(&renderer),
             &status.lwjgl,
             "/natives",
             "/game",
             "/tmp",
             Some("/app/lib/arm64"),
         );
+        assert!(extra_jvm.contains(&"--enable-native-access=ALL-UNNAMED".to_string()));
         assert!(extra_jvm.contains(&"-Djna.boot.library.path=/app/lib/arm64".to_string()));
         assert!(extra_jvm.contains(&"-Djna.nosys=false".to_string()));
         assert!(extra_jvm.contains(&"-Djna.nounpack=true".to_string()));
+        assert!(extra_jvm.contains(&format!("-Dorg.lwjgl.opengl.libname={}", renderer.lib_path)));
+        let lwjgl_lib_path = extra_jvm
+            .iter()
+            .find_map(|a| a.strip_prefix("-Dorg.lwjgl.librarypath="))
+            .unwrap();
+        assert!(
+            lwjgl_lib_path.split(':').any(|p| p == renderer.lib_dir),
+            "org.lwjgl.librarypath '{lwjgl_lib_path}' missing '{}'",
+            renderer.lib_dir
+        );
         let ld = env
             .iter()
             .find(|(k, _)| k == "LD_LIBRARY_PATH")

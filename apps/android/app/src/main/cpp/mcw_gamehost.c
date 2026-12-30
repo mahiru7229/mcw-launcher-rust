@@ -685,6 +685,19 @@ static void mcw_preload_jre_libs(const char *jre_home) {
     mcw_try_dlopen_log("libopenal.so", 0);
     mcw_try_dlopen_log("libfreetype.so", 0);
     mcw_try_dlopen_log("libjnidispatch.so", 0);
+
+    const char *renderer = getenv("MCW_RENDERER_LIB");
+    if (renderer && renderer[0] != '\0') {
+        dlerror();
+        if (dlopen(renderer, RTLD_GLOBAL | RTLD_LAZY)) {
+            snprintf(msg, sizeof(msg), "Preloaded renderer: %s", renderer);
+            log_line_both(msg);
+        } else {
+            const char *err = dlerror();
+            snprintf(msg, sizeof(msg), "Preload renderer('%s') failed: %s", renderer, err ? err : "unknown");
+            log_line_both(msg);
+        }
+    }
 }
 
 static void mcw_reset_signal_handlers(void) {

@@ -70,6 +70,19 @@ class McwJsonTest {
             ),
             buildJvmArgv(plan, "/app/lib/arm64"),
         )
+        val rendererPlan = JSONObject(
+            """
+            {
+              "renderer_lib": "/rt/renderers/mobileglues/libmobileglues.so",
+              "main_class": "net.minecraft.client.main.Main",
+              "jvm_args": ["-Dorg.lwjgl.opengl.libname=libmobileglues.so", "-Dorg.lwjgl.librarypath=/app/lib/arm64"],
+              "game_args": []
+            }
+            """.trimIndent(),
+        )
+        val upgraded = buildJvmArgv(rendererPlan)
+        assertTrue(upgraded.contains("-Dorg.lwjgl.opengl.libname=/rt/renderers/mobileglues/libmobileglues.so"))
+        assertTrue(upgraded.contains("-Dorg.lwjgl.librarypath=/app/lib/arm64:/rt/renderers/mobileglues"))
         val (keys, vals) = extractEnvArrays(plan)
         assertArrayEquals(arrayOf("JAVA_HOME", "LIBGL_ES"), keys)
         assertArrayEquals(arrayOf("/rt/jre-17", "3"), vals)

@@ -1,11 +1,18 @@
 package com.mcw.launcher.game
 
+import com.mcw.launcher.core.optNonNullString
 import org.json.JSONArray
 import org.json.JSONObject
 
 fun buildJvmArgv(plan: JSONObject, nativeLibDir: String = ""): Array<String> {
     val args = mutableListOf("java")
     val jvmArgs = plan.optJSONArray("jvm_args")
+    val rendererLib = plan.optNonNullString("renderer_lib")
+    val rendererDir = if (rendererLib.isNotBlank()) {
+        rendererLib.replace('\\', '/').substringBeforeLast('/', "")
+    } else {
+        ""
+    }
     var hasJnaPath = false
     if (jvmArgs != null) {
         for (i in 0 until jvmArgs.length()) {
@@ -22,7 +29,17 @@ fun buildJvmArgv(plan: JSONObject, nativeLibDir: String = ""): Array<String> {
     }
     if (jvmArgs != null) {
         for (i in 0 until jvmArgs.length()) {
-            args.add(jvmArgs.getString(i))
+            val raw = jvmArgs.getString(i)
+            val rewritten = when {
+                rendererLib.isNotBlank() && raw.startsWith("-Dorg.lwjgl.opengl.libname=") ->
+                    "-Dorg.lwjgl.opengl.libname=$rendererLib"
+                rendererDir.isNotBlank() && raw.startsWith("-Dorg.lwjgl.librarypath=") -> {
+                    val cur = raw.removePrefix("-Dorg.lwjgl.librarypath=")
+                    if (cur.split(':').any { it == rendererDir }) raw else "$raw:$rendererDir"
+                }
+                else -> raw
+            }
+            args.add(rewritten)
         }
     }
     val mainClass = plan.optString("main_class")
