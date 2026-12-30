@@ -1,0 +1,631 @@
+package com.mcw.launcher
+
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.filled.Extension
+import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.mcw.launcher.core.McwNative
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val dataRoot = filesDir.resolve("mcw").absolutePath
+        setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                McwAndroidApp(dataRoot)
+            }
+        }
+    }
+}
+
+private enum class Tab(val label: String) {
+    Instances("Instances"),
+    Mods("Mods"),
+    Accounts("Accounts"),
+    Runtime("Runtime"),
+}
+
+private fun JSONArray.toObjectList(): List<JSONObject> =
+    (0 until length()).map { getJSONObject(it) }
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun McwAndroidApp(dataRoot: String) {
+    val scope = rememberCoroutineScope()
+    var ready by remember { mutableStateOf(false) }
+    var tab by remember { mutableStateOf(Tab.Instances) }
+    var status by remember { mutableStateOf("Initializing core...") }
+    var instances by remember { mutableStateOf(emptyList<JSONObject>()) }
+    var accounts by remember { mutableStateOf(emptyList<JSONObject>()) }
+    var systemInfo by remember { mutableStateOf<JSONObject?>(null) }
+    var selectedInstanceId by remember { mutableStateOf<String?>(null) }
+
+    suspend fun refreshCore() {
+        McwNative.callAsync("list_instances").onSuccess { data ->
+            val list = (data as? JSONArray)?.toObjectList().orEmpty()
+            instances = list
+            if (selectedInstanceId == null || list.none { it.optString("instance_id") == selectedInstanceId }) {
+                selectedInstanceId = list.firstOrNull()?.optString("instance_id")
+            }
+        }
+        McwNative.callAsync("list_accounts").onSuccess { data ->
+            accounts = (data as? JSONArray)?.toObjectList().orEmpty()
+        }
+        McwNative.callAsync("system_info").onSuccess { data ->
+            systemInfo = data as? JSONObject
+        }
+    }
+
+    LaunchedEffect(dataRoot) {
+        McwNative.initAsync(dataRoot)
+            .onSuccess {
+                ready = true
+                status = ""
+                refreshCore()
+            }
+            .onFailure { status = "Init failed: ${it.message}" }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(title = { Text("MCW Launcher") })
+        },
+        bottomBar = {
+            NavigationBar {
+                Tab.entries.forEach { entry ->
+                    val icon = when (entry) {
+                        Tab.Instances -> Icons.Default.PlayArrow
+                        Tab.Mods -> Icons.Default.Extension
+                        Tab.Accounts -> Icons.Default.AccountCircle
+                        Tab.Runtime -> Icons.Default.Memory
+                    }
+                    NavigationBarItem(
+                        selected = tab == entry,
+                        onClick = { tab = entry },
+                        icon = { Icon(icon, contentDescription = entry.label) },
+                        label = { Text(entry.label) },
+                    )
+                }
+            }
+        },
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (status.isNotBlank()) {
+                Text(status, style = MaterialTheme.typography.bodySmall)
+            }
+            if (!ready) return@Column
+            when (tab) {
+                Tab.Instances -> InstancesTab(
+                    instances = instances,
+                    onStatus = { status = it },
+                    onRefresh = { scope.launch { refreshCore() } },
+                    onSelectForMods = {
+                        selectedInstanceId = it
+                        tab = Tab.Mods
+                    },
+                )
+                Tab.Mods -> ModsTab(
+                    instances = instances,
+                    selectedId = selectedInstanceId,
+                    onSelect = { selectedInstanceId = it },
+                    onStatus = { status = it },
+                )
+                Tab.Accounts -> AccountsTab(
+                    accounts = accounts,
+                    onStatus = { status = it },
+                    onRefresh = { scope.launch { refreshCore() } },
+                )
+                Tab.Runtime -> RuntimeTab(systemInfo)
+            }
+        }
+    }
+}
+
+@Composable
+private fun InstancesTab(
+    instances: List<JSONObject>,
+    onStatus: (String) -> Unit,
+    onRefresh: () -> Unit,
+    onSelectForMods: (String) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var showCreate by remember { mutableStateOf(false) }
+    var busyId by remember { mutableStateOf<String?>(null) }
+    var progressMsg by remember { mutableStateOf("") }
+    var progressFrac by remember { mutableStateOf(0f) }
+    var planDialog by remember { mutableStateOf<JSONObject?>(null) }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text("Instances", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        Button(onClick = { showCreate = true }) { Text("+ New") }
+    }
+
+    if (busyId != null) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(progressMsg, style = MaterialTheme.typography.bodySmall)
+            LinearProgressIndicator(progress = { progressFrac }, modifier = Modifier.fillMaxWidth())
+        }
+    }
+
+    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        items(instances, key = { it.optString("instance_id") }) { inst ->
+            val id = inst.optString("instance_id")
+            val version = inst.optString("version_id")
+            val loader = inst.optJSONObject("mod_loader")?.optString("name", "vanilla") ?: "vanilla"
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(inst.optString("name", id), fontWeight = FontWeight.SemiBold)
+                    Text("$version • $loader", style = MaterialTheme.typography.bodySmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            enabled = busyId == null,
+                            onClick = {
+                                busyId = id
+                                progressMsg = "Preparing $id..."
+                                progressFrac = 0f
+                                scope.launch {
+                                    McwNative.prepareAsync(id) { _, msg, cur, tot ->
+                                        progressMsg = msg
+                                        progressFrac = if (tot > 0) (cur.toFloat() / tot).coerceIn(0f, 1f) else 0f
+                                    }.onSuccess { data ->
+                                        onStatus("Downloaded $id")
+                                        planDialog = data as? JSONObject
+                                    }.onFailure { onStatus("Prepare failed: ${it.message}") }
+                                    busyId = null
+                                }
+                            },
+                        ) { Text("Download") }
+                        OutlinedButton(onClick = {
+                            scope.launch {
+                                McwNative.callAsync("get_launch_plan", JSONObject().put("instance_id", id))
+                                    .onSuccess { data ->
+                                        val obj = data as? JSONObject
+                                        if (obj != null) planDialog = obj
+                                        else onStatus("No launch plan yet — tap Download first")
+                                    }
+                                    .onFailure { onStatus(it.message ?: "Failed") }
+                            }
+                        }) { Text("Plan") }
+                        TextButton(onClick = { onSelectForMods(id) }) { Text("Mods") }
+                        TextButton(onClick = {
+                            scope.launch {
+                                McwNative.callAsync("delete_instance", JSONObject().put("instance_id", id))
+                                    .onSuccess {
+                                        onStatus("Deleted $id")
+                                        onRefresh()
+                                    }
+                                    .onFailure { onStatus(it.message ?: "Delete failed") }
+                            }
+                        }) { Text("Delete") }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showCreate) {
+        var name by remember { mutableStateOf("") }
+        var loader by remember { mutableStateOf("vanilla") }
+        var versions by remember { mutableStateOf(listOf("1.21.4")) }
+        var selectedVer by remember { mutableStateOf("1.21.4") }
+
+        LaunchedEffect(Unit) {
+            McwNative.callAsync("list_versions", JSONObject().put("limit", 15)).onSuccess { data ->
+                val list = (data as? JSONArray)?.toObjectList()?.map { it.optString("id") }.orEmpty()
+                if (list.isNotEmpty()) {
+                    versions = list
+                    selectedVer = list.first()
+                }
+            }
+        }
+
+        AlertDialog(
+            onDismissRequest = { showCreate = false },
+            title = { Text("Create Instance") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = { Text("Instance name") },
+                        singleLine = true,
+                    )
+                    OutlinedTextField(
+                        value = selectedVer,
+                        onValueChange = { selectedVer = it },
+                        label = { Text("Minecraft version (latest: ${versions.firstOrNull() ?: ""})") },
+                        singleLine = true,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("vanilla", "fabric", "quilt").forEach { option ->
+                            FilterChip(
+                                selected = loader == option,
+                                onClick = { loader = option },
+                                label = { Text(option) },
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    scope.launch {
+                        val payload = JSONObject()
+                            .put("name", name)
+                            .put("version_id", selectedVer)
+                            .put("loader", loader)
+                            .put("loader_version", if (loader == "vanilla") "-1" else "latest")
+                        McwNative.callAsync("create_instance", payload)
+                            .onSuccess {
+                                showCreate = false
+                                onStatus("Created $name")
+                                onRefresh()
+                            }
+                            .onFailure { onStatus(it.message ?: "Create failed") }
+                    }
+                }) { Text("Create") }
+            },
+            dismissButton = { TextButton(onClick = { showCreate = false }) { Text("Cancel") } },
+        )
+    }
+
+    planDialog?.let { plan ->
+        val cpCount = plan.optJSONArray("classpath")?.length() ?: 0
+        AlertDialog(
+            onDismissRequest = { planDialog = null },
+            title = { Text("Launch Plan: ${plan.optString("version_id")}") },
+            text = {
+                Text(
+                    "Main class: ${plan.optString("main_class")}\n" +
+                        "Java required: ${plan.optInt("required_java_major")}\n" +
+                        "Classpath entries: $cpCount\n" +
+                        "Android runtime ready: ${plan.optBoolean("android_runtime_ready")}\n\n" +
+                        "Launching Minecraft on-device arrives in Phase 2 (Android JRE + LWJGL + GLES renderer).",
+                )
+            },
+            confirmButton = { Button(onClick = { planDialog = null }) { Text("OK") } },
+        )
+    }
+}
+
+@Composable
+private fun ModsTab(
+    instances: List<JSONObject>,
+    selectedId: String?,
+    onSelect: (String) -> Unit,
+    onStatus: (String) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val currentInst = instances.firstOrNull { it.optString("instance_id") == selectedId }
+    var mods by remember { mutableStateOf(emptyList<JSONObject>()) }
+    var query by remember { mutableStateOf("") }
+    var hits by remember { mutableStateOf(emptyList<JSONObject>()) }
+
+    suspend fun reloadMods() {
+        val id = selectedId ?: return
+        McwNative.callAsync("list_mods", JSONObject().put("instance_id", id)).onSuccess { data ->
+            mods = (data as? JSONArray)?.toObjectList().orEmpty()
+        }
+    }
+
+    LaunchedEffect(selectedId) { reloadMods() }
+
+    if (instances.isEmpty()) {
+        Text("Create an instance first to manage mods.")
+        return
+    }
+
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        instances.forEach { inst ->
+            val id = inst.optString("instance_id")
+            FilterChip(selected = id == selectedId, onClick = { onSelect(id) }, label = { Text(id) })
+        }
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        OutlinedTextField(
+            value = query,
+            onValueChange = { query = it },
+            label = { Text("Search Modrinth") },
+            modifier = Modifier.weight(1f),
+            singleLine = true,
+        )
+        Button(onClick = {
+            val inst = currentInst ?: return@Button
+            val loader = inst.optJSONObject("mod_loader")?.optString("name", "vanilla") ?: "vanilla"
+            scope.launch {
+                val payload = JSONObject()
+                    .put("query", query)
+                    .put("game_version", inst.optString("version_id"))
+                    .put("loader", loader)
+                    .put("limit", 15)
+                McwNative.callAsync("search_modrinth", payload)
+                    .onSuccess { data ->
+                        hits = (data as? JSONObject)?.optJSONArray("hits")?.toObjectList().orEmpty()
+                    }
+                    .onFailure { onStatus(it.message ?: "Search failed") }
+            }
+        }) { Text("Search") }
+    }
+
+    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        items(hits, key = { "hit_${it.optString("project_id")}" }) { hit ->
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(hit.optString("title"), fontWeight = FontWeight.SemiBold)
+                        Text(hit.optString("description"), style = MaterialTheme.typography.bodySmall, maxLines = 2)
+                    }
+                    Button(onClick = {
+                        val id = selectedId ?: return@Button
+                        val pid = hit.optString("project_id")
+                        scope.launch {
+                            McwNative.callAsync(
+                                "install_modrinth",
+                                JSONObject().put("instance_id", id).put("project_id", pid),
+                            ).onSuccess {
+                                onStatus("Installed ${hit.optString("title")}")
+                                reloadMods()
+                            }.onFailure { onStatus(it.message ?: "Install failed") }
+                        }
+                    }) { Text("Install") }
+                }
+            }
+        }
+        item {
+            Spacer(modifier = Modifier.height(4.dp))
+            Text("Installed (${mods.size})", style = MaterialTheme.typography.titleSmall)
+        }
+        items(mods, key = { "mod_${it.optString("file_name")}" }) { mod ->
+            val fileName = mod.optString("file_name")
+            val enabled = mod.optBoolean("enabled", true)
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(mod.optString("name", fileName), modifier = Modifier.weight(1f))
+                    Switch(
+                        checked = enabled,
+                        onCheckedChange = { checked ->
+                            val id = selectedId ?: return@Switch
+                            scope.launch {
+                                McwNative.callAsync(
+                                    "toggle_mod",
+                                    JSONObject()
+                                        .put("instance_id", id)
+                                        .put("file_name", fileName)
+                                        .put("enable", checked),
+                                ).onSuccess { reloadMods() }
+                                    .onFailure { onStatus(it.message ?: "Toggle failed") }
+                            }
+                        },
+                    )
+                    TextButton(onClick = {
+                        val id = selectedId ?: return@TextButton
+                        scope.launch {
+                            McwNative.callAsync(
+                                "delete_mod",
+                                JSONObject().put("instance_id", id).put("file_name", fileName),
+                            ).onSuccess { reloadMods() }
+                                .onFailure { onStatus(it.message ?: "Delete failed") }
+                        }
+                    }) { Text("Del") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AccountsTab(
+    accounts: List<JSONObject>,
+    onStatus: (String) -> Unit,
+    onRefresh: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    var showOffline by remember { mutableStateOf(false) }
+    var deviceCodeInfo by remember { mutableStateOf<JSONObject?>(null) }
+
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Button(onClick = { showOffline = true }) { Text("+ Offline") }
+        OutlinedButton(onClick = {
+            scope.launch {
+                McwNative.callAsync("ms_device_code_start")
+                    .onSuccess { data ->
+                        val info = data as? JSONObject ?: return@onSuccess
+                        deviceCodeInfo = info
+                        val url = info.optString("verification_uri")
+                        if (url.isNotBlank()) {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                        }
+                        val pollPayload = JSONObject()
+                            .put("device_code", info.optString("device_code"))
+                            .put("interval", info.optLong("interval", 5))
+                            .put("expires_in", info.optLong("expires_in", 900))
+                        McwNative.callAsync("ms_device_code_poll", pollPayload)
+                            .onSuccess {
+                                deviceCodeInfo = null
+                                onStatus("Signed in with Microsoft")
+                                onRefresh()
+                            }
+                            .onFailure {
+                                deviceCodeInfo = null
+                                onStatus("Microsoft sign-in failed: ${it.message}")
+                            }
+                    }
+                    .onFailure { onStatus("Device code error: ${it.message}") }
+            }
+        }) { Text("+ Microsoft") }
+    }
+
+    deviceCodeInfo?.let { info ->
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Enter code at ${info.optString("verification_uri")}")
+                Text(info.optString("user_code"), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                Text("Waiting for approval...", style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+
+    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        items(accounts, key = { it.optString("uuid") }) { acc ->
+            val uuid = acc.optString("uuid")
+            val active = acc.optBoolean("active", false)
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(acc.optString("username"), fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "${acc.optString("account_type")}${if (active) " • active" else ""}",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    if (!active) {
+                        TextButton(onClick = {
+                            scope.launch {
+                                McwNative.callAsync("set_active_account", JSONObject().put("uuid", uuid))
+                                    .onSuccess { onRefresh() }
+                                    .onFailure { onStatus(it.message ?: "Switch failed") }
+                            }
+                        }) { Text("Use") }
+                    }
+                    TextButton(onClick = {
+                        scope.launch {
+                            McwNative.callAsync("remove_account", JSONObject().put("uuid", uuid))
+                                .onSuccess { onRefresh() }
+                                .onFailure { onStatus(it.message ?: "Remove failed") }
+                        }
+                    }) { Text("Remove") }
+                }
+            }
+        }
+    }
+
+    if (showOffline) {
+        var username by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showOffline = false },
+            title = { Text("Add Offline Account") },
+            text = {
+                OutlinedTextField(
+                    value = username,
+                    onValueChange = { username = it },
+                    label = { Text("Username") },
+                    singleLine = true,
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    scope.launch {
+                        McwNative.callAsync("add_offline_account", JSONObject().put("username", username))
+                            .onSuccess {
+                                showOffline = false
+                                onStatus("Added $username")
+                                onRefresh()
+                            }
+                            .onFailure { onStatus(it.message ?: "Invalid username") }
+                    }
+                }) { Text("Add") }
+            },
+            dismissButton = { TextButton(onClick = { showOffline = false }) { Text("Cancel") } },
+        )
+    }
+}
+
+@Composable
+private fun RuntimeTab(systemInfo: JSONObject?) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("Device & Core", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            if (systemInfo == null) {
+                Text("Loading...")
+            } else {
+                Text("Version: ${systemInfo.optString("app_version")}")
+                Text("Arch: ${systemInfo.optString("arch")}")
+                Text("RAM: ${systemInfo.optInt("available_memory_mb")} / ${systemInfo.optInt("total_memory_mb")} MB")
+                Text("Data root: ${systemInfo.optString("root")}", style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("Game Runtime (Phase 2)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            Text("Not bundled yet: Android Bionic JRE, LWJGL Android port, GL4ES/MobileGlues renderer, :game JVM host, and touch controls.")
+        }
+    }
+}

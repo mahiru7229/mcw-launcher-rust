@@ -42,3 +42,11 @@ lang/.*.review.json
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Android build artifacts
+apps/android/.gradle/
+apps/android/local.properties
+apps/android/**/build/
+apps/android/app/src/main/jniLibs/
+*.apk
+*.aab
