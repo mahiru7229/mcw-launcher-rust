@@ -1,5 +1,7 @@
 // shortcut: JSON-over-JNI bridge; switch to UniFFI only if high-frequency binary FFI calls are needed
 
+pub mod runtime;
+
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::{JNIEnv, JavaVM};
 use mcw_auth::{AccountStore, MicrosoftAuthClient, OfflineAuth, StoredAccount};
@@ -63,6 +65,16 @@ pub struct AndroidLaunchPlan {
     pub jvm_args: Vec<String>,
     pub game_args: Vec<String>,
     pub android_runtime_ready: bool,
+    #[serde(default)]
+    pub jre_dir: Option<String>,
+    #[serde(default)]
+    pub libjli_path: Option<String>,
+    #[serde(default)]
+    pub renderer_lib: Option<String>,
+    #[serde(default)]
+    pub lwjgl_ready: bool,
+    #[serde(default)]
+    pub env_vars: Vec<(String, String)>,
 }
 
 pub struct McwAndroidCore {
@@ -374,6 +386,60 @@ impl McwAndroidCore {
                 let plan = self.prepare_instance(id, Arc::new(NoopProgressSink))?;
                 serde_json::to_value(plan).map_err(|e| e.to_string())
             }
+            "runtime_status" => {
+                let status = runtime::scan_runtimes(&self.paths.runtimes_root);
+                serde_json::to_value(status).map_err(|e| e.to_string())
+            }
+            "install_android_jre" => {
+                let major = payload
+                    .get("major")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| "Missing numeric field 'major'".to_string())?
+                    as u32;
+                let installed = self.rt.block_on(runtime::install_jre(
+                    &self.paths.runtimes_root,
+                    &self.client,
+                    major,
+                ))?;
+                serde_json::to_value(installed).map_err(|e| e.to_string())
+            }
+            "install_mobileglues" => {
+                let installed = self.rt.block_on(runtime::install_mobileglues(
+                    &self.paths.runtimes_root,
+                    &self.client,
+                ))?;
+                serde_json::to_value(installed).map_err(|e| e.to_string())
+            }
+            "import_runtime_archive" => {
+                let kind = req_str(&payload, "kind")?;
+                let path = req_str(&payload, "path")?;
+                let name = payload.get("name").and_then(|v| v.as_str());
+                runtime::import_runtime_archive(
+                    &self.paths.runtimes_root,
+                    kind,
+                    std::path::Path::new(path),
+                    name,
+                )
+            }
+            "read_instance_log" => {
+                let id = req_str(&payload, "instance_id")?;
+                let tail = payload
+                    .get("tail_lines")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(200) as usize;
+                let log_path = self
+                    .paths
+                    .instance_dir(id)
+                    .join("logs")
+                    .join("android-latest.log");
+                if !log_path.is_file() {
+                    return Ok(json!({ "text": "" }));
+                }
+                let raw = fs::read_to_string(&log_path).map_err(|e| e.to_string())?;
+                let lines: Vec<&str> = raw.lines().collect();
+                let start = lines.len().saturating_sub(tail);
+                Ok(json!({ "text": lines[start..].join("\n") }))
+            }
             other => Err(format!("Unknown action '{other}'")),
         }
     }
@@ -519,13 +585,33 @@ impl McwAndroidCore {
             let natives_dir = self.paths.natives_dir(&metadata.id);
             fs::create_dir_all(&natives_dir).map_err(|e| e.to_string())?;
 
-            let classpath_str = ClasspathBuilder::build(&metadata, &client_jar, &libraries_dir);
+            let rt_status = runtime::scan_runtimes(&self.paths.runtimes_root);
+            let selected_jre = rt_status
+                .jres
+                .iter()
+                .find(|j| j.major == required_java_major)
+                .or_else(|| {
+                    rt_status
+                        .jres
+                        .iter()
+                        .find(|j| j.major >= required_java_major)
+                });
+            let selected_renderer = rt_status
+                .renderers
+                .iter()
+                .find(|r| r.name.to_ascii_lowercase().contains("mobileglues"))
+                .or_else(|| rt_status.renderers.first());
+
+            let raw_classpath_str = ClasspathBuilder::build(&metadata, &client_jar, &libraries_dir);
             let sep = if cfg!(windows) { ';' } else { ':' };
-            let classpath: Vec<String> = classpath_str
+            let raw_classpath: Vec<String> = raw_classpath_str
                 .split(sep)
                 .filter(|s| !s.is_empty())
                 .map(String::from)
                 .collect();
+            let classpath =
+                runtime::patch_classpath_for_android(raw_classpath, &rt_status.lwjgl.jar_paths);
+            let classpath_str = classpath.join(&sep.to_string());
 
             let mut ctx_values = HashMap::new();
             ctx_values.insert("auth_player_name".to_string(), auth.player_name.clone());
@@ -560,10 +646,12 @@ impl McwAndroidCore {
                     metadata.version_type.clone()
                 },
             );
-            ctx_values.insert(
-                "natives_directory".to_string(),
-                natives_dir.to_string_lossy().to_string(),
-            );
+            let natives_str = natives_dir.to_string_lossy().to_string();
+            let game_dir_str = game_dir.to_string_lossy().to_string();
+            let tmp_dir = self.paths.cache_root.join("tmp");
+            fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+            let tmp_dir_str = tmp_dir.to_string_lossy().to_string();
+            ctx_values.insert("natives_directory".to_string(), natives_str.clone());
             ctx_values.insert("launcher_name".to_string(), LAUNCHER_NAME.to_string());
             ctx_values.insert("launcher_version".to_string(), APP_VERSION.to_string());
             ctx_values.insert("classpath".to_string(), classpath_str);
@@ -573,25 +661,41 @@ impl McwAndroidCore {
             );
             ctx_values.insert("classpath_separator".to_string(), sep.to_string());
 
-            let (jvm_args, game_args) = ArgumentBuilder::build(
+            let (mut jvm_args, game_args) = ArgumentBuilder::build(
                 &metadata,
                 &ArgumentContext::new(ctx_values),
                 &settings,
                 &auth,
                 account_source,
             );
+            let (env_vars, android_jvm_args) = runtime::build_android_launch_env(
+                selected_jre,
+                selected_renderer,
+                &rt_status.lwjgl,
+                &natives_str,
+                &game_dir_str,
+                &tmp_dir_str,
+            );
+            let mut merged_jvm = android_jvm_args;
+            merged_jvm.append(&mut jvm_args);
 
             Ok::<AndroidLaunchPlan, String>(AndroidLaunchPlan {
                 version_id: metadata.id,
                 main_class: metadata.main_class,
-                working_dir: game_dir.to_string_lossy().into_owned(),
-                natives_dir: natives_dir.to_string_lossy().into_owned(),
+                working_dir: game_dir_str,
+                natives_dir: natives_str,
                 required_java_major,
                 classpath,
-                jvm_args,
+                jvm_args: merged_jvm,
                 game_args,
-                // shortcut: Phase 2 adds Android JRE + LWJGL Android + GLES renderer to set this true
-                android_runtime_ready: false,
+                android_runtime_ready: selected_jre.is_some()
+                    && selected_renderer.is_some()
+                    && rt_status.lwjgl.installed,
+                jre_dir: selected_jre.map(|j| j.root_dir.clone()),
+                libjli_path: selected_jre.map(|j| j.libjli_path.clone()),
+                renderer_lib: selected_renderer.map(|r| r.lib_path.clone()),
+                lwjgl_ready: rt_status.lwjgl.installed,
+                env_vars,
             })
         })?;
 

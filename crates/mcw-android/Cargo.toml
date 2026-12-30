@@ -9,7 +9,9 @@ name = "mcw_android"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+flate2.workspace = true
 jni = "0.21"
+lzma-rs = "0.3"
 mcw-auth.workspace = true
 mcw-minecraft.workspace = true
 mcw-models.workspace = true
@@ -20,8 +22,10 @@ mcw-runtime.workspace = true
 mcw-storage.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tar = "0.4"
 tokio.workspace = true
 tracing.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

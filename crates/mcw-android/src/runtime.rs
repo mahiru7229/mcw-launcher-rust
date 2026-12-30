@@ -1,0 +1,754 @@
+// shortcut: JRE 8/17 and MobileGlues use direct GitHub release URLs; pin SHA-256 manifests once mirrored on MCW CDN
+
+use mcw_net::{DownloadClient, DownloadRequest};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter};
+use std::path::{Component, Path, PathBuf};
+use zip::ZipArchive;
+
+pub const JRE8_ARM64_URL: &str = "https://github.com/PojavLauncherTeam/android-openjdk-build-multiarch/releases/download/jre8-40df388/jre8-arm64-20220811-release.tar.xz";
+pub const JRE17_ARM64_URL: &str = "https://github.com/PojavLauncherTeam/android-openjdk-build-multiarch/releases/download/jre17-ca01427/jre17-arm64-20220817-release.tar.xz";
+pub const MOBILEGLUES_LATEST_API: &str =
+    "https://api.github.com/repos/MobileGL-Dev/MobileGlues-release/releases/latest";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledAndroidJre {
+    pub name: String,
+    pub major: u32,
+    pub root_dir: String,
+    pub libjli_path: String,
+    pub lib_dirs: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledRenderer {
+    pub name: String,
+    pub lib_path: String,
+    pub lib_dir: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AndroidLwjglStatus {
+    pub installed: bool,
+    pub jar_paths: Vec<String>,
+    pub native_dir: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AndroidRuntimeStatus {
+    pub jres: Vec<InstalledAndroidJre>,
+    pub renderers: Vec<InstalledRenderer>,
+    pub lwjgl: AndroidLwjglStatus,
+}
+
+pub fn android_runtimes_dir(runtimes_root: &Path) -> PathBuf {
+    runtimes_root.join("android")
+}
+
+fn sanitize_label(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(['-', '.']);
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn parse_jre_major(jre_dir: &Path, name: &str) -> u32 {
+    if let Ok(raw) = fs::read_to_string(jre_dir.join("release")) {
+        for line in raw.lines() {
+            if let Some(val) = line.trim().strip_prefix("JAVA_VERSION=") {
+                let ver = val.trim().trim_matches(['"', '\'']);
+                let mut parts = ver.split(['.', '_', '-', '+']);
+                if let Some(Ok(first)) = parts.next().map(str::parse::<u32>) {
+                    if first == 1 {
+                        if let Some(Ok(second)) = parts.next().map(str::parse::<u32>) {
+                            return second;
+                        }
+                    } else if first >= 7 {
+                        return first;
+                    }
+                }
+            }
+        }
+    }
+    let low = name.to_ascii_lowercase();
+    for m in [25, 21, 17, 16, 11, 8] {
+        if low.contains(&m.to_string()) {
+            return m;
+        }
+    }
+    0
+}
+
+fn find_jre_entry(jre_dir: &Path, name: String) -> Option<InstalledAndroidJre> {
+    let libjli = [
+        jre_dir.join("lib").join("jli").join("libjli.so"),
+        jre_dir
+            .join("lib")
+            .join("aarch64")
+            .join("jli")
+            .join("libjli.so"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())?;
+
+    let lib_dirs: Vec<String> = [
+        "lib",
+        "lib/jli",
+        "lib/server",
+        "lib/aarch64",
+        "lib/aarch64/jli",
+        "lib/aarch64/server",
+    ]
+    .into_iter()
+    .map(|rel| jre_dir.join(rel))
+    .filter(|p| p.is_dir())
+    .map(|p| p.to_string_lossy().into_owned())
+    .collect();
+
+    Some(InstalledAndroidJre {
+        major: parse_jre_major(jre_dir, &name),
+        name,
+        root_dir: jre_dir.to_string_lossy().into_owned(),
+        libjli_path: libjli.to_string_lossy().into_owned(),
+        lib_dirs,
+    })
+}
+
+pub fn scan_runtimes(runtimes_root: &Path) -> AndroidRuntimeStatus {
+    let base = android_runtimes_dir(runtimes_root);
+    let mut jres = Vec::new();
+    if let Ok(rd) = fs::read_dir(base.join("jre")) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if let Some(info) = find_jre_entry(&path, name) {
+                    jres.push(info);
+                }
+            }
+        }
+    }
+    jres.sort_by_key(|j| (j.major, j.name.clone()));
+
+    let mut renderers = Vec::new();
+    if let Ok(rd) = fs::read_dir(base.join("renderers")) {
+        for entry in rd.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(files) = fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut sos: Vec<PathBuf> = files
+                .flatten()
+                .map(|f| f.path())
+                .filter(|p| {
+                    p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("so"))
+                })
+                .collect();
+            sos.sort();
+            if let Some(primary) = sos
+                .iter()
+                .find(|p| {
+                    let fname = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    fname.contains("mobileglues") || fname.contains("gl4es") || fname.contains("gl")
+                })
+                .or_else(|| sos.first())
+            {
+                renderers.push(InstalledRenderer {
+                    name,
+                    lib_path: primary.to_string_lossy().into_owned(),
+                    lib_dir: dir.to_string_lossy().into_owned(),
+                });
+            }
+        }
+    }
+    renderers.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let lwjgl_dir = base.join("lwjgl");
+    let mut jar_paths = Vec::new();
+    let mut has_so = false;
+    if let Ok(rd) = fs::read_dir(&lwjgl_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            match p.extension().and_then(|e| e.to_str()) {
+                Some(ext) if ext.eq_ignore_ascii_case("jar") => {
+                    jar_paths.push(p.to_string_lossy().into_owned());
+                }
+                Some(ext) if ext.eq_ignore_ascii_case("so") => has_so = true,
+                _ => {}
+            }
+        }
+    }
+    jar_paths.sort();
+
+    AndroidRuntimeStatus {
+        jres,
+        renderers,
+        lwjgl: AndroidLwjglStatus {
+            installed: !jar_paths.is_empty() && has_so,
+            jar_paths,
+            native_dir: lwjgl_dir.to_string_lossy().into_owned(),
+        },
+    }
+}
+
+fn safe_relative_path(raw: &Path) -> Result<PathBuf, String> {
+    let mut out = PathBuf::new();
+    for comp in raw.components() {
+        match comp {
+            Component::Normal(part) => out.push(part),
+            Component::CurDir => {}
+            _ => {
+                return Err(format!("Unsafe path in archive: {}", raw.to_string_lossy()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn mark_executable_if_needed(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let is_so = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("so"));
+        let in_bin = path.components().any(|c| c.as_os_str() == "bin");
+        if is_so || in_bin {
+            if let Ok(meta) = fs::metadata(path) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o755);
+                let _ = fs::set_permissions(path, perms);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+fn unwrap_single_subdir(dest_dir: &Path) -> Result<(), String> {
+    if dest_dir.join("lib").is_dir() {
+        return Ok(());
+    }
+    let entries: Vec<PathBuf> = fs::read_dir(dest_dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    if entries.len() != 1 || !entries[0].is_dir() {
+        return Ok(());
+    }
+    let inner = entries[0].clone();
+    let inner_items: Vec<_> = fs::read_dir(&inner)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .collect();
+    for item in inner_items {
+        let target = dest_dir.join(item.file_name());
+        fs::rename(item.path(), target).map_err(|e| e.to_string())?;
+    }
+    let _ = fs::remove_dir_all(&inner);
+    Ok(())
+}
+
+fn extract_tar_file(tar_path: &Path, dest_dir: &Path) -> Result<(), String> {
+    let file = File::open(tar_path).map_err(|e| e.to_string())?;
+    extract_tar_reader(BufReader::with_capacity(64 * 1024, file), dest_dir)
+}
+
+fn extract_tar_reader<R: io::Read>(reader: R, dest_dir: &Path) -> Result<(), String> {
+    let mut archive = tar::Archive::new(reader);
+    let entries = archive.entries().map_err(|e| e.to_string())?;
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(|e| e.to_string())?;
+        let raw_path = entry.path().map_err(|e| e.to_string())?.into_owned();
+        let rel = safe_relative_path(&raw_path)?;
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let target = dest_dir.join(&rel);
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_symlink() || entry_type.is_hard_link() {
+            if let Ok(Some(link)) = entry.link_name() {
+                if link.is_absolute()
+                    || link.components().any(|c| matches!(c, Component::ParentDir))
+                {
+                    return Err(format!(
+                        "Unsafe symlink target in archive: {}",
+                        link.to_string_lossy()
+                    ));
+                }
+            }
+            continue;
+        }
+        if entry_type.is_dir() {
+            fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+            continue;
+        }
+        if entry_type.is_file() {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mut out = BufWriter::with_capacity(
+                64 * 1024,
+                File::create(&target).map_err(|e| e.to_string())?,
+            );
+            io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+            mark_executable_if_needed(&target);
+        }
+    }
+    Ok(())
+}
+
+pub fn extract_archive_safe(archive_path: &Path, dest_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
+    let lower = archive_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
+        // Decompress to a temp .tar file on disk so mobile RAM stays low.
+        let tmp_tar = dest_dir
+            .parent()
+            .unwrap_or(dest_dir)
+            .join(format!(".mcw-tmp-{}.tar", std::process::id()));
+        let res = (|| -> Result<(), String> {
+            {
+                let src = File::open(archive_path).map_err(|e| e.to_string())?;
+                let dst = File::create(&tmp_tar).map_err(|e| e.to_string())?;
+                let mut reader = BufReader::with_capacity(64 * 1024, src);
+                let mut writer = BufWriter::with_capacity(64 * 1024, dst);
+                lzma_rs::xz_decompress(&mut reader, &mut writer)
+                    .map_err(|e| format!("XZ decompression failed: {e}"))?;
+            }
+            extract_tar_file(&tmp_tar, dest_dir)
+        })();
+        let _ = fs::remove_file(&tmp_tar);
+        res?;
+    } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        let src = File::open(archive_path).map_err(|e| e.to_string())?;
+        let gz = flate2::read::GzDecoder::new(BufReader::with_capacity(64 * 1024, src));
+        extract_tar_reader(gz, dest_dir)?;
+    } else {
+        let src = File::open(archive_path).map_err(|e| e.to_string())?;
+        let mut zip = ZipArchive::new(BufReader::with_capacity(64 * 1024, src))
+            .map_err(|e| format!("Invalid zip archive: {e}"))?;
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
+            let normalized = entry.name().replace('\\', "/");
+            let rel = safe_relative_path(Path::new(&normalized))?;
+            if rel.as_os_str().is_empty() {
+                continue;
+            }
+            let target = dest_dir.join(&rel);
+            if entry.is_dir() {
+                fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+                continue;
+            }
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mut out = BufWriter::with_capacity(
+                64 * 1024,
+                File::create(&target).map_err(|e| e.to_string())?,
+            );
+            io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+            mark_executable_if_needed(&target);
+        }
+    }
+
+    unwrap_single_subdir(dest_dir)
+}
+
+pub fn extract_apk_arm64_libs(apk_path: &Path, dest_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
+    let file = File::open(apk_path).map_err(|e| e.to_string())?;
+    let mut zip = ZipArchive::new(BufReader::with_capacity(64 * 1024, file))
+        .map_err(|e| format!("Invalid APK archive: {e}"))?;
+    let mut extracted = Vec::new();
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
+        let name = entry.name().replace('\\', "/");
+        let Some(rest) = name.strip_prefix("lib/arm64-v8a/") else {
+            continue;
+        };
+        if rest.is_empty() || rest.contains('/') || !rest.to_ascii_lowercase().ends_with(".so") {
+            continue;
+        }
+        let dest = dest_dir.join(rest);
+        let mut out =
+            BufWriter::with_capacity(64 * 1024, File::create(&dest).map_err(|e| e.to_string())?);
+        io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+        mark_executable_if_needed(&dest);
+        extracted.push(dest);
+    }
+    Ok(extracted)
+}
+
+pub async fn install_jre(
+    runtimes_root: &Path,
+    client: &DownloadClient,
+    major: u32,
+) -> Result<InstalledAndroidJre, String> {
+    let (url, ext) = match major {
+        8 => (JRE8_ARM64_URL, "tar.xz"),
+        17 => (JRE17_ARM64_URL, "tar.xz"),
+        other => {
+            return Err(format!(
+                "No built-in direct URL for Android JRE {other}. Use 'Import JRE (.tar.xz/.zip)' in the Runtime tab."
+            ));
+        }
+    };
+    let base = android_runtimes_dir(runtimes_root).join("jre");
+    fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+    let archive_path = base.join(format!(".download-jre-{major}.{ext}"));
+    let dest_dir = base.join(format!("jre-{major}"));
+    let req = DownloadRequest::new(url, &archive_path);
+    client
+        .download_file(&req)
+        .await
+        .map_err(|e| format!("Failed downloading Android JRE {major}: {e}"))?;
+
+    if dest_dir.exists() {
+        let _ = fs::remove_dir_all(&dest_dir);
+    }
+    let extract_res = extract_archive_safe(&archive_path, &dest_dir);
+    let _ = fs::remove_file(&archive_path);
+    extract_res?;
+
+    find_jre_entry(&dest_dir, format!("jre-{major}")).ok_or_else(|| {
+        let _ = fs::remove_dir_all(&dest_dir);
+        format!("Downloaded JRE {major} archive did not contain libjli.so")
+    })
+}
+
+pub async fn install_mobileglues(
+    runtimes_root: &Path,
+    client: &DownloadClient,
+) -> Result<InstalledRenderer, String> {
+    let raw = client
+        .get_text(MOBILEGLUES_LATEST_API)
+        .await
+        .map_err(|e| format!("Failed querying MobileGlues releases: {e}"))?;
+    let val: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("Invalid GitHub JSON: {e}"))?;
+    let apk_url = val
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .and_then(|arr| {
+            arr.iter().find_map(|item| {
+                let name = item.get("name")?.as_str()?.to_ascii_lowercase();
+                name.ends_with(".apk")
+                    .then(|| item.get("browser_download_url")?.as_str().map(String::from))
+                    .flatten()
+            })
+        })
+        .ok_or_else(|| "MobileGlues release did not contain an APK asset".to_string())?;
+
+    let base = android_runtimes_dir(runtimes_root).join("renderers");
+    fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+    let tmp_apk = base.join(".download-mobileglues.apk");
+    let dest_dir = base.join("mobileglues");
+    client
+        .download_file(&DownloadRequest::new(&apk_url, &tmp_apk))
+        .await
+        .map_err(|e| format!("Failed downloading MobileGlues APK: {e}"))?;
+
+    if dest_dir.exists() {
+        let _ = fs::remove_dir_all(&dest_dir);
+    }
+    let libs = extract_apk_arm64_libs(&tmp_apk, &dest_dir);
+    let _ = fs::remove_file(&tmp_apk);
+    let libs = libs?;
+    let primary = libs
+        .first()
+        .ok_or_else(|| "MobileGlues APK contained no lib/arm64-v8a/*.so files".to_string())?;
+    Ok(InstalledRenderer {
+        name: "mobileglues".to_string(),
+        lib_path: primary.to_string_lossy().into_owned(),
+        lib_dir: dest_dir.to_string_lossy().into_owned(),
+    })
+}
+
+pub fn import_runtime_archive(
+    runtimes_root: &Path,
+    kind: &str,
+    archive_path: &Path,
+    name: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    if !archive_path.is_file() {
+        return Err(format!(
+            "Archive file does not exist: {}",
+            archive_path.display()
+        ));
+    }
+    let stem = archive_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("imported");
+    let clean_name = sanitize_label(name.unwrap_or(stem), "imported");
+    let base = android_runtimes_dir(runtimes_root);
+
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "jre" => {
+            let dest_dir = base.join("jre").join(&clean_name);
+            if dest_dir.exists() {
+                let _ = fs::remove_dir_all(&dest_dir);
+            }
+            extract_archive_safe(archive_path, &dest_dir)?;
+            let info = find_jre_entry(&dest_dir, clean_name).ok_or_else(|| {
+                let _ = fs::remove_dir_all(&dest_dir);
+                "Imported JRE archive does not contain libjli.so".to_string()
+            })?;
+            serde_json::to_value(info).map_err(|e| e.to_string())
+        }
+        "renderer" => {
+            let dest_dir = base.join("renderers").join(&clean_name);
+            if dest_dir.exists() {
+                let _ = fs::remove_dir_all(&dest_dir);
+            }
+            fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
+            let ext = archive_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ext == "so" {
+                let fname = archive_path
+                    .file_name()
+                    .ok_or_else(|| "Invalid renderer filename".to_string())?;
+                let dst = dest_dir.join(fname);
+                fs::copy(archive_path, &dst).map_err(|e| e.to_string())?;
+                mark_executable_if_needed(&dst);
+            } else if ext == "apk" {
+                let libs = extract_apk_arm64_libs(archive_path, &dest_dir)?;
+                if libs.is_empty() {
+                    let _ = fs::remove_dir_all(&dest_dir);
+                    return Err("APK contains no lib/arm64-v8a/*.so renderer library".to_string());
+                }
+            } else {
+                extract_archive_safe(archive_path, &dest_dir)?;
+            }
+            let status = scan_runtimes(runtimes_root);
+            let found = status
+                .renderers
+                .into_iter()
+                .find(|r| r.name == clean_name)
+                .ok_or_else(|| {
+                    let _ = fs::remove_dir_all(&dest_dir);
+                    "Imported renderer did not contain a .so library".to_string()
+                })?;
+            serde_json::to_value(found).map_err(|e| e.to_string())
+        }
+        "lwjgl" => {
+            let lwjgl_dir = base.join("lwjgl");
+            fs::create_dir_all(&lwjgl_dir).map_err(|e| e.to_string())?;
+            let ext = archive_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ext == "jar" || ext == "so" {
+                let fname = archive_path
+                    .file_name()
+                    .ok_or_else(|| "Invalid LWJGL filename".to_string())?;
+                let dst = lwjgl_dir.join(fname);
+                fs::copy(archive_path, &dst).map_err(|e| e.to_string())?;
+                mark_executable_if_needed(&dst);
+            } else {
+                extract_archive_safe(archive_path, &lwjgl_dir)?;
+            }
+            Ok(json!(scan_runtimes(runtimes_root).lwjgl))
+        }
+        other => Err(format!("Unknown runtime import kind '{other}'")),
+    }
+}
+
+pub fn patch_classpath_for_android(classpath: Vec<String>, lwjgl_jars: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(lwjgl_jars.len() + classpath.len());
+    out.extend(lwjgl_jars.iter().cloned());
+    for entry in classpath {
+        let low = entry.to_ascii_lowercase();
+        let is_desktop_native = low.contains("lwjgl")
+            && (low.contains("natives-linux")
+                || low.contains("natives-windows")
+                || low.contains("natives-macos")
+                || low.contains("natives-osx"));
+        if !is_desktop_native {
+            out.push(entry);
+        }
+    }
+    out
+}
+
+pub fn build_android_launch_env(
+    jre: Option<&InstalledAndroidJre>,
+    renderer: Option<&InstalledRenderer>,
+    lwjgl: &AndroidLwjglStatus,
+    natives_dir: &str,
+    game_dir: &str,
+    tmp_dir: &str,
+) -> (Vec<(String, String)>, Vec<String>) {
+    let mut env = vec![
+        ("HOME".to_string(), game_dir.to_string()),
+        ("TMPDIR".to_string(), tmp_dir.to_string()),
+        ("LIBGL_ES".to_string(), "3".to_string()),
+        ("LIBGL_MIPMAP".to_string(), "3".to_string()),
+    ];
+    let mut ld_dirs: Vec<String> = Vec::new();
+    if let Some(j) = jre {
+        env.push(("JAVA_HOME".to_string(), j.root_dir.clone()));
+        ld_dirs.extend(j.lib_dirs.iter().cloned());
+    }
+    if let Some(r) = renderer {
+        ld_dirs.push(r.lib_dir.clone());
+        if r.name.to_ascii_lowercase().contains("mobileglues") {
+            env.push(("MG_DIR_PATH".to_string(), r.lib_dir.clone()));
+        }
+    }
+    if lwjgl.installed || !lwjgl.native_dir.is_empty() {
+        ld_dirs.push(lwjgl.native_dir.clone());
+    }
+    if !natives_dir.is_empty() {
+        ld_dirs.push(natives_dir.to_string());
+    }
+    if !ld_dirs.is_empty() {
+        env.push(("LD_LIBRARY_PATH".to_string(), ld_dirs.join(":")));
+    }
+
+    let mut extra_jvm = vec![
+        "-Dos.name=Linux".to_string(),
+        format!("-Duser.home={game_dir}"),
+        format!("-Djava.io.tmpdir={tmp_dir}"),
+    ];
+    if let Some(r) = renderer {
+        if let Some(fname) = Path::new(&r.lib_path).file_name().and_then(|n| n.to_str()) {
+            extra_jvm.push(format!("-Dorg.lwjgl.opengl.libname={fname}"));
+        }
+    }
+    let lib_path_target = if lwjgl.installed {
+        &lwjgl.native_dir
+    } else {
+        natives_dir
+    };
+    if !lib_path_target.is_empty() {
+        extra_jvm.push(format!("-Dorg.lwjgl.librarypath={lib_path_target}"));
+    }
+    (env, extra_jvm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::tempdir;
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
+    fn make_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let mut zw = ZipWriter::new(File::create(path).unwrap());
+        let opts = SimpleFileOptions::default();
+        for (name, data) in entries {
+            zw.start_file(*name, opts).unwrap();
+            zw.write_all(data).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    #[test]
+    fn scans_jre8_and_jre17_android_layouts() {
+        let dir = tempdir().unwrap();
+        let jre8 = android_runtimes_dir(dir.path()).join("jre/jre-8/lib/aarch64/jli");
+        let jre17 = android_runtimes_dir(dir.path()).join("jre/jre-17/lib/jli");
+        fs::create_dir_all(&jre8).unwrap();
+        fs::create_dir_all(&jre17).unwrap();
+        fs::write(jre8.join("libjli.so"), b"elf").unwrap();
+        fs::write(jre17.join("libjli.so"), b"elf").unwrap();
+        fs::write(
+            android_runtimes_dir(dir.path()).join("jre/jre-17/release"),
+            "JAVA_VERSION=\"17.0.12\"\n",
+        )
+        .unwrap();
+
+        let status = scan_runtimes(dir.path());
+        assert_eq!(status.jres.len(), 2);
+        assert_eq!(status.jres[0].major, 8);
+        assert_eq!(status.jres[1].major, 17);
+    }
+
+    #[test]
+    fn extracts_only_arm64_libs_from_apk() {
+        let dir = tempdir().unwrap();
+        let apk = dir.path().join("MobileGlues.apk");
+        make_zip(
+            &apk,
+            &[
+                ("lib/arm64-v8a/libmobileglues.so", b"arm64-so"),
+                ("lib/armeabi-v7a/libmobileglues.so", b"arm32-so"),
+                ("classes.dex", b"dex"),
+            ],
+        );
+        let out = dir.path().join("out");
+        let extracted = extract_apk_arm64_libs(&apk, &out).unwrap();
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(
+            fs::read(out.join("libmobileglues.so")).unwrap(),
+            b"arm64-so"
+        );
+    }
+
+    #[test]
+    fn rejects_zip_traversal() {
+        let dir = tempdir().unwrap();
+        let bad = dir.path().join("bad.zip");
+        make_zip(&bad, &[("../evil.so", b"bad")]);
+        assert!(extract_archive_safe(&bad, &dir.path().join("dest")).is_err());
+    }
+
+    #[test]
+    fn patches_classpath_replacing_desktop_lwjgl_natives() {
+        let patched = patch_classpath_for_android(
+            vec![
+                "/libs/lwjgl-3.3.3.jar".into(),
+                "/libs/lwjgl-3.3.3-natives-linux.jar".into(),
+                "/libs/lwjgl-glfw-3.3.3-natives-windows.jar".into(),
+                "/libs/client.jar".into(),
+            ],
+            &["/android/lwjgl/lwjgl-android.jar".into()],
+        );
+        assert_eq!(
+            patched,
+            vec![
+                "/android/lwjgl/lwjgl-android.jar",
+                "/libs/lwjgl-3.3.3.jar",
+                "/libs/client.jar",
+            ]
+        );
+    }
+}
