@@ -65,11 +65,11 @@ pub struct AndroidLaunchPlan {
     pub jvm_args: Vec<String>,
     pub game_args: Vec<String>,
     pub android_runtime_ready: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jre_dir: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub libjli_path: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renderer_lib: Option<String>,
     #[serde(default)]
     pub lwjgl_ready: bool,
@@ -801,7 +801,7 @@ impl McwAndroidCore {
             .map_err(|e| e.to_string())?;
         progress.on_progress(ProgressEvent {
             stage: ProgressStage::Completed,
-            message: "Ready (Android game runtime arrives in Phase 2)".to_string(),
+            message: "Ready to play".to_string(),
             current: 1,
             total: 1,
         });

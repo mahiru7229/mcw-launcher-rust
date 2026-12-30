@@ -58,6 +58,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mcw.launcher.core.McwNative
+import com.mcw.launcher.core.optNonNullString
 import com.mcw.launcher.game.GameActivity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -255,10 +256,11 @@ private fun InstancesTab(
                                     McwNative.callAsync("get_launch_plan", JSONObject().put("instance_id", id))
                                         .onSuccess { data ->
                                             val plan = data as? JSONObject
+                                            val libjli = plan?.optNonNullString("libjli_path").orEmpty()
                                             if (plan == null) {
                                                 onStatus("Tap Download first to prepare $id")
-                                            } else if (plan.optString("libjli_path").isBlank()) {
-                                                onStatus("Install an Android JRE in Runtime tab, then re-run Download")
+                                            } else if (libjli.isBlank() || !File(libjli).isFile) {
+                                                onStatus("Install an Android JRE in Runtime tab, then tap Download")
                                             } else {
                                                 if (!plan.optBoolean("android_runtime_ready", false)) {
                                                     onStatus("Alpha launch: missing renderer or LWJGL pack")
@@ -413,8 +415,8 @@ private fun InstancesTab(
                 Text(
                     "Main class: ${plan.optString("main_class")}\n" +
                         "Java required: ${plan.optInt("required_java_major")}\n" +
-                        "JRE: ${plan.optString("libjli_path").ifBlank { "missing" }}\n" +
-                        "Renderer: ${plan.optString("renderer_lib").ifBlank { "missing" }}\n" +
+                        "JRE: ${plan.optNonNullString("libjli_path").ifBlank { "missing" }}\n" +
+                        "Renderer: ${plan.optNonNullString("renderer_lib").ifBlank { "missing" }}\n" +
                         "LWJGL ready: ${plan.optBoolean("lwjgl_ready")}\n" +
                         "Classpath entries: $cpCount\n" +
                         "Runtime ready: ${plan.optBoolean("android_runtime_ready")}",

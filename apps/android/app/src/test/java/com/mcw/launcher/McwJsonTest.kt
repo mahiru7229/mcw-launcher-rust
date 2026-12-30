@@ -1,5 +1,6 @@
 package com.mcw.launcher
 
+import com.mcw.launcher.core.optNonNullString
 import com.mcw.launcher.core.parseBridgeResponse
 import com.mcw.launcher.game.MCW_RUNTIME_ACCESS_TOKEN_PLACEHOLDER
 import com.mcw.launcher.game.applyLiveAuthToken
@@ -80,5 +81,12 @@ class McwJsonTest {
         assertEquals("live-tok", args.getString(3))
         assertEquals("abc123", args.getString(5))
         assertEquals(MCW_RUNTIME_ACCESS_TOKEN_PLACEHOLDER, plan.getJSONArray("game_args").getString(3))
+    }
+
+    @Test
+    fun optNonNullStringTreatsJsonNullAsEmptyFallback() {
+        val obj = JSONObject("""{"libjli_path":null,"renderer_lib":"/tmp/gl.so"}""")
+        assertEquals("", obj.optNonNullString("libjli_path"))
+        assertEquals("/tmp/gl.so", obj.optNonNullString("renderer_lib"))
     }
 }

@@ -38,6 +38,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.mcw.launcher.core.optNonNullString
 import kotlinx.coroutines.delay
 import org.json.JSONObject
 import java.io.File
@@ -186,13 +187,13 @@ class GameActivity : ComponentActivity() {
     private fun startJvmOnce(plan: JSONObject, logPath: String) {
         if (jvmStarted) return
         jvmStarted = true
-        val libjli = plan.optString("libjli_path")
-        val workDir = plan.optString("working_dir", filesDir.absolutePath)
+        val libjli = plan.optNonNullString("libjli_path")
+        val workDir = plan.optNonNullString("working_dir", filesDir.absolutePath)
         val (envKeys, envVals) = extractEnvArrays(plan)
         val argv = buildJvmArgv(plan)
         Thread({
-            jvmExitCode = if (libjli.isBlank()) {
-                logFile?.appendText("Missing libjli_path in AndroidLaunchPlan. Install an Android JRE in Runtime tab.\n")
+            jvmExitCode = if (libjli.isBlank() || !File(libjli).isFile) {
+                logFile?.appendText("Missing or invalid libjli_path ('$libjli') in AndroidLaunchPlan. Install an Android JRE in Runtime tab, then re-run Download.\n")
                 -11
             } else {
                 McwGameHost.nativeLaunchJvm(libjli, workDir, logPath, envKeys, envVals, argv)

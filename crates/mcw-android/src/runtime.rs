@@ -324,6 +324,53 @@ fn extract_tar_file(tar_path: &Path, dest_dir: &Path) -> Result<(), String> {
     extract_tar_reader(BufReader::with_capacity(64 * 1024, file), dest_dir)
 }
 
+fn resolve_safe_link_target(entry_rel: &Path, link: &Path) -> Result<PathBuf, String> {
+    if link.is_absolute()
+        || link
+            .components()
+            .any(|c| matches!(c, Component::RootDir | Component::Prefix(_)))
+    {
+        return Err(format!(
+            "Unsafe symlink target in archive: {}",
+            link.to_string_lossy()
+        ));
+    }
+    let mut stack: Vec<&std::ffi::OsStr> = entry_rel
+        .parent()
+        .unwrap_or_else(|| Path::new(""))
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(part) => Some(part),
+            _ => None,
+        })
+        .collect();
+    for comp in link.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => stack.push(part),
+            Component::ParentDir => {
+                if stack.pop().is_none() {
+                    return Err(format!(
+                        "Unsafe symlink target in archive: {}",
+                        link.to_string_lossy()
+                    ));
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "Unsafe symlink target in archive: {}",
+                    link.to_string_lossy()
+                ));
+            }
+        }
+    }
+    let mut resolved = PathBuf::new();
+    for part in stack {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
 fn extract_tar_reader<R: io::Read>(reader: R, dest_dir: &Path) -> Result<(), String> {
     let mut archive = tar::Archive::new(reader);
     let entries = archive.entries().map_err(|e| e.to_string())?;
@@ -338,13 +385,17 @@ fn extract_tar_reader<R: io::Read>(reader: R, dest_dir: &Path) -> Result<(), Str
         let entry_type = entry.header().entry_type();
         if entry_type.is_symlink() || entry_type.is_hard_link() {
             if let Ok(Some(link)) = entry.link_name() {
-                if link.is_absolute()
-                    || link.components().any(|c| matches!(c, Component::ParentDir))
-                {
-                    return Err(format!(
-                        "Unsafe symlink target in archive: {}",
-                        link.to_string_lossy()
-                    ));
+                let link_owned = link.into_owned();
+                resolve_safe_link_target(&rel, &link_owned)?;
+                #[cfg(unix)]
+                if entry_type.is_symlink() {
+                    if let Some(parent) = target.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    if target.exists() || target.symlink_metadata().is_ok() {
+                        let _ = fs::remove_file(&target);
+                    }
+                    let _ = std::os::unix::fs::symlink(&link_owned, &target);
                 }
             }
             continue;
@@ -956,5 +1007,64 @@ mod tests {
                 .lwjgl
                 .installed
         );
+    }
+
+    #[test]
+    fn allows_in_bounds_relative_symlink_in_tar() {
+        let dir = tempdir().unwrap();
+        let mut buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut buf);
+            let license = b"GPLv2+CE";
+            let mut file_hdr = tar::Header::new_gnu();
+            file_hdr.set_size(license.len() as u64);
+            file_hdr.set_mode(0o644);
+            file_hdr.set_cksum();
+            builder
+                .append_data(
+                    &mut file_hdr,
+                    "legal/java.base/ADDITIONAL_LICENSE_INFO",
+                    &license[..],
+                )
+                .unwrap();
+
+            let mut link_hdr = tar::Header::new_gnu();
+            link_hdr.set_entry_type(tar::EntryType::Symlink);
+            link_hdr.set_size(0);
+            link_hdr.set_mode(0o777);
+            link_hdr.set_cksum();
+            builder
+                .append_link(
+                    &mut link_hdr,
+                    "legal/java.compiler/ADDITIONAL_LICENSE_INFO",
+                    "../java.base/ADDITIONAL_LICENSE_INFO",
+                )
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        extract_tar_reader(&buf[..], dir.path()).unwrap();
+        assert!(dir
+            .path()
+            .join("legal/java.base/ADDITIONAL_LICENSE_INFO")
+            .is_file());
+    }
+
+    #[test]
+    fn rejects_escaping_symlink_in_tar() {
+        let dir = tempdir().unwrap();
+        let mut buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut buf);
+            let mut link_hdr = tar::Header::new_gnu();
+            link_hdr.set_entry_type(tar::EntryType::Symlink);
+            link_hdr.set_size(0);
+            link_hdr.set_mode(0o777);
+            link_hdr.set_cksum();
+            builder
+                .append_link(&mut link_hdr, "legal/evil", "../../outside")
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        assert!(extract_tar_reader(&buf[..], dir.path()).is_err());
     }
 }

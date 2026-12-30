@@ -4,6 +4,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
+fun JSONObject.optNonNullString(key: String, fallback: String = ""): String =
+    if (isNull(key)) fallback else optString(key, fallback)
+
 fun parseBridgeResponse(raw: String): Result<Any?> = runCatching {
     val root = JSONObject(raw)
     if (!root.optBoolean("ok", false)) {
