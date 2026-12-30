@@ -117,7 +117,25 @@ pub fn detect_total_memory_mb() -> u32 {
             return mb.max(512);
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(output) = std::process::Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+        {
+            if output.status.success() {
+                if let Ok(bytes) = String::from_utf8_lossy(&output.stdout)
+                    .trim()
+                    .parse::<u64>()
+                {
+                    if bytes > 0 {
+                        return ((bytes / (1024 * 1024)) as u32).max(512);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         if let Ok(content) = std::fs::read_to_string("/proc/meminfo") {
             for line in content.lines() {

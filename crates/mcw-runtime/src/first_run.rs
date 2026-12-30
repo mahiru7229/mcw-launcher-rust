@@ -28,6 +28,42 @@ impl FirstRunRecommendation {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_macos_vm_stat_available_mb(output: &str) -> Option<u32> {
+    let mut page_size: u64 = 16384;
+    let mut free_pages: u64 = 0;
+    let mut found_any = false;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.split("page size of ").nth(1) {
+            if let Some(sz) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                if sz > 0 {
+                    page_size = sz;
+                }
+            }
+            continue;
+        }
+        for prefix in ["Pages free:", "Pages inactive:", "Pages speculative:"] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                let digits = rest.trim().trim_end_matches('.').replace(',', "");
+                if let Ok(count) = digits.parse::<u64>() {
+                    free_pages = free_pages.saturating_add(count);
+                    found_any = true;
+                }
+            }
+        }
+    }
+    if !found_any {
+        return None;
+    }
+    let bytes = free_pages.saturating_mul(page_size);
+    Some((bytes / (1024 * 1024)) as u32)
+}
+
 /// Detect currently available physical system RAM in megabytes (MB).
 pub fn detect_available_memory_mb() -> u32 {
     #[cfg(target_os = "windows")]
@@ -64,7 +100,20 @@ pub fn detect_available_memory_mb() -> u32 {
             return (status.ull_avail_phys / (1024 * 1024)) as u32;
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(output) = std::process::Command::new("vm_stat").output() {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                if let Some(mb) = parse_macos_vm_stat_available_mb(&stdout) {
+                    if mb > 0 {
+                        return mb;
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         if let Ok(content) = std::fs::read_to_string("/proc/meminfo") {
             let mut mem_free: Option<u32> = None;
@@ -221,5 +270,28 @@ mod tests {
         ];
         let best = FirstRunRecommendationService::select_preferred_java(&installs).unwrap();
         assert_eq!(best.major, 21);
+    }
+
+    #[test]
+    fn parses_macos_vm_stat_available_memory() {
+        let apple_silicon = "\
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                               128000.
+Pages active:                             300000.
+Pages inactive:                            64000.
+Pages speculative:                          8000.
+";
+        // (128000 + 64000 + 8000) * 16384 / (1024*1024) = 200000 / 64 = 3125 MB
+        assert_eq!(parse_macos_vm_stat_available_mb(apple_silicon), Some(3125));
+
+        let intel = "\
+Mach Virtual Memory Statistics: (page size of 4096 bytes)
+Pages free:                               262144.
+Pages inactive:                           262144.
+Pages speculative:                             0.
+";
+        // 524288 * 4096 / (1024*1024) = 2048 MB
+        assert_eq!(parse_macos_vm_stat_available_mb(intel), Some(2048));
+        assert_eq!(parse_macos_vm_stat_available_mb("invalid"), None);
     }
 }

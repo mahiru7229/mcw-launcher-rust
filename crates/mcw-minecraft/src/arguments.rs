@@ -183,7 +183,17 @@ impl ArgumentBuilder {
             game_args = Self::normalize_offline_identity_args(game_args, auth);
         }
 
+        Self::ensure_macos_first_thread_arg(&mut jvm_args, cfg!(target_os = "macos"));
+
         (jvm_args, game_args)
+    }
+
+    /// Ensure `-XstartOnFirstThread` is present on macOS (including legacy `minecraftArguments` versions)
+    /// without duplicating an existing flag.
+    pub fn ensure_macos_first_thread_arg(jvm_args: &mut Vec<String>, is_macos: bool) {
+        if is_macos && !jvm_args.iter().any(|arg| arg == "-XstartOnFirstThread") {
+            jvm_args.push("-XstartOnFirstThread".to_string());
+        }
     }
 
     fn resolve_entry(entry: &ArgumentEntry, context: &ArgumentContext) -> Vec<String> {
@@ -568,5 +578,18 @@ mod tests {
         assert_eq!(bta_game[1], "Steve");
         assert!(bta_game.contains(&"--width".to_string()));
         assert!(bta_game.contains(&"--height".to_string()));
+    }
+
+    #[test]
+    fn ensures_macos_first_thread_arg_without_duplication() {
+        let mut args = vec!["-Xmx2G".to_string()];
+        ArgumentBuilder::ensure_macos_first_thread_arg(&mut args, false);
+        assert_eq!(args, vec!["-Xmx2G"]);
+
+        ArgumentBuilder::ensure_macos_first_thread_arg(&mut args, true);
+        assert_eq!(args, vec!["-Xmx2G", "-XstartOnFirstThread"]);
+
+        ArgumentBuilder::ensure_macos_first_thread_arg(&mut args, true);
+        assert_eq!(args, vec!["-Xmx2G", "-XstartOnFirstThread"]);
     }
 }

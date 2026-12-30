@@ -11,6 +11,8 @@ impl LibraryRules {
         } else if cfg!(target_os = "macos") {
             "osx"
         } else {
+            // Android intentionally resolves to "linux" for Mojang metadata
+            // compatibility prior to Android LWJGL native patching.
             "linux"
         }
     }
@@ -91,7 +93,7 @@ impl LibraryRules {
 
     fn matches_os_name(rule_os: &str) -> bool {
         let low = rule_os.trim().to_ascii_lowercase();
-        if low == Self::current_os() {
+        if low == Self::current_os() || (low == "macos" && Self::current_os() == "osx") {
             return true;
         }
         // Support Prism/MultiMC arch-suffixed OS names (e.g. `windows-arm64`, `osx-arm64`, `linux-arm64`).

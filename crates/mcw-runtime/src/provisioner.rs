@@ -91,9 +91,11 @@ impl JavaProvisioner {
             "windows"
         } else if cfg!(target_os = "linux") {
             "linux"
+        } else if cfg!(target_os = "macos") {
+            "mac"
         } else {
             return Err(RuntimeError::ProvisionFailed(
-                "Managed Adoptium JDK provisioning currently supports Windows and Linux"
+                "Managed Adoptium JDK provisioning supports Windows, Linux, and macOS (Android uses dedicated Android JRE bundles)"
                     .to_string(),
             ));
         };
@@ -342,6 +344,24 @@ fn compute_sha256(path: &Path) -> Result<String> {
     Ok(out)
 }
 
+pub(crate) fn normalize_extracted_jdk_root(staging_dir: &Path) -> Result<()> {
+    if staging_dir.join("bin").is_dir() {
+        return Ok(());
+    }
+    let mac_home = staging_dir.join("Contents").join("Home");
+    if !mac_home.join("bin").is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(&mac_home)? {
+        let entry = entry?;
+        let dest = staging_dir.join(entry.file_name());
+        fs::rename(entry.path(), dest)?;
+    }
+    let contents_dir = staging_dir.join("Contents");
+    let _ = fs::remove_dir_all(&contents_dir);
+    Ok(())
+}
+
 fn extract_jdk_archive(archive_path: &Path, staging_dir: &Path) -> Result<()> {
     let lower_name = archive_path
         .file_name()
@@ -363,9 +383,10 @@ fn extract_jdk_archive(archive_path: &Path, staging_dir: &Path) -> Result<()> {
                 "tar extraction failed with exit status {status}"
             )));
         }
-        return Ok(());
+        return normalize_extracted_jdk_root(staging_dir);
     }
-    extract_jdk_zip(archive_path, staging_dir)
+    extract_jdk_zip(archive_path, staging_dir)?;
+    normalize_extracted_jdk_root(staging_dir)
 }
 
 fn extract_jdk_zip(archive_path: &Path, target_dir: &Path) -> Result<()> {
@@ -434,5 +455,19 @@ mod tests {
             25
         );
         assert!(JavaProvisioner::parse_latest_feature_release("{}").is_err());
+    }
+
+    #[test]
+    fn normalizes_macos_jdk_contents_home_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let mac_home = dir.path().join("Contents").join("Home");
+        fs::create_dir_all(mac_home.join("bin")).unwrap();
+        fs::write(mac_home.join("bin").join("java"), b"stub").unwrap();
+        fs::write(mac_home.join("release"), "JAVA_VERSION=\"21.0.5\"\n").unwrap();
+
+        normalize_extracted_jdk_root(dir.path()).unwrap();
+        assert!(dir.path().join("bin").join("java").is_file());
+        assert!(dir.path().join("release").is_file());
+        assert!(!dir.path().join("Contents").exists());
     }
 }

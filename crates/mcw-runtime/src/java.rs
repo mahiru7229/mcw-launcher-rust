@@ -175,7 +175,28 @@ impl JavaDiscovery {
                 Self::scan_jdk_parent(Path::new(root), exe_name, &mut candidates);
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            Self::scan_jdk_parent(
+                Path::new("/Library/Java/JavaVirtualMachines"),
+                exe_name,
+                &mut candidates,
+            );
+            if let Ok(home) = env::var("HOME") {
+                Self::scan_jdk_parent(
+                    &PathBuf::from(home)
+                        .join("Library")
+                        .join("Java")
+                        .join("JavaVirtualMachines"),
+                    exe_name,
+                    &mut candidates,
+                );
+            }
+            for root in ["/opt/homebrew/opt", "/usr/local/opt"] {
+                Self::scan_jdk_parent(Path::new(root), exe_name, &mut candidates);
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
             for root in ["/usr/lib/jvm", "/usr/java", "/opt/java"] {
                 Self::scan_jdk_parent(Path::new(root), exe_name, &mut candidates);
@@ -220,9 +241,23 @@ impl JavaDiscovery {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                let direct = path.join("bin").join(exe_name);
-                if direct.is_file() {
-                    out.push(direct);
+                let candidates = [
+                    path.join("bin").join(exe_name),
+                    path.join("Contents")
+                        .join("Home")
+                        .join("bin")
+                        .join(exe_name),
+                    path.join("libexec")
+                        .join("openjdk.jdk")
+                        .join("Contents")
+                        .join("Home")
+                        .join("bin")
+                        .join(exe_name),
+                ];
+                for cand in candidates {
+                    if cand.is_file() {
+                        out.push(cand);
+                    }
                 }
             }
         }
@@ -563,6 +598,31 @@ mod tests {
         assert_eq!(info.major, 21);
         assert_eq!(info.version_string, "21.0.5");
         assert_eq!(info.path, java_exe);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovers_macos_jdk_bundle_layout_without_spawning_jvm() {
+        let dir =
+            std::env::temp_dir().join(format!("mcw_java_macos_bundle_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home_dir = dir.join("temurin-21.jdk").join("Contents").join("Home");
+        let bin_dir = home_dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let exe_name = if cfg!(windows) { "java.exe" } else { "java" };
+        let java_exe = bin_dir.join(exe_name);
+        std::fs::write(&java_exe, b"not-a-real-binary").unwrap();
+        std::fs::write(
+            home_dir.join("release"),
+            "IMPLEMENTOR=\"Eclipse Adoptium\"\nJAVA_VERSION=\"21.0.6\"\nOS_ARCH=\"aarch64\"\n",
+        )
+        .unwrap();
+
+        let found = JavaDiscovery::discover_in_dir(&dir);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].major, 21);
+        assert_eq!(found[0].version_string, "21.0.6");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

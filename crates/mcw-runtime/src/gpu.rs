@@ -60,7 +60,11 @@ impl GpuPreferenceManager {
                 {
                     Self::detect_linux()
                 }
-                #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+                #[cfg(target_os = "macos")]
+                {
+                    Self::detect_macos()
+                }
+                #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
                 {
                     GraphicsDetectionResult {
                         supported: false,
@@ -198,6 +202,87 @@ impl GpuPreferenceManager {
             adapters,
             error: String::new(),
         }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn parse_macos_spdisplays_json(raw: &str) -> GraphicsDetectionResult {
+        let parsed: serde_json::Value = match serde_json::from_str(raw.trim()) {
+            Ok(v) => v,
+            Err(err) => {
+                return GraphicsDetectionResult {
+                    supported: true,
+                    error: err.to_string(),
+                    ..Default::default()
+                };
+            }
+        };
+        let mut adapters = Vec::new();
+        if let Some(items) = parsed.get("SPDisplaysDataType").and_then(|v| v.as_array()) {
+            for rec in items {
+                let name = rec
+                    .get("sppci_model")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if Self::is_software_adapter_name(&name) {
+                    continue;
+                }
+                let raw_vendor = rec
+                    .get("sppci_vendor")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let vendor = raw_vendor
+                    .strip_prefix("sppci_vendor_")
+                    .unwrap_or(raw_vendor)
+                    .to_string();
+                let combined = format!("{name} {vendor}");
+                let dedicated = Self::is_dedicated_adapter_name(&combined);
+                adapters.push(GraphicsAdapter {
+                    name,
+                    vendor,
+                    adapter_ram: 0,
+                    dedicated,
+                });
+            }
+        }
+        GraphicsDetectionResult {
+            supported: true,
+            adapters,
+            error: String::new(),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn detect_macos() -> GraphicsDetectionResult {
+        let output = match Command::new("system_profiler")
+            .args(["SPDisplaysDataType", "-json"])
+            .output()
+        {
+            Ok(o) => o,
+            Err(err) => {
+                return GraphicsDetectionResult {
+                    supported: true,
+                    error: err.to_string(),
+                    ..Default::default()
+                };
+            }
+        };
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return GraphicsDetectionResult {
+                supported: true,
+                error: if err.is_empty() {
+                    "GPU detection failed".to_string()
+                } else {
+                    err
+                },
+                ..Default::default()
+            };
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Self::parse_macos_spdisplays_json(&stdout)
     }
 
     pub fn is_dedicated_adapter_name(name: &str) -> bool {
@@ -343,5 +428,31 @@ mod tests {
         ));
         assert_eq!(GpuPreferenceManager::linux_gpu_env_vars(false).len(), 0);
         assert_eq!(GpuPreferenceManager::linux_gpu_env_vars(true).len(), 3);
+    }
+
+    #[test]
+    fn parses_macos_spdisplays_json_adapters() {
+        let sample = r#"{
+            "SPDisplaysDataType": [
+                {
+                    "sppci_model": "Apple M3 Pro",
+                    "sppci_vendor": "sppci_vendor_Apple"
+                },
+                {
+                    "sppci_model": "AMD Radeon Pro 5500M",
+                    "sppci_vendor": "sppci_vendor_AMD"
+                }
+            ]
+        }"#;
+        let res = GpuPreferenceManager::parse_macos_spdisplays_json(sample);
+        assert!(res.supported);
+        assert!(res.error.is_empty());
+        assert_eq!(res.adapters.len(), 2);
+        assert_eq!(res.adapters[0].name, "Apple M3 Pro");
+        assert_eq!(res.adapters[0].vendor, "Apple");
+        assert!(!res.adapters[0].dedicated);
+        assert_eq!(res.adapters[1].name, "AMD Radeon Pro 5500M");
+        assert_eq!(res.adapters[1].vendor, "AMD");
+        assert!(res.adapters[1].dedicated);
     }
 }
