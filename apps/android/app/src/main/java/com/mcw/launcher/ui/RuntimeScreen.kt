@@ -1,7 +1,12 @@
 package com.mcw.launcher.ui
 
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
@@ -43,6 +48,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.File
 
 @Composable
 internal fun RuntimeScreen(
@@ -430,6 +436,114 @@ internal fun RuntimeScreen(
                 DebugSettingRow("DISPLAY (Res / Hz / Mode)", dbg.showDisplay) { updateDbg(dbg.copy(showDisplay = it)) }
                 DebugSettingRow("CPU (ABI / Cores)", dbg.showCpu) { updateDbg(dbg.copy(showCpu = it)) }
                 DebugSettingRow("GPU (Renderer / GL)", dbg.showGpu) { updateDbg(dbg.copy(showGpu = it)) }
+            }
+        }
+        item {
+            var channel by remember { mutableStateOf("beta") }
+            var checking by remember { mutableStateOf(false) }
+            var installing by remember { mutableStateOf(false) }
+            var updateInfo by remember { mutableStateOf<JSONObject?>(null) }
+            McwCard {
+                Text("Updates", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(4.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("stable" to "Stable", "beta" to "Beta", "alpha" to "Alpha").forEach { (ch, label) ->
+                        FilterChip(
+                            selected = channel == ch,
+                            onClick = { channel = ch },
+                            label = { Text(label) },
+                        )
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                Button(
+                    enabled = !checking && !installing,
+                    onClick = {
+                        checking = true
+                        scope.launch {
+                            McwNative.callAsync(
+                                "check_android_update",
+                                JSONObject().put("channel", channel),
+                            ).onSuccess { data ->
+                                updateInfo = data as? JSONObject
+                                val has = updateInfo?.optBoolean("has_update", false) == true
+                                val latest = updateInfo?.optString("latest_version").orEmpty()
+                                onStatus(if (has) "Update available: $latest" else "Up to date")
+                            }.onFailure {
+                                onStatus("Update check failed: ${it.message}")
+                            }
+                            checking = false
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().height(44.dp),
+                ) { Text(if (checking) "Checking..." else "Check for Updates") }
+                updateInfo?.let { info ->
+                    val hasUpdate = info.optBoolean("has_update", false)
+                    val latest = info.optString("latest_version", "")
+                    val dlUrl = info.optString("download_url", "")
+                    val sha = info.optString("sha256", "")
+                    val notes = info.optString("release_notes", "").trim()
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        if (hasUpdate) "Latest: $latest (current ${info.optString("current_version")})"
+                        else "Up to date (${info.optString("current_version")})",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = McwTextMuted,
+                    )
+                    if (notes.isNotBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(notes.take(280), style = MaterialTheme.typography.bodySmall, color = McwTextMuted)
+                    }
+                    if (hasUpdate && dlUrl.isNotBlank()) {
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedButton(
+                            enabled = !installing,
+                            onClick = {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                                    !context.packageManager.canRequestPackageInstalls()
+                                ) {
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(
+                                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                                Uri.parse("package:${context.packageName}"),
+                                            ),
+                                        )
+                                    }
+                                    onStatus("Allow \"Install unknown apps\", then tap Download & Install again")
+                                    return@OutlinedButton
+                                }
+                                installing = true
+                                scope.launch {
+                                    val payload = JSONObject().put("url", dlUrl)
+                                    if (sha.isNotBlank()) payload.put("sha256", sha)
+                                    McwNative.callAsync("download_android_update", payload)
+                                        .onSuccess { data ->
+                                            val apkPath = (data as? JSONObject)?.optString("path").orEmpty()
+                                            if (apkPath.isNotBlank()) {
+                                                val apkUri = FileProvider.getUriForFile(
+                                                    context,
+                                                    "${context.packageName}.fileprovider",
+                                                    File(apkPath),
+                                                )
+                                                val installIntent = Intent(Intent.ACTION_VIEW)
+                                                    .setDataAndType(apkUri, "application/vnd.android.package-archive")
+                                                    .addFlags(
+                                                        Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                                            Intent.FLAG_ACTIVITY_NEW_TASK,
+                                                    )
+                                                runCatching { context.startActivity(installIntent) }
+                                                    .onFailure { onStatus("Cannot open installer: ${it.message}") }
+                                            }
+                                        }
+                                        .onFailure { onStatus("Download failed: ${it.message}") }
+                                    installing = false
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth().height(44.dp),
+                        ) { Text(if (installing) "Downloading APK..." else "Download & Install") }
+                    }
+                }
             }
         }
     }

@@ -26,8 +26,10 @@ use mcw_runtime::{
     detect_available_memory_mb, detect_mods_required_java, detect_total_memory_mb, JavaMajorPolicy,
 };
 use mcw_storage::{atomic_write_json, InstanceStore, LauncherPaths};
+use mcw_updater::{UpdateChannel, UpdateChecker};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
@@ -107,6 +109,101 @@ fn validate_bare_filename(raw: &str) -> Result<&str, String> {
         return Err(format!("Invalid file name '{trimmed}'"));
     }
     Ok(trimmed)
+}
+
+fn sha256_file_hex(path: &std::path::Path) -> Result<String, String> {
+    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher).map_err(|e| e.to_string())?;
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+fn finalize_downloaded_update_apk(
+    tmp_path: &std::path::Path,
+    out_apk: &std::path::Path,
+    url: &str,
+    expected_sha256: Option<&str>,
+) -> Result<PathBuf, String> {
+    if let Some(raw_hash) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+        let norm = raw_hash
+            .to_ascii_lowercase()
+            .strip_prefix("sha256:")
+            .unwrap_or(&raw_hash.to_ascii_lowercase())
+            .to_string();
+        let actual = sha256_file_hex(tmp_path)?;
+        if actual != norm {
+            let _ = fs::remove_file(tmp_path);
+            return Err(format!(
+                "Update checksum mismatch (expected {norm}, got {actual})"
+            ));
+        }
+    }
+
+    if let Some(parent) = out_apk.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+
+    let url_path = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase();
+    let mut extracted_apk = false;
+    if url_path.ends_with(".zip") || !url_path.ends_with(".apk") {
+        if let Ok(zf) = fs::File::open(tmp_path) {
+            if let Ok(mut archive) = zip::ZipArchive::new(zf) {
+                let mut target_idx = None;
+                for i in 0..archive.len() {
+                    let Ok(entry) = archive.by_index(i) else {
+                        continue;
+                    };
+                    if entry.is_dir() {
+                        continue;
+                    }
+                    let Some(enclosed) = entry.enclosed_name() else {
+                        continue;
+                    };
+                    if enclosed
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .ends_with(".apk")
+                    {
+                        target_idx = Some(i);
+                        break;
+                    }
+                }
+                if let Some(idx) = target_idx {
+                    let mut entry = archive.by_index(idx).map_err(|e| e.to_string())?;
+                    let mut out = fs::File::create(out_apk).map_err(|e| e.to_string())?;
+                    std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+                    extracted_apk = true;
+                } else if url_path.ends_with(".zip") {
+                    let _ = fs::remove_file(tmp_path);
+                    return Err("Downloaded update archive does not contain an .apk file".into());
+                }
+            } else if url_path.ends_with(".zip") {
+                let _ = fs::remove_file(tmp_path);
+                return Err("Downloaded update .zip archive is invalid".into());
+            }
+        }
+    }
+
+    if extracted_apk {
+        let _ = fs::remove_file(tmp_path);
+    } else {
+        if out_apk.exists() {
+            let _ = fs::remove_file(out_apk);
+        }
+        if fs::rename(tmp_path, out_apk).is_err() {
+            fs::copy(tmp_path, out_apk).map_err(|e| e.to_string())?;
+            let _ = fs::remove_file(tmp_path);
+        }
+    }
+    Ok(out_apk.to_path_buf())
 }
 
 fn normalize_channel(raw: &str) -> &'static str {
@@ -1415,6 +1512,77 @@ impl McwAndroidCore {
                     "unsupported_class_version": unsupported,
                 }))
             }
+            "check_android_update" => {
+                let raw_channel = opt_str(&payload, "channel").unwrap_or_else(|| {
+                    if APP_VERSION.contains('-') {
+                        "beta".to_string()
+                    } else {
+                        "stable".to_string()
+                    }
+                });
+                let ch_low = raw_channel.to_ascii_lowercase();
+                let (channel_label, channel) = match ch_low.as_str() {
+                    "stable" => ("stable", UpdateChannel::Stable),
+                    "alpha" => ("alpha", UpdateChannel::Beta),
+                    _ => ("beta", UpdateChannel::Beta),
+                };
+                let res = self.rt.block_on(async {
+                    UpdateChecker::new()
+                        .map_err(|e| e.to_string())?
+                        .check(APP_VERSION, channel)
+                        .await
+                        .map_err(|e| e.to_string())
+                })?;
+                if let Some(latest) = res.latest {
+                    Ok(json!({
+                        "current_version": res.current_version,
+                        "channel": channel_label,
+                        "has_update": res.update_available,
+                        "latest_version": latest.version,
+                        "tag_name": latest.tag_name,
+                        "release_notes": latest.notes,
+                        "download_url": latest.download_url,
+                        "asset_name": latest.asset_name,
+                        "sha256": latest.sha256,
+                        "html_url": latest.html_url,
+                    }))
+                } else {
+                    Ok(json!({
+                        "current_version": res.current_version,
+                        "channel": channel_label,
+                        "has_update": false,
+                        "latest_version": Value::Null,
+                        "tag_name": Value::Null,
+                        "release_notes": "",
+                        "download_url": Value::Null,
+                        "asset_name": Value::Null,
+                        "sha256": Value::Null,
+                        "html_url": Value::Null,
+                    }))
+                }
+            }
+            "download_android_update" => {
+                let url = req_str(&payload, "url")?;
+                if !url.to_ascii_lowercase().starts_with("https://") {
+                    return Err("Update URL must use https://".to_string());
+                }
+                let expected_sha256 = opt_str(&payload, "sha256");
+                let updates_dir = self.paths.cache_root.join("updates");
+                fs::create_dir_all(&updates_dir).map_err(|e| e.to_string())?;
+                let tmp_path = updates_dir.join("download.tmp");
+                let out_apk = updates_dir.join("mcw-launcher-update.apk");
+                let req = DownloadRequest::new(url, &tmp_path);
+                self.rt
+                    .block_on(async { self.client.download_file(&req).await })
+                    .map_err(|e| e.to_string())?;
+                let final_path = finalize_downloaded_update_apk(
+                    &tmp_path,
+                    &out_apk,
+                    url,
+                    expected_sha256.as_deref(),
+                )?;
+                Ok(json!({ "path": final_path.to_string_lossy() }))
+            }
             other => Err(format!("Unknown action '{other}'")),
         }
     }
@@ -2650,5 +2818,87 @@ mod tests {
         ));
         assert_eq!(del_sh["ok"], true);
         assert!(!mc.join("shaderpacks/shader.zip").exists());
+    }
+
+    #[test]
+    fn rejects_invalid_update_url_and_handles_channels() {
+        use std::io::Write;
+        let dir = tempdir().unwrap();
+        let core = McwAndroidCore::new(dir.path().to_path_buf()).unwrap();
+
+        let bad_http = parse(&core.dispatch(
+            "download_android_update",
+            r#"{"url":"http://example.com/update.apk"}"#,
+        ));
+        assert_eq!(bad_http["ok"], false);
+        assert!(bad_http["error"].as_str().unwrap().contains("https://"));
+
+        let bad_file = parse(&core.dispatch(
+            "download_android_update",
+            r#"{"url":"file:///tmp/evil.apk"}"#,
+        ));
+        assert_eq!(bad_file["ok"], false);
+
+        // Build synthetic update .zip containing an .apk
+        let zip_tmp = dir.path().join("dl.zip.tmp");
+        let out_apk = dir.path().join("out.apk");
+        {
+            let f = fs::File::create(&zip_tmp).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("mcw-launcher-android-arm64-v8a.apk", opts)
+                .unwrap();
+            z.write_all(b"apk-bytes").unwrap();
+            z.finish().unwrap();
+        }
+        let bad_hash = finalize_downloaded_update_apk(
+            &zip_tmp,
+            &out_apk,
+            "https://example.com/update.zip",
+            Some("0000000000000000000000000000000000000000000000000000000000000000"),
+        );
+        assert!(bad_hash.is_err());
+        assert!(!zip_tmp.exists());
+
+        // Re-create zip and verify extraction succeeds with matching SHA-256
+        {
+            let f = fs::File::create(&zip_tmp).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("mcw-launcher-android-arm64-v8a.apk", opts)
+                .unwrap();
+            z.write_all(b"apk-bytes").unwrap();
+            z.finish().unwrap();
+        }
+        let hash = sha256_file_hex(&zip_tmp).unwrap();
+        let ok_zip = finalize_downloaded_update_apk(
+            &zip_tmp,
+            &out_apk,
+            "https://example.com/update.zip",
+            Some(&hash),
+        );
+        assert!(ok_zip.is_ok());
+        assert_eq!(fs::read(&out_apk).unwrap(), b"apk-bytes");
+
+        // Verify a direct .apk (also zip container, no nested .apk) is moved intact
+        let apk_tmp = dir.path().join("direct.apk.tmp");
+        let direct_out = dir.path().join("direct.apk");
+        {
+            let f = fs::File::create(&apk_tmp).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("AndroidManifest.xml", opts).unwrap();
+            z.write_all(b"manifest").unwrap();
+            z.finish().unwrap();
+        }
+        let expected_bytes = fs::read(&apk_tmp).unwrap();
+        let ok_apk = finalize_downloaded_update_apk(
+            &apk_tmp,
+            &direct_out,
+            "https://example.com/app.apk",
+            None,
+        );
+        assert!(ok_apk.is_ok());
+        assert_eq!(fs::read(&direct_out).unwrap(), expected_bytes);
     }
 }
