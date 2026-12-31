@@ -483,6 +483,7 @@ jobs:
       - name: Build and package Android APK
         if: steps.has-android.outputs.exists == 'true'
         env:
+          RELEASE_TAG: ${{ needs.release-gate.outputs.tag }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -504,7 +505,11 @@ jobs:
             cp apps/android/app/build/outputs/apk/release/app-release.apk dist/mcw-launcher-android-arm64-v8a.apk
             rm -f apps/android/release.keystore
           else
-            echo "::warning::ANDROID_KEYSTORE_BASE64 is not configured; building debug-signed Alpha APK."
+            if [[ "$RELEASE_TAG" != *-* ]]; then
+              echo "::error::ANDROID_KEYSTORE_BASE64 is required for stable Android releases."
+              exit 1
+            fi
+            echo "::warning::ANDROID_KEYSTORE_BASE64 is not configured; building debug-signed pre-release APK."
             gradle -p apps/android :lwjgl-bridge:jar :app:assembleDebug -PmcwVersionCode="$VC"
             cp apps/android/app/build/outputs/apk/debug/app-debug.apk dist/mcw-launcher-android-arm64-v8a.apk
           fi

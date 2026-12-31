@@ -2,6 +2,42 @@
 
 All notable changes to **MCW Launcher: Rust Edition** are documented in this file.
 
+## [1.5.0-beta.1] - 2026-12-31
+
+First Beta pre-release for **MCW Launcher Android (`arm64-v8a`, branch `android`)**, consolidating the Alpha 1–2 fixes and adding core instance management, content browsing, backup/restore, in-app updates, launcher icon, and English/Vietnamese localization.
+
+> **Upgrade Note (Alpha Debug → Signed Beta Release):** Android does not allow in-place installation across different signing keys. Before uninstalling an Alpha debug APK to install a release-signed Beta APK, export each instance using **Settings → Backup (.mcwpack w/ worlds)**, then restore via **+ Import** after installing Beta.
+
+### Added
+- **Theme, Navigation & Modular Compose UI (`apps/android`)**:
+  - Adopted the MCW PC Obsidian-Emerald palette (`#111317` canvas, `#181B21` surface, `#20242C` elevated, `#2B303B` border, `#10B981` accent) with bundled `JetBrainsMono-Regular` font (`jetbrains_mono.ttf`) and modular screens (`InstancesScreen`, `InstanceDetailScreen`, `ModpacksScreen`, `LogsScreen`, `RuntimeScreen`, `AccountSheet`, `UiHelpers`).
+  - Added responsive `NavigationBar` (`<600dp`) / `NavigationRail` (`>=600dp`) navigation.
+  - Added official `ic_launcher.png` mipmaps (`mdpi` through `xxxhdpi`) generated from `assets/icons/mcw_launcher.png`.
+  - Added English and Vietnamese localization (`res/values/strings.xml`, `res/values-vi/strings.xml`, `LocalMcwResources`/`tr()`) and a **Language (`System | English | Tiếng Việt`)** selector in **Runtime**.
+- **Per-Instance Management & Safe Memory Bounds (`mcw-android`, `apps/android`)**:
+  - Added `clamp_android_memory_mb` (`512 MB` floor, `75%` device RAM cap), `get_instance_settings`, `save_instance_settings`, `rename_instance`, and `clone_instance`.
+  - Added the **Settings** sub-tab in `InstanceDetailScreen` with RAM sliders, custom JVM arguments, **Rename**, **Clone**, **Re-prepare with Latest JRE (25)**, **Backup (.mcwpack w/ worlds)**, and confirmed **Delete Instance**.
+- **Unified Content Browser, Modpacks & Local Import/Export (`mcw-android`, `apps/android`)**:
+  - Added **Modrinth** and **CurseForge** modpack search, version picker, and Release/Beta/Alpha channel filters (`search_modpacks`, `list_modpack_versions`, `install_modpack`, `curseforge_key_status`, `set_curseforge_api_key`).
+  - Added `import_local_mod`, `import_local_modpack`, and `export_instance_mcwpack` (`ModpackExportMode::Portable { full: true }`) wired to Android SAF pickers (**+ Import**, **Import .jar**, **Backup (.mcwpack w/ worlds)**).
+  - Added `search_content`, `install_content`, `list_content_packs`, and `delete_content_pack` across mods, resource packs, and shader packs on **Modrinth** and **CurseForge**, with `ManualDownloadDialog` when CurseForge disables third-party distribution.
+- **Gameplay Display, Safe Lifecycle & Hardware Input (`apps/android`)**:
+  - Added customizable HUD layout editor, full-screen **App Log** and **Instance Log** views, and customizable in-game Debug Overlay (vertical/horizontal, FPS/RAM/Display/CPU/GPU toggles).
+  - Added **Gameplay & Display** settings (`TouchGameplayConfig`): **Render Scale (`50%–100%`)** via `SurfaceHolder.setFixedSize` and configurable **Look Sensitivity (`0.3×–3.0×`)**.
+  - Added Android Back → `KEY_ESC` interception (`OnBackPressedCallback`), **Stop** force-close confirmation dialog, `logs/last-crash.json` exit marker with `MainActivity` Crash Summary dialog (**Copy Log**, **Open Logs**, **Dismiss**), hardware keyboard-to-GLFW mapping (`mapAndroidKeyToGlfw`) with printable char forwarding, and USB/Bluetooth mouse hover cursor forwarding.
+- **In-App Android Update Checker & APK Installer (`mcw-android`, `apps/android`)**:
+  - Added `mcw-updater` and `sha2` integration with `check_android_update` (`Stable | Beta | Alpha`) and `download_android_update` (HTTPS validation, optional SHA-256 verification, `.zip` APK extraction vs direct `.apk` passthrough).
+  - Added `REQUEST_INSTALL_PACKAGES`, `FileProvider` (`res/xml/file_paths.xml`), and the **Updates** card in **Runtime**.
+
+### Fixed
+- Synced GLFW window size callbacks and display-cutout cursor mapping for exact menu/inventory touch coordinates (`b619af3`, `b82f99c`), hid hotbar on menus, and preserved EGL surface across resume.
+- Added `preflight_play`, desktop-only **Ixeris** auto-disable (including `fabric.mod.json` inspection), `-Djava.awt.headless=true` / `-Dorg.lwjgl.system.allocator=system` JVM defaults, and **MobileGlues** `config.json` provisioning + UI (`3c73fa8`, `42ccfe1`).
+- Achieved LWJGL 3.3.3 `org.lwjgl.glfw` method descriptor parity (`b9a3c7d`), consistent debug keystore signing with monotonic `versionCode` for in-place Alpha upgrades (`c98e1f4`), and direct raw APK uploads to the `android-alpha-latest` rolling pre-release (`864a706`).
+
+### Changed
+- **Release Signing Gate (`.github/workflows/release.yml`)**: Passed `RELEASE_TAG` to `Build and package Android APK`; stable non-prerelease tags now fail fast when `ANDROID_KEYSTORE_BASE64` is unset, while pre-release tags retain the debug-keystore fallback with a warning.
+- Bumped workspace and Android `versionName` from `1.5.0-alpha.2` to `1.5.0-beta.1`.
+
 ## [1.5.0-alpha.1] - 2026-12-30
 
 First pre-release adding Android (`arm64-v8a`, branch `android`) and macOS (`arm64` / `x64`) platform support alongside the Localization Studio tool.

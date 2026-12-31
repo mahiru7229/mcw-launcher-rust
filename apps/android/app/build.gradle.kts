@@ -14,7 +14,7 @@ android {
         // shortcut: targetSdk 35 satisfies Android 14-17 install checks while keeping legacy packaging for in-process JVM loading
         targetSdk = 35
         versionCode = (project.findProperty("mcwVersionCode") as String?)?.toIntOrNull()?.coerceAtLeast(2) ?: 2
-        versionName = "1.5.0-alpha.2"
+        versionName = "1.5.0-beta.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
