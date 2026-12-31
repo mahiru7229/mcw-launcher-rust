@@ -1,5 +1,7 @@
 package com.mcw.launcher.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -21,6 +23,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -33,6 +36,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -43,7 +47,9 @@ import com.mcw.launcher.ui.theme.McwElevated
 import com.mcw.launcher.ui.theme.McwFocus
 import com.mcw.launcher.ui.theme.McwSurface
 import com.mcw.launcher.ui.theme.McwTextMuted
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -60,7 +66,38 @@ internal fun InstancesScreen(
     onRefresh: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     var showCreate by remember { mutableStateOf(false) }
+    var importingPack by remember { mutableStateOf(false) }
+
+    val packPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        importingPack = true
+        onStatus("Importing modpack archive...")
+        scope.launch {
+            runCatching {
+                val staged = withContext(Dispatchers.IO) { copyUriToCache(context, uri, prefix = "pack-") }
+                try {
+                    McwNative.callAsync(
+                        "import_local_modpack",
+                        JSONObject().put("path", staged.absolutePath),
+                    ).getOrThrow()
+                } finally {
+                    staged.delete()
+                }
+            }.onSuccess { data ->
+                val instId = (data as? JSONObject)?.optString("instance_id").orEmpty()
+                onRefresh()
+                if (instId.isNotBlank()) {
+                    onStatus("Imported $instId")
+                    onOpenInstance(instId)
+                } else {
+                    onStatus("Imported modpack")
+                }
+            }.onFailure { onStatus("Import failed: ${it.message}") }
+            importingPack = false
+        }
+    }
 
     Column(
         modifier = Modifier.fillMaxSize(),
@@ -76,12 +113,21 @@ internal fun InstancesScreen(
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
             )
-            Button(
-                onClick = { showCreate = true },
-                modifier = Modifier.height(44.dp),
-            ) {
-                Icon(Icons.Default.Add, contentDescription = null)
-                Text(" New")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    enabled = !importingPack && busyId == null,
+                    onClick = { packPicker.launch(arrayOf("*/*")) },
+                    modifier = Modifier.height(44.dp),
+                ) {
+                    Text(if (importingPack) "Importing..." else "+ Import")
+                }
+                Button(
+                    onClick = { showCreate = true },
+                    modifier = Modifier.height(44.dp),
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null)
+                    Text(" New")
+                }
             }
         }
 

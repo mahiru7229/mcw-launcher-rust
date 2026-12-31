@@ -1,5 +1,7 @@
 package com.mcw.launcher.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -70,6 +72,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 private enum class DetailSubTab(val label: String) {
     Mods("Mods"),
@@ -338,11 +341,46 @@ private fun InstanceSettingsPane(
     onStatus: (String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     var minMem by remember(instanceId) { mutableFloatStateOf(512f) }
     var maxMem by remember(instanceId) { mutableFloatStateOf(2048f) }
     var safeMaxMem by remember(instanceId) { mutableFloatStateOf(4096f) }
     var jvmText by remember(instanceId) { mutableStateOf("") }
     var newName by remember(instanceId) { mutableStateOf(instanceName) }
+    var exporting by remember(instanceId) { mutableStateOf(false) }
+
+    val backupPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip"),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        exporting = true
+        onStatus("Exporting backup for $instanceName...")
+        scope.launch {
+            runCatching {
+                val tempOut = File(context.cacheDir, "$instanceId-backup.mcwpack")
+                try {
+                    val res = McwNative.callAsync(
+                        "export_instance_mcwpack",
+                        JSONObject()
+                            .put("instance_id", instanceId)
+                            .put("output_path", tempOut.absolutePath)
+                            .put("include_saves", true),
+                    ).getOrThrow() as? JSONObject
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openOutputStream(uri)?.use { output ->
+                            tempOut.inputStream().use { input -> input.copyTo(output) }
+                        } ?: error("Cannot open destination file")
+                    }
+                    res?.optInt("exported_files", 0) ?: 0
+                } finally {
+                    tempOut.delete()
+                }
+            }.onSuccess { count ->
+                onStatus("Backed up $instanceName ($count files)")
+            }.onFailure { onStatus("Backup failed: ${it.message}") }
+            exporting = false
+        }
+    }
 
     LaunchedEffect(instanceId) {
         McwNative.callAsync("get_instance_settings", JSONObject().put("instance_id", instanceId))
@@ -473,6 +511,12 @@ private fun InstanceSettingsPane(
                 modifier = Modifier.fillMaxWidth().height(44.dp),
             ) { Text("Re-prepare with Latest JRE (25)") }
             Spacer(Modifier.height(8.dp))
+            OutlinedButton(
+                enabled = !exporting && busyId == null,
+                onClick = { backupPicker.launch("$instanceName.mcwpack") },
+                modifier = Modifier.fillMaxWidth().height(44.dp),
+            ) { Text(if (exporting) "Exporting Backup..." else "Backup (.mcwpack w/ worlds)") }
+            Spacer(Modifier.height(8.dp))
             Button(
                 onClick = onRequestDelete,
                 colors = ButtonDefaults.buttonColors(containerColor = McwDanger),
@@ -490,6 +534,7 @@ private fun InstanceModsPane(
     onStatus: (String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     var mods by remember(instanceId) { mutableStateOf(emptyList<JSONObject>()) }
     var browsing by remember(instanceId) { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
@@ -498,6 +543,40 @@ private fun InstanceModsPane(
     suspend fun reloadMods() {
         McwNative.callAsync("list_mods", JSONObject().put("instance_id", instanceId)).onSuccess { data ->
             mods = (data as? JSONArray)?.toObjectList().orEmpty()
+        }
+    }
+
+    val modJarPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            runCatching {
+                val staged = withContext(Dispatchers.IO) { copyUriToCache(context, uri, prefix = "") }
+                try {
+                    McwNative.callAsync(
+                        "import_local_mod",
+                        JSONObject()
+                            .put("instance_id", instanceId)
+                            .put("path", staged.absolutePath)
+                            .put("file_name", staged.name),
+                    ).getOrThrow()
+                } finally {
+                    staged.delete()
+                }
+            }.onSuccess { data ->
+                val obj = data as? JSONObject
+                val fname = obj?.optString("file_name").orEmpty()
+                val disabled = obj?.optJSONArray("disabled_incompatible_mods")
+                    ?.let { arr -> (0 until arr.length()).map { arr.optString(it) } }
+                    .orEmpty()
+                onStatus(
+                    if (disabled.isNotEmpty()) {
+                        "Imported $fname (auto-disabled incompatible: ${disabled.joinToString()})"
+                    } else {
+                        "Imported $fname"
+                    },
+                )
+                reloadMods()
+            }.onFailure { onStatus("Mod import failed: ${it.message}") }
         }
     }
 
@@ -514,11 +593,19 @@ private fun InstanceModsPane(
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
             )
-            OutlinedButton(
-                onClick = { browsing = !browsing },
-                modifier = Modifier.height(40.dp),
-            ) {
-                Text(if (browsing) "← Installed" else "+ Add Mod")
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (!browsing) {
+                    OutlinedButton(
+                        onClick = { modJarPicker.launch(arrayOf("*/*")) },
+                        modifier = Modifier.height(40.dp),
+                    ) { Text("Import .jar") }
+                }
+                OutlinedButton(
+                    onClick = { browsing = !browsing },
+                    modifier = Modifier.height(40.dp),
+                ) {
+                    Text(if (browsing) "← Installed" else "+ Add Mod")
+                }
             }
         }
 

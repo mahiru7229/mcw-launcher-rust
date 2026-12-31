@@ -18,9 +18,9 @@ use mcw_mods::ModManager;
 use mcw_net::{DownloadClient, DownloadRequest};
 use mcw_providers::{
     load_curseforge_api_key, load_custom_curseforge_api_key, save_custom_curseforge_api_key,
-    ApiCache, CurseForgeClient, CurseForgePackRegistry, CurseForgeSearchParams,
-    ModpackInstallReport, ModpackInstaller, ModpackProgressCallback, ModrinthClient,
-    ModrinthSearchParams,
+    ApiCache, CurseForgeClient, CurseForgePackRegistry, CurseForgeSearchParams, ModpackExportMode,
+    ModpackExportOptions, ModpackInstallReport, ModpackInstaller, ModpackProgressCallback,
+    ModrinthClient, ModrinthSearchParams,
 };
 use mcw_runtime::{
     detect_available_memory_mb, detect_mods_required_java, detect_total_memory_mb, JavaMajorPolicy,
@@ -479,6 +479,94 @@ impl McwAndroidCore {
                     .delete(file_name)
                     .map_err(|e| e.to_string())?;
                 Ok(json!({ "deleted": file_name }))
+            }
+            "import_local_mod" => {
+                let id = req_str(&payload, "instance_id")?;
+                let src = PathBuf::from(req_str(&payload, "path")?);
+                if !src.is_file() {
+                    return Err(format!("Mod file not found: {}", src.display()));
+                }
+                let raw_name = opt_str(&payload, "file_name").unwrap_or_else(|| {
+                    src.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default()
+                        .to_string()
+                });
+                let file_name = raw_name.trim();
+                if file_name.is_empty()
+                    || file_name.contains('/')
+                    || file_name.contains('\\')
+                    || file_name.contains("..")
+                {
+                    return Err(format!("Invalid mod file name '{file_name}'"));
+                }
+                if !file_name.to_ascii_lowercase().ends_with(".jar") {
+                    return Err(format!(
+                        "Only .jar mod files can be imported (got '{file_name}')"
+                    ));
+                }
+                let mods_dir = self.paths.minecraft_dir(id).join("mods");
+                fs::create_dir_all(&mods_dir).map_err(|e| e.to_string())?;
+                let dest = mods_dir.join(file_name);
+                fs::copy(&src, &dest).map_err(|e| e.to_string())?;
+                let disabled = runtime::disable_android_incompatible_mods(&mods_dir);
+                Ok(json!({
+                    "file_name": file_name,
+                    "path": dest.to_string_lossy(),
+                    "disabled_incompatible_mods": disabled,
+                }))
+            }
+            "import_local_modpack" => {
+                let archive_path = PathBuf::from(req_str(&payload, "path")?);
+                if !archive_path.is_file() {
+                    return Err(format!(
+                        "Modpack archive not found: {}",
+                        archive_path.display()
+                    ));
+                }
+                let name_override = opt_str(&payload, "name");
+                let cf_cache =
+                    ApiCache::shared(&self.paths.cache_root.join("curseforge.sqlite")).ok();
+                let cf = CurseForgeClient::from_root(&self.paths.project_root, cf_cache).ok();
+                let report = self.rt.block_on(async {
+                    ModpackInstaller::install_from_archive_with_progress(
+                        &self.paths,
+                        &archive_path,
+                        name_override.as_deref(),
+                        &self.client,
+                        cf.as_ref(),
+                        None,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())
+                })?;
+                let _ = runtime::disable_android_incompatible_mods(
+                    &self.paths.minecraft_dir(&report.instance_id).join("mods"),
+                );
+                serde_json::to_value(report).map_err(|e| e.to_string())
+            }
+            "export_instance_mcwpack" => {
+                let id = req_str(&payload, "instance_id")?;
+                let output_path = PathBuf::from(req_str(&payload, "output_path")?);
+                let include_saves = payload
+                    .get("include_saves")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let options = ModpackExportOptions {
+                    mode: ModpackExportMode::Portable { full: true },
+                    include_saves,
+                    disable_mod_repair_and_updates: false,
+                    disable_launch_checking: false,
+                    ..Default::default()
+                };
+                let count =
+                    ModpackInstaller::export_instance(&self.paths, id, &output_path, &options)
+                        .map_err(|e| e.to_string())?;
+                Ok(json!({
+                    "instance_id": id,
+                    "output_path": output_path.to_string_lossy(),
+                    "exported_files": count,
+                }))
             }
             "curseforge_key_status" => Ok(json!({
                 "configured": load_curseforge_api_key(Some(&self.paths.project_root)).is_some(),
@@ -2080,5 +2168,89 @@ mod tests {
         ));
         assert_eq!(renamed["ok"], true);
         assert_eq!(renamed["data"]["instance_id"], "Main");
+    }
+
+    #[test]
+    fn imports_local_mod_and_exports_mcwpack_backup() {
+        let dir = tempdir().unwrap();
+        let core = McwAndroidCore::new(dir.path().to_path_buf()).unwrap();
+
+        let created = parse(&core.dispatch(
+            "create_instance",
+            r#"{"name":"BackupTest","version_id":"1.21.4","loader":"fabric","loader_version":"latest"}"#,
+        ));
+        assert_eq!(created["ok"], true);
+
+        let saves_dir = core.paths.minecraft_dir("BackupTest").join("saves/World1");
+        fs::create_dir_all(&saves_dir).unwrap();
+        fs::write(saves_dir.join("level.dat"), b"world-data").unwrap();
+
+        let bad_mod = dir.path().join("notes.txt");
+        fs::write(&bad_mod, b"not a jar").unwrap();
+        let bad_resp = parse(
+            &core.dispatch(
+                "import_local_mod",
+                &json!({
+                    "instance_id": "BackupTest",
+                    "path": bad_mod.to_string_lossy(),
+                })
+                .to_string(),
+            ),
+        );
+        assert_eq!(bad_resp["ok"], false);
+
+        let stub_mod = dir.path().join("manual-mod.jar");
+        fs::write(&stub_mod, b"jar-stub").unwrap();
+        let mod_resp = parse(
+            &core.dispatch(
+                "import_local_mod",
+                &json!({
+                    "instance_id": "BackupTest",
+                    "path": stub_mod.to_string_lossy(),
+                })
+                .to_string(),
+            ),
+        );
+        assert_eq!(mod_resp["ok"], true);
+        assert!(core
+            .paths
+            .minecraft_dir("BackupTest")
+            .join("mods/manual-mod.jar")
+            .is_file());
+
+        let pack_out = dir.path().join("backup.mcwpack");
+        let exp = parse(
+            &core.dispatch(
+                "export_instance_mcwpack",
+                &json!({
+                    "instance_id": "BackupTest",
+                    "output_path": pack_out.to_string_lossy(),
+                    "include_saves": true,
+                })
+                .to_string(),
+            ),
+        );
+        assert_eq!(exp["ok"], true);
+        assert!(pack_out.is_file());
+
+        let zf = fs::File::open(&pack_out).unwrap();
+        let mut archive = zip::ZipArchive::new(zf).unwrap();
+        assert!(archive.by_name("mcw_package.json").is_ok());
+        drop(archive);
+
+        let imp = parse(
+            &core.dispatch(
+                "import_local_modpack",
+                &json!({
+                    "path": pack_out.to_string_lossy(),
+                    "name": "RestoredWorld",
+                })
+                .to_string(),
+            ),
+        );
+        assert_eq!(imp["ok"], true);
+        let restored_mc = core.paths.minecraft_dir("RestoredWorld");
+        assert!(restored_mc.join("mods/manual-mod.jar").is_file());
+        assert!(restored_mc.join("saves/World1/level.dat").is_file());
     }
 }
