@@ -790,6 +790,19 @@ pub fn patch_classpath_for_android(classpath: Vec<String>, lwjgl_jars: &[String]
     out
 }
 
+/// Clamps requested heap bounds to stay safely below the Android OOM killer ceiling.
+pub fn clamp_android_memory_mb(min_mb: u32, max_mb: u32, total_mb: u32) -> (u32, u32) {
+    let floor = 512u32;
+    let ceiling = if total_mb > 0 {
+        (total_mb.saturating_mul(3) / 4).max(floor)
+    } else {
+        8192
+    };
+    let clamped_max = max_mb.clamp(floor, ceiling);
+    let clamped_min = min_mb.clamp(floor, clamped_max);
+    (clamped_min, clamped_max)
+}
+
 pub fn ensure_android_jvm_defaults(jvm_args: &mut Vec<String>) {
     for flag in [
         "-Djava.awt.headless=true",
@@ -1450,5 +1463,15 @@ mod tests {
         let after_save: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
         assert_eq!(after_save["customUnknownKey"], "keep-me");
+    }
+
+    #[test]
+    fn clamps_android_memory_within_safe_bounds() {
+        let (min_mb, max_mb) = clamp_android_memory_mb(2048, 8192, 6000);
+        assert_eq!(max_mb, 4500);
+        assert!(min_mb <= max_mb);
+        assert_eq!(clamp_android_memory_mb(1024, 512, 8000), (512, 512));
+        assert_eq!(clamp_android_memory_mb(128, 256, 4000), (512, 512));
+        assert_eq!(clamp_android_memory_mb(1024, 2048, 0), (1024, 2048));
     }
 }

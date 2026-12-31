@@ -31,12 +31,14 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -87,6 +89,7 @@ internal fun InstanceDetailScreen(
     onPlay: (String) -> Unit,
     onPrepare: (String, Boolean) -> Unit,
     onRefresh: () -> Unit,
+    onInstanceChanged: (String) -> Unit,
     onDeleted: () -> Unit,
     onStatus: (String) -> Unit,
 ) {
@@ -202,21 +205,16 @@ internal fun InstanceDetailScreen(
                     color = McwTextMuted,
                 )
             }
-            DetailSubTab.Settings -> McwCard {
-                Text("Instance Actions", fontWeight = FontWeight.SemiBold)
-                Spacer(Modifier.height(8.dp))
-                OutlinedButton(
-                    enabled = busyId == null,
-                    onClick = { onPrepare(id, true) },
-                    modifier = Modifier.fillMaxWidth().height(44.dp),
-                ) { Text("Re-prepare with Latest JRE (25)") }
-                Spacer(Modifier.height(8.dp))
-                Button(
-                    onClick = { confirmDelete = true },
-                    colors = ButtonDefaults.buttonColors(containerColor = McwDanger),
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
-                ) { Text("Delete Instance") }
-            }
+            DetailSubTab.Settings -> InstanceSettingsPane(
+                instanceId = id,
+                instanceName = name,
+                busyId = busyId,
+                onPrepareLatestJre = { onPrepare(id, true) },
+                onRequestDelete = { confirmDelete = true },
+                onRefresh = onRefresh,
+                onInstanceChanged = onInstanceChanged,
+                onStatus = onStatus,
+            )
             DetailSubTab.Logs -> {
                 var logText by remember(id) { mutableStateOf("Loading log...") }
                 var badJava by remember(id) { mutableStateOf(false) }
@@ -325,6 +323,162 @@ internal fun InstanceDetailScreen(
             },
             dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
         )
+    }
+}
+
+@Composable
+private fun InstanceSettingsPane(
+    instanceId: String,
+    instanceName: String,
+    busyId: String?,
+    onPrepareLatestJre: () -> Unit,
+    onRequestDelete: () -> Unit,
+    onRefresh: () -> Unit,
+    onInstanceChanged: (String) -> Unit,
+    onStatus: (String) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var minMem by remember(instanceId) { mutableFloatStateOf(512f) }
+    var maxMem by remember(instanceId) { mutableFloatStateOf(2048f) }
+    var safeMaxMem by remember(instanceId) { mutableFloatStateOf(4096f) }
+    var jvmText by remember(instanceId) { mutableStateOf("") }
+    var newName by remember(instanceId) { mutableStateOf(instanceName) }
+
+    LaunchedEffect(instanceId) {
+        McwNative.callAsync("get_instance_settings", JSONObject().put("instance_id", instanceId))
+            .onSuccess { data ->
+                val obj = data as? JSONObject ?: return@onSuccess
+                safeMaxMem = obj.optInt("safe_max_memory_mb", 4096).coerceAtLeast(1024).toFloat()
+                minMem = obj.optInt("min_memory", 512).toFloat().coerceIn(512f, safeMaxMem)
+                maxMem = obj.optInt("max_memory", 2048).toFloat().coerceIn(minMem, safeMaxMem)
+                val args = obj.optJSONArray("jvm_arguments")
+                    ?.let { arr -> (0 until arr.length()).map { arr.optString(it) } }
+                    .orEmpty()
+                jvmText = args.joinToString(" ")
+            }
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        McwCard {
+            Text("Memory (Safe 75% Android Cap)", fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "Min: ${minMem.toInt()} MB  •  Max: ${maxMem.toInt()} MB  (cap ${safeMaxMem.toInt()} MB)",
+                fontFamily = McwJetBrainsMono,
+                style = MaterialTheme.typography.bodySmall,
+                color = McwFocus,
+            )
+            Slider(
+                value = minMem,
+                onValueChange = {
+                    val snapped = ((it / 128f).toInt() * 128).coerceAtLeast(512).toFloat()
+                    minMem = snapped.coerceAtMost(maxMem)
+                },
+                valueRange = 512f..safeMaxMem,
+            )
+            Slider(
+                value = maxMem,
+                onValueChange = {
+                    val snapped = ((it / 128f).toInt() * 128).coerceAtLeast(512).toFloat()
+                    maxMem = snapped.coerceIn(512f, safeMaxMem)
+                    if (minMem > maxMem) minMem = maxMem
+                },
+                valueRange = 512f..safeMaxMem,
+            )
+            OutlinedTextField(
+                value = jvmText,
+                onValueChange = { jvmText = it },
+                label = { Text("Custom JVM args (space-separated)") },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+            )
+            Spacer(Modifier.height(8.dp))
+            Button(
+                onClick = {
+                    scope.launch {
+                        McwNative.callAsync(
+                            "save_instance_settings",
+                            JSONObject()
+                                .put("instance_id", instanceId)
+                                .put("min_memory", minMem.toInt())
+                                .put("max_memory", maxMem.toInt())
+                                .put("jvm_args_text", jvmText.trim()),
+                        ).onSuccess {
+                            onStatus("Saved settings for $instanceName (re-prepare to apply)")
+                        }.onFailure { onStatus("Save failed: ${it.message}") }
+                    }
+                },
+                modifier = Modifier.fillMaxWidth().height(48.dp),
+            ) { Text("Save Settings") }
+        }
+
+        McwCard {
+            Text("Manage Instance", fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(6.dp))
+            OutlinedTextField(
+                value = newName,
+                onValueChange = { newName = it },
+                label = { Text("Name") },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    enabled = newName.isNotBlank() && newName.trim() != instanceName,
+                    onClick = {
+                        val target = newName.trim()
+                        scope.launch {
+                            McwNative.callAsync(
+                                "rename_instance",
+                                JSONObject().put("instance_id", instanceId).put("new_name", target),
+                            ).onSuccess { data ->
+                                val nextId = (data as? JSONObject)?.optString("instance_id").orEmpty()
+                                onRefresh()
+                                if (nextId.isNotBlank()) onInstanceChanged(nextId)
+                                onStatus("Renamed to $target")
+                            }.onFailure { onStatus("Rename failed: ${it.message}") }
+                        }
+                    },
+                    modifier = Modifier.weight(1f).height(44.dp),
+                ) { Text("Rename") }
+                OutlinedButton(
+                    onClick = {
+                        val copyName = "$instanceName Copy"
+                        scope.launch {
+                            McwNative.callAsync(
+                                "clone_instance",
+                                JSONObject()
+                                    .put("instance_id", instanceId)
+                                    .put("new_name", copyName)
+                                    .put("include_saves", true),
+                            ).onSuccess { data ->
+                                val nextId = (data as? JSONObject)?.optString("instance_id").orEmpty()
+                                onRefresh()
+                                if (nextId.isNotBlank()) onInstanceChanged(nextId)
+                                onStatus("Cloned to $copyName")
+                            }.onFailure { onStatus("Clone failed: ${it.message}") }
+                        }
+                    },
+                    modifier = Modifier.weight(1f).height(44.dp),
+                ) { Text("Clone") }
+            }
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(
+                enabled = busyId == null,
+                onClick = onPrepareLatestJre,
+                modifier = Modifier.fillMaxWidth().height(44.dp),
+            ) { Text("Re-prepare with Latest JRE (25)") }
+            Spacer(Modifier.height(8.dp))
+            Button(
+                onClick = onRequestDelete,
+                colors = ButtonDefaults.buttonColors(containerColor = McwDanger),
+                modifier = Modifier.fillMaxWidth().height(48.dp),
+            ) { Text("Delete Instance") }
+        }
     }
 }
 

@@ -387,6 +387,10 @@ private fun McwAndroidApp(dataRoot: String) {
                                         onPlay = { playInstance(it) },
                                         onPrepare = { instId, latest -> prepareInstance(instId, latest) },
                                         onRefresh = { scope.launch { refreshCore() } },
+                                        onInstanceChanged = { nextId ->
+                                            selectedInstanceId = nextId
+                                            detailInstanceId = nextId
+                                        },
                                         onDeleted = { detailInstanceId = null },
                                         onStatus = pushStatus,
                                     )

@@ -258,6 +258,86 @@ impl McwAndroidCore {
                     .map_err(|e| e.to_string())?;
                 Ok(json!({ "deleted": id }))
             }
+            "get_instance_settings" => {
+                let id = req_str(&payload, "instance_id")?;
+                let (inst, settings) = InstanceStore::new(&self.paths)
+                    .get_instance(id)
+                    .map_err(|e| e.to_string())?;
+                let total_mb = detect_total_memory_mb();
+                let safe_max_mb = (total_mb.saturating_mul(3) / 4).max(512);
+                Ok(json!({
+                    "instance_id": inst.instance_id,
+                    "name": inst.name,
+                    "min_memory": settings.min_memory,
+                    "max_memory": settings.max_memory,
+                    "jvm_arguments": settings.jvm_arguments,
+                    "total_memory_mb": total_mb,
+                    "safe_max_memory_mb": safe_max_mb,
+                }))
+            }
+            "save_instance_settings" => {
+                let id = req_str(&payload, "instance_id")?;
+                let store = InstanceStore::new(&self.paths);
+                let (_inst, mut settings) = store.get_instance(id).map_err(|e| e.to_string())?;
+                let req_min = payload
+                    .get("min_memory")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as u32)
+                    .unwrap_or(settings.min_memory);
+                let req_max = payload
+                    .get("max_memory")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as u32)
+                    .unwrap_or(settings.max_memory);
+                let (min_mb, max_mb) =
+                    runtime::clamp_android_memory_mb(req_min, req_max, detect_total_memory_mb());
+                settings.min_memory = min_mb;
+                settings.max_memory = max_mb;
+                if let Some(arr) = payload.get("jvm_arguments").and_then(|v| v.as_array()) {
+                    settings.jvm_arguments = arr
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect();
+                } else if let Some(raw) = payload.get("jvm_args_text").and_then(|v| v.as_str()) {
+                    settings.jvm_arguments = raw
+                        .split_whitespace()
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect();
+                }
+                store
+                    .save_settings(id, &settings)
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({
+                    "instance_id": id,
+                    "min_memory": settings.min_memory,
+                    "max_memory": settings.max_memory,
+                    "jvm_arguments": settings.jvm_arguments,
+                }))
+            }
+            "rename_instance" => {
+                let id = req_str(&payload, "instance_id")?;
+                let new_name = req_str(&payload, "new_name")?;
+                let updated = InstanceStore::new(&self.paths)
+                    .rename_instance(id, new_name)
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_value(updated).map_err(|e| e.to_string())
+            }
+            "clone_instance" => {
+                let id = req_str(&payload, "instance_id")?;
+                let new_name = req_str(&payload, "new_name")?;
+                let include_saves = payload
+                    .get("include_saves")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let cloned = InstanceStore::new(&self.paths)
+                    .clone_instance(id, new_name, include_saves)
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_value(cloned).map_err(|e| e.to_string())
+            }
             "get_launch_plan" => {
                 let id = req_str(&payload, "instance_id")?;
                 let path = self.plan_path(id);
@@ -1160,9 +1240,16 @@ impl McwAndroidCore {
         prefer_latest_jre: bool,
         progress: Arc<dyn ProgressSink>,
     ) -> Result<AndroidLaunchPlan, String> {
-        let (instance, settings) = InstanceStore::new(&self.paths)
+        let (instance, mut settings) = InstanceStore::new(&self.paths)
             .get_instance(instance_id)
             .map_err(|e| e.to_string())?;
+        let (safe_min, safe_max) = runtime::clamp_android_memory_mb(
+            settings.min_memory,
+            settings.max_memory,
+            detect_total_memory_mb(),
+        );
+        settings.min_memory = safe_min;
+        settings.max_memory = safe_max;
 
         let loader_low = instance.mod_loader.name.trim().to_ascii_lowercase();
         if !matches!(
@@ -1955,5 +2042,43 @@ mod tests {
         assert_eq!(save_mg["ok"], true);
         assert_eq!(save_mg["data"]["enable_ext_compute_shader"], true);
         assert_eq!(save_mg["data"]["max_glsl_cache_size"], 256);
+    }
+
+    #[test]
+    fn instance_settings_rename_and_clone_roundtrip() {
+        let dir = tempdir().unwrap();
+        let core = McwAndroidCore::new(dir.path().to_path_buf()).unwrap();
+        let created = parse(&core.dispatch(
+            "create_instance",
+            r#"{"name":"Base","version_id":"1.21.4","loader":"vanilla"}"#,
+        ));
+        assert_eq!(created["ok"], true);
+
+        let saved = parse(&core.dispatch(
+            "save_instance_settings",
+            r#"{"instance_id":"Base","min_memory":768,"max_memory":2048,"jvm_arguments":["-XX:+UseG1GC"]}"#,
+        ));
+        assert_eq!(saved["ok"], true);
+        assert_eq!(saved["data"]["min_memory"], 768);
+        assert_eq!(saved["data"]["max_memory"], 2048);
+
+        let loaded = parse(&core.dispatch("get_instance_settings", r#"{"instance_id":"Base"}"#));
+        assert_eq!(loaded["ok"], true);
+        assert_eq!(loaded["data"]["jvm_arguments"], json!(["-XX:+UseG1GC"]));
+        assert!(loaded["data"]["safe_max_memory_mb"].as_u64().unwrap() >= 512);
+
+        let cloned = parse(&core.dispatch(
+            "clone_instance",
+            r#"{"instance_id":"Base","new_name":"Base Copy","include_saves":false}"#,
+        ));
+        assert_eq!(cloned["ok"], true);
+        assert_eq!(cloned["data"]["instance_id"], "Base Copy");
+
+        let renamed = parse(&core.dispatch(
+            "rename_instance",
+            r#"{"instance_id":"Base","new_name":"Main"}"#,
+        ));
+        assert_eq!(renamed["ok"], true);
+        assert_eq!(renamed["data"]["instance_id"], "Main");
     }
 }
