@@ -22,6 +22,8 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -33,12 +35,14 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -50,6 +54,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.mcw.launcher.core.McwNative
+import com.mcw.launcher.core.collectInstanceLog
 import com.mcw.launcher.core.collectLauncherLog
 import com.mcw.launcher.core.copyToClipboard
 import com.mcw.launcher.core.optNonNullString
@@ -75,16 +80,29 @@ import org.json.JSONObject
 import java.io.File
 
 class MainActivity : ComponentActivity() {
+    private val resumeTick = mutableIntStateOf(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val dataRoot = filesDir.resolve("mcw").absolutePath
         setContent {
             McwLauncherTheme {
-                McwAndroidApp(dataRoot)
+                McwAndroidApp(dataRoot = dataRoot, resumeTick = resumeTick.intValue)
             }
         }
     }
+
+    override fun onResume() {
+        super.onResume()
+        resumeTick.intValue += 1
+    }
 }
+
+private data class CrashSummary(
+    val instanceId: String,
+    val exitCode: Int,
+    val badJava: Boolean,
+)
 
 private enum class AppTab(val label: String) {
     Instances("Instances"),
@@ -95,7 +113,7 @@ private enum class AppTab(val label: String) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun McwAndroidApp(dataRoot: String) {
+private fun McwAndroidApp(dataRoot: String, resumeTick: Int) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     var ready by remember { mutableStateOf(false) }
@@ -111,6 +129,7 @@ private fun McwAndroidApp(dataRoot: String) {
     var busyId by remember { mutableStateOf<String?>(null) }
     var progressMsg by remember { mutableStateOf("") }
     var progressFrac by remember { mutableFloatStateOf(0f) }
+    var crashSummary by remember { mutableStateOf<CrashSummary?>(null) }
 
     val pushStatus: (String) -> Unit = { msg ->
         status = msg
@@ -166,6 +185,7 @@ private fun McwAndroidApp(dataRoot: String) {
                             .putExtra(GameActivity.EXTRA_PLAN_JSON, plan.toString())
                             .putExtra(GameActivity.EXTRA_LOG_PATH, logPath)
                             .putExtra(GameActivity.EXTRA_DATA_ROOT, dataRoot)
+                            .putExtra(GameActivity.EXTRA_INSTANCE_ID, id)
                         if (auth != null) {
                             intent.putExtra(GameActivity.EXTRA_AUTH_JSON, auth.toString())
                         }
@@ -231,6 +251,25 @@ private fun McwAndroidApp(dataRoot: String) {
                 refreshCore()
             }
             .onFailure { pushStatus("Init failed: ${it.message}") }
+    }
+
+    LaunchedEffect(ready, resumeTick) {
+        if (!ready) return@LaunchedEffect
+        val marker = File(dataRoot, "logs/last-crash.json")
+        if (!marker.isFile) return@LaunchedEffect
+        val parsed = withContext(Dispatchers.IO) {
+            runCatching { JSONObject(marker.readText()) }.getOrNull()
+        } ?: return@LaunchedEffect
+        val instId = parsed.optString("instance_id")
+        val exitCode = parsed.optInt("exit_code", -1)
+        val badJava = if (instId.isNotBlank()) {
+            (McwNative.callAsync("read_instance_log", JSONObject().put("instance_id", instId))
+                .getOrNull() as? JSONObject)
+                ?.optBoolean("unsupported_class_version", false) == true
+        } else {
+            false
+        }
+        crashSummary = CrashSummary(instId, exitCode, badJava)
     }
 
     val activeAccountName = accounts.firstOrNull { it.optBoolean("active", false) }?.optString("username")
@@ -448,6 +487,53 @@ private fun McwAndroidApp(dataRoot: String) {
             onDismiss = { showAccountSheet = false },
             onStatus = pushStatus,
             onRefresh = { scope.launch { refreshCore() } },
+        )
+    }
+
+    crashSummary?.let { crash ->
+        val dismissCrash = {
+            File(dataRoot, "logs/last-crash.json").delete()
+            crashSummary = null
+        }
+        val instLabel = crash.instanceId.ifBlank { "Minecraft" }
+        val javaHint = if (crash.badJava) {
+            "\n\nDetected UnsupportedClassVersionError — try Re-prepare with Latest JRE (25) in Instance Settings."
+        } else {
+            ""
+        }
+        AlertDialog(
+            onDismissRequest = dismissCrash,
+            containerColor = McwSurface,
+            title = { Text("$instLabel exited unexpectedly (code ${crash.exitCode})") },
+            text = { Text("The game process stopped with exit code ${crash.exitCode}.$javaHint") },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(
+                        onClick = {
+                            if (crash.instanceId.isNotBlank()) selectedInstanceId = crash.instanceId
+                            tab = AppTab.Logs
+                            dismissCrash()
+                        },
+                    ) { Text("Open Logs") }
+                    Button(
+                        onClick = {
+                            scope.launch {
+                                val text = withContext(Dispatchers.IO) {
+                                    if (crash.instanceId.isNotBlank()) {
+                                        collectInstanceLog(dataRoot, crash.instanceId)
+                                    } else {
+                                        collectLauncherLog(context, dataRoot, systemInfo, statusHistory)
+                                    }
+                                }
+                                val lines = copyToClipboard(context, "MCW Crash Log", text)
+                                pushStatus("Copied crash log ($lines lines)")
+                                dismissCrash()
+                            }
+                        },
+                    ) { Text("Copy Log") }
+                }
+            },
+            dismissButton = { TextButton(onClick = dismissCrash) { Text("Dismiss") } },
         )
     }
 }

@@ -10,6 +10,7 @@ import com.mcw.launcher.game.TouchGameplayConfig
 import com.mcw.launcher.game.applyLiveAuthToken
 import com.mcw.launcher.game.buildJvmArgv
 import com.mcw.launcher.game.extractEnvArrays
+import com.mcw.launcher.game.mapAndroidKeyToGlfw
 import com.mcw.launcher.game.mapSurfaceToFramebuffer
 import com.mcw.launcher.game.scaledFramebufferDim
 import org.json.JSONArray
@@ -197,5 +198,18 @@ class McwJsonTest {
         val (ex, ey) = mapSurfaceToFramebuffer(2400f, 1080f, 2400, 1080, fbW, fbH)
         assertEquals(1200.0, ex, 0.01)
         assertEquals(540.0, ey, 0.01)
+    }
+
+    @Test
+    fun mapsHardwareAndroidKeysToGlfw() {
+        assertEquals(87, mapAndroidKeyToGlfw(android.view.KeyEvent.KEYCODE_W))
+        assertEquals(65, mapAndroidKeyToGlfw(android.view.KeyEvent.KEYCODE_A))
+        assertEquals(48, mapAndroidKeyToGlfw(android.view.KeyEvent.KEYCODE_0))
+        assertEquals(256, mapAndroidKeyToGlfw(android.view.KeyEvent.KEYCODE_ESCAPE))
+        assertEquals(257, mapAndroidKeyToGlfw(android.view.KeyEvent.KEYCODE_ENTER))
+        assertEquals(292, mapAndroidKeyToGlfw(android.view.KeyEvent.KEYCODE_F3))
+        assertEquals(294, mapAndroidKeyToGlfw(android.view.KeyEvent.KEYCODE_F5))
+        assertEquals(340, mapAndroidKeyToGlfw(android.view.KeyEvent.KEYCODE_SHIFT_LEFT))
+        assertNull(mapAndroidKeyToGlfw(android.view.KeyEvent.KEYCODE_VOLUME_UP))
     }
 }

@@ -26,11 +26,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -206,6 +208,7 @@ fun BedrockTouchHud(
     var sneakLocked by remember { mutableStateOf(false) }
     var showKeyboard by remember { mutableStateOf(false) }
     var editMode by remember { mutableStateOf(false) }
+    var confirmStop by remember { mutableStateOf(false) }
     var selectedGroup by remember { mutableStateOf(HudGroup.MOVE) }
     var showDebugPanel by remember { mutableStateOf(false) }
 
@@ -465,10 +468,36 @@ fun BedrockTouchHud(
             HudPill(if (showLogs) "Hide" else "Logs", onClick = onToggleLogs)
             HudPill("Copy", onClick = onCopyLog)
             Button(
-                onClick = onStopGame,
+                onClick = { confirmStop = true },
                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xB3DC2626)),
                 modifier = Modifier.height(32.dp),
             ) { Text("Stop", fontSize = 11.sp) }
+        }
+
+        if (confirmStop) {
+            AlertDialog(
+                onDismissRequest = { confirmStop = false },
+                containerColor = Color(0xFF181B21),
+                title = { Text("Force-stop Minecraft?", color = Color.White) },
+                text = {
+                    Text(
+                        "Unsaved world chunks may be lost. Use ESC → Save and Quit whenever possible.",
+                        color = Color(0xFFD1D5DB),
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                        onClick = {
+                            confirmStop = false
+                            onStopGame()
+                        },
+                    ) { Text("Force Stop") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { confirmStop = false }) { Text("Cancel") }
+                },
+            )
         }
 
         // Move pad (visible in gameplay or Edit HUD mode).

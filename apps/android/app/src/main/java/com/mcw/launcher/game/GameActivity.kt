@@ -3,12 +3,14 @@ package com.mcw.launcher.game
 import android.os.Build
 import android.os.Bundle
 import android.os.Process
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -57,6 +59,7 @@ class GameActivity : ComponentActivity() {
         const val EXTRA_AUTH_JSON = "mcw_auth_json"
         const val EXTRA_LOG_PATH = "mcw_log_path"
         const val EXTRA_DATA_ROOT = "mcw_data_root"
+        const val EXTRA_INSTANCE_ID = "mcw_instance_id"
 
         const val KEY_SPACE = 32
         const val KEY_ESC = 256
@@ -78,6 +81,11 @@ class GameActivity : ComponentActivity() {
     private var jvmStarted = false
     private var jvmExitCode: Int? = null
     private var logFile: File? = null
+    private var gameSurfaceView: SurfaceView? = null
+    private var activeFbW = 1280
+    private var activeFbH = 720
+    private var dataRootPath = ""
+    private var activeInstanceId = ""
     private val cursorGrabbedState = mutableStateOf(false)
 
     private fun hideSystemBars() {
@@ -111,6 +119,17 @@ class GameActivity : ComponentActivity() {
         val plan = applyLiveAuthToken(rawPlan, liveAuth)
         val dataRoot = intent.getStringExtra(EXTRA_DATA_ROOT)
             ?: File(filesDir, "mcw").absolutePath
+        dataRootPath = dataRoot
+        activeInstanceId = intent.getStringExtra(EXTRA_INSTANCE_ID).orEmpty()
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    McwGameHost.nativePushKey(KEY_ESC, 1)
+                    McwGameHost.nativePushKey(KEY_ESC, 0)
+                }
+            },
+        )
         val gameplayCfg = loadTouchGameplayConfig(dataRoot)
         val logPath = intent.getStringExtra(EXTRA_LOG_PATH)
             ?: File(filesDir, "android-latest.log").absolutePath
@@ -155,6 +174,7 @@ class GameActivity : ComponentActivity() {
                         modifier = Modifier.fillMaxSize(),
                         factory = { ctx ->
                             SurfaceView(ctx).apply {
+                                gameSurfaceView = this
                                 holder.addCallback(object : SurfaceHolder.Callback {
                                     private var fixedSizeApplied = false
 
@@ -173,6 +193,8 @@ class GameActivity : ComponentActivity() {
                                             fbW = rawW
                                             fbH = rawH
                                         }
+                                        activeFbW = fbW
+                                        activeFbH = fbH
                                         McwGameHost.nativeSetSurface(holder.surface, fbW, fbH)
                                         startJvmOnce(plan, logPath)
                                     }
@@ -181,6 +203,8 @@ class GameActivity : ComponentActivity() {
                                         val sf = holder.surfaceFrame
                                         fbW = (if (sf.width() > 0) sf.width() else width).coerceAtLeast(1)
                                         fbH = (if (sf.height() > 0) sf.height() else height).coerceAtLeast(1)
+                                        activeFbW = fbW
+                                        activeFbH = fbH
                                         McwGameHost.nativeSetSurface(holder.surface, fbW, fbH)
                                     }
 
@@ -265,11 +289,25 @@ class GameActivity : ComponentActivity() {
         val (envKeys, envVals) = extractEnvArrays(plan)
         val argv = buildJvmArgv(plan, applicationInfo.nativeLibraryDir)
         Thread({
-            jvmExitCode = if (libjli.isBlank() || !File(libjli).isFile) {
+            val code = if (libjli.isBlank() || !File(libjli).isFile) {
                 logFile?.appendText("Missing or invalid libjli_path ('$libjli') in AndroidLaunchPlan. Install an Android JRE in Runtime tab, then re-run Download.\n")
                 -11
             } else {
                 McwGameHost.nativeLaunchJvm(libjli, workDir, logPath, envKeys, envVals, argv)
+            }
+            jvmExitCode = code
+            if (code != 0 && dataRootPath.isNotBlank()) {
+                runCatching {
+                    val marker = File(dataRootPath, "logs/last-crash.json")
+                    marker.parentFile?.mkdirs()
+                    marker.writeText(
+                        JSONObject()
+                            .put("instance_id", activeInstanceId)
+                            .put("exit_code", code)
+                            .put("timestamp", System.currentTimeMillis())
+                            .toString(),
+                    )
+                }
             }
         }, "mcw-jvm").apply {
             isDaemon = true
@@ -278,12 +316,25 @@ class GameActivity : ComponentActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        when (event.keyCode) {
+            KeyEvent.KEYCODE_BACK,
+            KeyEvent.KEYCODE_VOLUME_UP,
+            KeyEvent.KEYCODE_VOLUME_DOWN,
+            KeyEvent.KEYCODE_VOLUME_MUTE,
+            -> return super.dispatchKeyEvent(event)
+        }
         val action = when (event.action) {
             KeyEvent.ACTION_DOWN -> 1
             KeyEvent.ACTION_UP -> 0
             else -> return super.dispatchKeyEvent(event)
         }
-        McwGameHost.nativePushKey(event.keyCode, action)
+        mapAndroidKeyToGlfw(event.keyCode)?.let { glfwKey ->
+            McwGameHost.nativePushKey(glfwKey, action)
+        }
+        if (event.action == KeyEvent.ACTION_DOWN && !event.isCtrlPressed && !event.isAltPressed) {
+            val ch = event.unicodeChar
+            if (ch != 0) McwGameHost.nativePushChar(ch)
+        }
         return super.dispatchKeyEvent(event)
     }
 
@@ -295,6 +346,19 @@ class GameActivity : ComponentActivity() {
             )
             return true
         }
+        if (event.isFromSource(InputDevice.SOURCE_MOUSE) && event.action == MotionEvent.ACTION_HOVER_MOVE) {
+            val sv = gameSurfaceView
+            val (fx, fy) = mapSurfaceToFramebuffer(
+                event.x,
+                event.y,
+                sv?.width ?: activeFbW,
+                sv?.height ?: activeFbH,
+                activeFbW,
+                activeFbH,
+            )
+            McwGameHost.nativePushCursorPos(fx, fy)
+            return true
+        }
         return super.dispatchGenericMotionEvent(event)
     }
 
@@ -304,4 +368,38 @@ class GameActivity : ComponentActivity() {
         McwGameHost.nativeSetSurface(null, 0, 0)
         super.onDestroy()
     }
+}
+
+fun mapAndroidKeyToGlfw(keyCode: Int): Int? = when (keyCode) {
+    in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> 65 + (keyCode - KeyEvent.KEYCODE_A)
+    in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> 48 + (keyCode - KeyEvent.KEYCODE_0)
+    in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12 -> 290 + (keyCode - KeyEvent.KEYCODE_F1)
+    KeyEvent.KEYCODE_SPACE -> 32
+    KeyEvent.KEYCODE_ESCAPE -> 256
+    KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> 257
+    KeyEvent.KEYCODE_TAB -> 258
+    KeyEvent.KEYCODE_DEL -> 259
+    KeyEvent.KEYCODE_FORWARD_DEL -> 261
+    KeyEvent.KEYCODE_DPAD_RIGHT -> 262
+    KeyEvent.KEYCODE_DPAD_LEFT -> 263
+    KeyEvent.KEYCODE_DPAD_DOWN -> 264
+    KeyEvent.KEYCODE_DPAD_UP -> 265
+    KeyEvent.KEYCODE_SHIFT_LEFT -> 340
+    KeyEvent.KEYCODE_CTRL_LEFT -> 341
+    KeyEvent.KEYCODE_ALT_LEFT -> 342
+    KeyEvent.KEYCODE_SHIFT_RIGHT -> 344
+    KeyEvent.KEYCODE_CTRL_RIGHT -> 345
+    KeyEvent.KEYCODE_ALT_RIGHT -> 346
+    KeyEvent.KEYCODE_GRAVE -> 96
+    KeyEvent.KEYCODE_MINUS -> 45
+    KeyEvent.KEYCODE_EQUALS -> 61
+    KeyEvent.KEYCODE_LEFT_BRACKET -> 91
+    KeyEvent.KEYCODE_RIGHT_BRACKET -> 93
+    KeyEvent.KEYCODE_BACKSLASH -> 92
+    KeyEvent.KEYCODE_SEMICOLON -> 59
+    KeyEvent.KEYCODE_APOSTROPHE -> 39
+    KeyEvent.KEYCODE_COMMA -> 44
+    KeyEvent.KEYCODE_PERIOD -> 46
+    KeyEvent.KEYCODE_SLASH -> 47
+    else -> null
 }
