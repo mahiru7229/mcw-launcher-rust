@@ -1,5 +1,7 @@
 package com.mcw.launcher.ui
 
+import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -199,15 +201,11 @@ internal fun InstanceDetailScreen(
                 loader = loader,
                 onStatus = onStatus,
             )
-            DetailSubTab.Packs -> McwCard {
-                Text("Resource Packs & Shaders", fontWeight = FontWeight.SemiBold)
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    "Pack browser arrives in the next Beta step.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = McwTextMuted,
-                )
-            }
+            DetailSubTab.Packs -> InstancePacksPane(
+                instanceId = id,
+                gameVersion = version,
+                onStatus = onStatus,
+            )
             DetailSubTab.Settings -> InstanceSettingsPane(
                 instanceId = id,
                 instanceName = name,
@@ -537,8 +535,10 @@ private fun InstanceModsPane(
     val context = LocalContext.current
     var mods by remember(instanceId) { mutableStateOf(emptyList<JSONObject>()) }
     var browsing by remember(instanceId) { mutableStateOf(false) }
+    var provider by remember { mutableStateOf("modrinth") }
     var query by remember { mutableStateOf("") }
     var hits by remember { mutableStateOf(emptyList<JSONObject>()) }
+    var manualUrl by remember { mutableStateOf<Pair<String, String>?>(null) }
 
     suspend fun reloadMods() {
         McwNative.callAsync("list_mods", JSONObject().put("instance_id", instanceId)).onSuccess { data ->
@@ -589,7 +589,7 @@ private fun InstanceModsPane(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                if (browsing) "Browse Modrinth" else "Installed (${mods.size})",
+                if (browsing) "Browse Mods" else "Installed (${mods.size})",
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
             )
@@ -610,6 +610,18 @@ private fun InstanceModsPane(
         }
 
         if (browsing) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf("modrinth" to "Modrinth", "curseforge" to "CurseForge").forEach { (pKey, label) ->
+                    FilterChip(
+                        selected = provider == pKey,
+                        onClick = {
+                            provider = pKey
+                            hits = emptyList()
+                        },
+                        label = { Text(label) },
+                    )
+                }
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -626,13 +638,15 @@ private fun InstanceModsPane(
                     onClick = {
                         scope.launch {
                             val payload = JSONObject()
+                                .put("provider", provider)
+                                .put("kind", "mod")
                                 .put("query", query)
                                 .put("game_version", gameVersion)
                                 .put("loader", loader)
                                 .put("limit", 15)
-                            McwNative.callAsync("search_modrinth", payload)
+                            McwNative.callAsync("search_content", payload)
                                 .onSuccess { data ->
-                                    hits = (data as? JSONObject)?.optJSONArray("hits")?.toObjectList().orEmpty()
+                                    hits = (data as? JSONArray)?.toObjectList().orEmpty()
                                 }
                                 .onFailure { onStatus(it.message ?: "Search failed") }
                         }
@@ -641,7 +655,7 @@ private fun InstanceModsPane(
                 ) { Text("Search") }
             }
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(hits, key = { "hit_${it.optString("project_id")}" }) { hit ->
+                items(hits, key = { "hit_${it.optString("provider")}_${it.optString("id")}" }) { hit ->
                     McwCard {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -660,14 +674,23 @@ private fun InstanceModsPane(
                             }
                             Button(
                                 onClick = {
-                                    val pid = hit.optString("project_id")
                                     scope.launch {
                                         McwNative.callAsync(
-                                            "install_modrinth",
-                                            JSONObject().put("instance_id", instanceId).put("project_id", pid),
-                                        ).onSuccess {
-                                            onStatus("Installed ${hit.optString("title")}")
-                                            reloadMods()
+                                            "install_content",
+                                            JSONObject()
+                                                .put("instance_id", instanceId)
+                                                .put("provider", hit.optString("provider", provider))
+                                                .put("kind", "mod")
+                                                .put("project_id", hit.optString("id"))
+                                                .put("slug", hit.optString("slug")),
+                                        ).onSuccess { data ->
+                                            val obj = data as? JSONObject
+                                            if (obj?.optBoolean("manual_download", false) == true) {
+                                                manualUrl = obj.optString("file_name") to obj.optString("website_url")
+                                            } else {
+                                                onStatus("Installed ${hit.optString("title")}")
+                                                reloadMods()
+                                            }
                                         }.onFailure { onStatus(it.message ?: "Install failed") }
                                     }
                                 },
@@ -725,4 +748,245 @@ private fun InstanceModsPane(
             }
         }
     }
+
+    manualUrl?.let { (fname, url) ->
+        ManualDownloadDialog(
+            fileName = fname,
+            websiteUrl = url,
+            hint = "Download the file in your browser, then return and tap \"Import .jar\".",
+            onDismiss = { manualUrl = null },
+        )
+    }
+}
+
+@Composable
+private fun InstancePacksPane(
+    instanceId: String,
+    gameVersion: String,
+    onStatus: (String) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var kind by remember(instanceId) { mutableStateOf("resourcepack") }
+    var provider by remember { mutableStateOf("modrinth") }
+    var browsing by remember(instanceId) { mutableStateOf(false) }
+    var query by remember { mutableStateOf("") }
+    var installed by remember(instanceId, kind) { mutableStateOf(emptyList<JSONObject>()) }
+    var hits by remember { mutableStateOf(emptyList<JSONObject>()) }
+    var manualUrl by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+    suspend fun reloadPacks() {
+        McwNative.callAsync(
+            "list_content_packs",
+            JSONObject().put("instance_id", instanceId).put("kind", kind),
+        ).onSuccess { data ->
+            installed = (data as? JSONArray)?.toObjectList().orEmpty()
+        }
+    }
+
+    LaunchedEffect(instanceId, kind) { reloadPacks() }
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf("resourcepack" to "Resource Packs", "shader" to "Shaders").forEach { (k, label) ->
+                    FilterChip(
+                        selected = kind == k,
+                        onClick = {
+                            kind = k
+                            hits = emptyList()
+                        },
+                        label = { Text(label) },
+                    )
+                }
+            }
+            OutlinedButton(
+                onClick = { browsing = !browsing },
+                modifier = Modifier.height(40.dp),
+            ) {
+                Text(if (browsing) "← Installed" else "+ Add Pack")
+            }
+        }
+
+        if (browsing) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf("modrinth" to "Modrinth", "curseforge" to "CurseForge").forEach { (pKey, label) ->
+                    FilterChip(
+                        selected = provider == pKey,
+                        onClick = {
+                            provider = pKey
+                            hits = emptyList()
+                        },
+                        label = { Text(label) },
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    label = { Text("Search ${if (kind == "shader") "shaders" else "resource packs"}...") },
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                )
+                Button(
+                    onClick = {
+                        scope.launch {
+                            McwNative.callAsync(
+                                "search_content",
+                                JSONObject()
+                                    .put("provider", provider)
+                                    .put("kind", kind)
+                                    .put("query", query)
+                                    .put("game_version", gameVersion)
+                                    .put("limit", 15),
+                            ).onSuccess { data ->
+                                hits = (data as? JSONArray)?.toObjectList().orEmpty()
+                            }.onFailure { onStatus(it.message ?: "Search failed") }
+                        }
+                    },
+                    modifier = Modifier.height(48.dp),
+                ) { Text("Search") }
+            }
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(hits, key = { "pack_${it.optString("provider")}_${it.optString("id")}" }) { hit ->
+                    McwCard {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                Text(hit.optString("title"), fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    hit.optString("description"),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = McwTextMuted,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Button(
+                                onClick = {
+                                    scope.launch {
+                                        McwNative.callAsync(
+                                            "install_content",
+                                            JSONObject()
+                                                .put("instance_id", instanceId)
+                                                .put("provider", hit.optString("provider", provider))
+                                                .put("kind", kind)
+                                                .put("project_id", hit.optString("id"))
+                                                .put("slug", hit.optString("slug")),
+                                        ).onSuccess { data ->
+                                            val obj = data as? JSONObject
+                                            if (obj?.optBoolean("manual_download", false) == true) {
+                                                manualUrl = obj.optString("file_name") to obj.optString("website_url")
+                                            } else {
+                                                onStatus("Installed ${hit.optString("title")}")
+                                                reloadPacks()
+                                            }
+                                        }.onFailure { onStatus(it.message ?: "Install failed") }
+                                    }
+                                },
+                                modifier = Modifier.height(44.dp),
+                            ) { Text("Install") }
+                        }
+                    }
+                }
+            }
+        } else {
+            if (installed.isEmpty()) {
+                McwCard {
+                    Text(
+                        "No ${if (kind == "shader") "shader packs" else "resource packs"} installed yet.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = McwTextMuted,
+                    )
+                }
+            } else {
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(installed, key = { "inst_pack_${it.optString("file_name")}" }) { item ->
+                        val fname = item.optString("file_name")
+                        val sizeText = formatBytes(item.optLong("size_bytes", 0L))
+                        McwCard {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                    Text(fname, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (sizeText.isNotBlank()) {
+                                        Text(sizeText, style = MaterialTheme.typography.bodySmall, color = McwTextMuted)
+                                    }
+                                }
+                                TextButton(
+                                    onClick = {
+                                        scope.launch {
+                                            McwNative.callAsync(
+                                                "delete_content_pack",
+                                                JSONObject()
+                                                    .put("instance_id", instanceId)
+                                                    .put("kind", kind)
+                                                    .put("file_name", fname),
+                                            ).onSuccess { reloadPacks() }
+                                                .onFailure { onStatus(it.message ?: "Delete failed") }
+                                        }
+                                    },
+                                ) { Text("Del", color = McwDanger) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    manualUrl?.let { (fname, url) ->
+        ManualDownloadDialog(
+            fileName = fname,
+            websiteUrl = url,
+            hint = "This CurseForge project disables third-party downloads. Open it in your browser to download manually.",
+            onDismiss = { manualUrl = null },
+        )
+    }
+}
+
+@Composable
+private fun ManualDownloadDialog(
+    fileName: String,
+    websiteUrl: String,
+    hint: String,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = McwSurface,
+        title = { Text("Manual Download Required") },
+        text = {
+            Text(
+                "$fileName\n\n$hint\n\n$websiteUrl",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    runCatching {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(websiteUrl)))
+                    }
+                    onDismiss()
+                },
+            ) { Text("Open in Browser") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Close") } },
+    )
 }

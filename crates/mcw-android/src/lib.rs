@@ -20,7 +20,7 @@ use mcw_providers::{
     load_curseforge_api_key, load_custom_curseforge_api_key, save_custom_curseforge_api_key,
     ApiCache, CurseForgeClient, CurseForgePackRegistry, CurseForgeSearchParams, ModpackExportMode,
     ModpackExportOptions, ModpackInstallReport, ModpackInstaller, ModpackProgressCallback,
-    ModrinthClient, ModrinthSearchParams,
+    ModrinthClient, ModrinthSearchParams, ProviderError,
 };
 use mcw_runtime::{
     detect_available_memory_mb, detect_mods_required_java, detect_total_memory_mb, JavaMajorPolicy,
@@ -70,6 +70,43 @@ fn opt_str(v: &Value, key: &str) -> Option<String> {
 fn opt_loader(v: &Value) -> Option<String> {
     opt_str(v, "loader")
         .filter(|s| !s.eq_ignore_ascii_case("all") && !s.eq_ignore_ascii_case("vanilla"))
+}
+
+fn validate_content_kind(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "mod" => Ok("mod"),
+        "resourcepack" => Ok("resourcepack"),
+        "shader" => Ok("shader"),
+        other => Err(format!("Unsupported content kind '{other}'")),
+    }
+}
+
+fn validate_pack_subdir(raw: &str) -> Result<(&'static str, &'static str), String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "resourcepack" => Ok(("resourcepack", "resourcepacks")),
+        "shader" => Ok(("shader", "shaderpacks")),
+        other => Err(format!("Unsupported pack kind '{other}'")),
+    }
+}
+
+fn validate_provider_name(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "modrinth" => Ok("modrinth"),
+        "curseforge" => Ok("curseforge"),
+        other => Err(format!("Unsupported content provider '{other}'")),
+    }
+}
+
+fn validate_bare_filename(raw: &str) -> Result<&str, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return Err(format!("Invalid file name '{trimmed}'"));
+    }
+    Ok(trimmed)
 }
 
 fn normalize_channel(raw: &str) -> &'static str {
@@ -901,6 +938,297 @@ impl McwAndroidCore {
                     })
                     .collect();
                 Ok(json!({ "installed": names }))
+            }
+            "search_content" => {
+                let provider = validate_provider_name(req_str(&payload, "provider")?)?;
+                let kind = validate_content_kind(req_str(&payload, "kind")?)?;
+                let query = payload
+                    .get("query")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let game_version = opt_str(&payload, "game_version");
+                let loader = if kind == "mod" {
+                    opt_loader(&payload)
+                } else {
+                    None
+                };
+                let limit = payload
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(20)
+                    .min(50) as u32;
+                match provider {
+                    "modrinth" => {
+                        let cache =
+                            ApiCache::shared(&self.paths.cache_root.join("modrinth.sqlite")).ok();
+                        let res = self.rt.block_on(async {
+                            ModrinthClient::new(cache)
+                                .map_err(|e| e.to_string())?
+                                .search(&ModrinthSearchParams {
+                                    query,
+                                    project_type: kind.to_string(),
+                                    loader,
+                                    game_version,
+                                    limit,
+                                    ..Default::default()
+                                })
+                                .await
+                                .map_err(|e| e.to_string())
+                        })?;
+                        let items: Vec<Value> = res
+                            .hits
+                            .into_iter()
+                            .map(|hit| {
+                                let mr_path = match kind {
+                                    "resourcepack" => "resourcepack",
+                                    "shader" => "shader",
+                                    _ => "mod",
+                                };
+                                json!({
+                                    "provider": "modrinth",
+                                    "kind": kind,
+                                    "id": hit.project_id,
+                                    "slug": hit.slug,
+                                    "title": hit.title,
+                                    "description": hit.description,
+                                    "author": hit.author,
+                                    "downloads": hit.downloads,
+                                    "website_url": format!("https://modrinth.com/{mr_path}/{}", hit.slug),
+                                })
+                            })
+                            .collect();
+                        Ok(Value::Array(items))
+                    }
+                    _ => {
+                        let cache =
+                            ApiCache::shared(&self.paths.cache_root.join("curseforge.sqlite")).ok();
+                        let res = self.rt.block_on(async {
+                            CurseForgeClient::from_root(&self.paths.project_root, cache)
+                                .map_err(|e| e.to_string())?
+                                .search(&CurseForgeSearchParams {
+                                    query,
+                                    kind: kind.to_string(),
+                                    loader,
+                                    game_version,
+                                    page_size: limit,
+                                    ..Default::default()
+                                })
+                                .await
+                                .map_err(|e| e.to_string())
+                        })?;
+                        let cf_seg = match kind {
+                            "resourcepack" => "texture-packs",
+                            "shader" => "shaders",
+                            _ => "mc-mods",
+                        };
+                        let items: Vec<Value> = res
+                            .data
+                            .into_iter()
+                            .map(|m| {
+                                let author = m.primary_author();
+                                let website_url = m
+                                    .links
+                                    .as_ref()
+                                    .and_then(|l| l.website_url.clone())
+                                    .unwrap_or_else(|| {
+                                        format!(
+                                            "https://www.curseforge.com/minecraft/{cf_seg}/{}",
+                                            m.slug
+                                        )
+                                    });
+                                json!({
+                                    "provider": "curseforge",
+                                    "kind": kind,
+                                    "id": m.id.to_string(),
+                                    "slug": m.slug,
+                                    "title": m.name,
+                                    "description": m.summary,
+                                    "author": author,
+                                    "downloads": m.download_count,
+                                    "website_url": website_url,
+                                })
+                            })
+                            .collect();
+                        Ok(Value::Array(items))
+                    }
+                }
+            }
+            "install_content" => {
+                let id = req_str(&payload, "instance_id")?;
+                let provider = validate_provider_name(req_str(&payload, "provider")?)?;
+                let kind = validate_content_kind(req_str(&payload, "kind")?)?;
+                let project_id = req_str(&payload, "project_id")?;
+                let slug = opt_str(&payload, "slug");
+                let (inst, _) = InstanceStore::new(&self.paths)
+                    .get_instance(id)
+                    .map_err(|e| e.to_string())?;
+                let mc_dir = self.paths.minecraft_dir(id);
+                let target_dir = match kind {
+                    "resourcepack" => mc_dir.join("resourcepacks"),
+                    "shader" => mc_dir.join("shaderpacks"),
+                    _ => mc_dir.join("mods"),
+                };
+                fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
+
+                match provider {
+                    "modrinth" => {
+                        let cache =
+                            ApiCache::shared(&self.paths.cache_root.join("modrinth.sqlite")).ok();
+                        let names = self.rt.block_on(async {
+                            let mr = ModrinthClient::new(cache).map_err(|e| e.to_string())?;
+                            if kind == "mod" {
+                                let files = mr
+                                    .install_with_dependencies(
+                                        project_id,
+                                        &inst.version_id,
+                                        &inst.mod_loader.name,
+                                        &target_dir,
+                                        &self.client,
+                                    )
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                Ok::<Vec<String>, String>(
+                                    files
+                                        .into_iter()
+                                        .map(|f| {
+                                            f.file_path
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or_default()
+                                                .to_string()
+                                        })
+                                        .collect(),
+                                )
+                            } else {
+                                let dest = mr
+                                    .install_content_pack(
+                                        project_id,
+                                        &inst.version_id,
+                                        &target_dir,
+                                        &self.client,
+                                    )
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                Ok(vec![dest
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or_default()
+                                    .to_string()])
+                            }
+                        })?;
+                        let disabled = if kind == "mod" {
+                            runtime::disable_android_incompatible_mods(&target_dir)
+                        } else {
+                            Vec::new()
+                        };
+                        Ok(json!({
+                            "manual_download": false,
+                            "installed": names,
+                            "disabled_incompatible_mods": disabled,
+                        }))
+                    }
+                    _ => {
+                        let mod_id: u64 = project_id
+                            .parse()
+                            .map_err(|_| format!("Invalid CurseForge mod_id '{project_id}'"))?;
+                        let cache =
+                            ApiCache::shared(&self.paths.cache_root.join("curseforge.sqlite")).ok();
+                        let res = self.rt.block_on(async {
+                            let cf = CurseForgeClient::from_root(&self.paths.project_root, cache)?;
+                            if kind == "mod" {
+                                cf.install_mod(
+                                    mod_id,
+                                    slug.as_deref(),
+                                    &inst.version_id,
+                                    &inst.mod_loader.name,
+                                    &target_dir,
+                                    &self.client,
+                                )
+                                .await
+                            } else {
+                                cf.install_content_pack(
+                                    mod_id,
+                                    slug.as_deref(),
+                                    &inst.version_id,
+                                    &target_dir,
+                                    &self.client,
+                                )
+                                .await
+                            }
+                        });
+                        match res {
+                            Ok(dest) => {
+                                let disabled = if kind == "mod" {
+                                    runtime::disable_android_incompatible_mods(&target_dir)
+                                } else {
+                                    Vec::new()
+                                };
+                                Ok(json!({
+                                    "manual_download": false,
+                                    "installed": [dest.file_name().and_then(|n| n.to_str()).unwrap_or_default()],
+                                    "disabled_incompatible_mods": disabled,
+                                }))
+                            }
+                            Err(ProviderError::ManualDownloadRequired {
+                                mod_id,
+                                file_id,
+                                file_name,
+                                website_url,
+                            }) => Ok(json!({
+                                "manual_download": true,
+                                "mod_id": mod_id,
+                                "file_id": file_id,
+                                "file_name": file_name,
+                                "website_url": website_url,
+                            })),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    }
+                }
+            }
+            "list_content_packs" => {
+                let id = req_str(&payload, "instance_id")?;
+                let (_kind, subdir) = validate_pack_subdir(req_str(&payload, "kind")?)?;
+                let dir = self.paths.minecraft_dir(id).join(subdir);
+                if !dir.is_dir() {
+                    return Ok(Value::Array(Vec::new()));
+                }
+                let mut entries: Vec<(String, Value)> = fs::read_dir(&dir)
+                    .map_err(|e| e.to_string())?
+                    .filter_map(|e| e.ok())
+                    .filter_map(|entry| {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if name.starts_with('.') {
+                            return None;
+                        }
+                        let meta = entry.metadata().ok()?;
+                        Some((
+                            name.to_ascii_lowercase(),
+                            json!({
+                                "file_name": name,
+                                "size_bytes": if meta.is_file() { meta.len() } else { 0 },
+                                "is_dir": meta.is_dir(),
+                            }),
+                        ))
+                    })
+                    .collect();
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                Ok(Value::Array(entries.into_iter().map(|(_, v)| v).collect()))
+            }
+            "delete_content_pack" => {
+                let id = req_str(&payload, "instance_id")?;
+                let (_kind, subdir) = validate_pack_subdir(req_str(&payload, "kind")?)?;
+                let file_name = validate_bare_filename(req_str(&payload, "file_name")?)?;
+                let target = self.paths.minecraft_dir(id).join(subdir).join(file_name);
+                if target.is_file() {
+                    fs::remove_file(&target).map_err(|e| e.to_string())?;
+                } else if target.is_dir() {
+                    fs::remove_dir_all(&target).map_err(|e| e.to_string())?;
+                } else {
+                    return Err(format!("Pack '{file_name}' not found"));
+                }
+                Ok(json!({ "deleted": file_name }))
             }
             "set_native_lib_dir" => {
                 let path = req_str(&payload, "path")?;
@@ -2252,5 +2580,75 @@ mod tests {
         let restored_mc = core.paths.minecraft_dir("RestoredWorld");
         assert!(restored_mc.join("mods/manual-mod.jar").is_file());
         assert!(restored_mc.join("saves/World1/level.dat").is_file());
+    }
+
+    #[test]
+    fn validates_content_kind_provider_and_lists_deletes_packs() {
+        let dir = tempdir().unwrap();
+        let core = McwAndroidCore::new(dir.path().to_path_buf()).unwrap();
+        core.dispatch(
+            "create_instance",
+            r#"{"name":"PacksTest","version_id":"1.21.4","loader":"fabric"}"#,
+        );
+
+        let bad_kind = parse(&core.dispatch(
+            "search_content",
+            r#"{"provider":"modrinth","kind":"plugin","query":"abc"}"#,
+        ));
+        assert_eq!(bad_kind["ok"], false);
+        assert!(bad_kind["error"]
+            .as_str()
+            .unwrap()
+            .contains("Unsupported content kind"));
+
+        let bad_provider = parse(&core.dispatch(
+            "search_content",
+            r#"{"provider":"ftb","kind":"mod","query":"abc"}"#,
+        ));
+        assert_eq!(bad_provider["ok"], false);
+        assert!(bad_provider["error"]
+            .as_str()
+            .unwrap()
+            .contains("Unsupported content provider"));
+
+        let mc = core.paths.minecraft_dir("PacksTest");
+        fs::create_dir_all(mc.join("resourcepacks")).unwrap();
+        fs::create_dir_all(mc.join("shaderpacks")).unwrap();
+        fs::write(mc.join("resourcepacks/pack.zip"), b"rp").unwrap();
+        fs::write(mc.join("shaderpacks/shader.zip"), b"sh").unwrap();
+
+        let rp_list = parse(&core.dispatch(
+            "list_content_packs",
+            r#"{"instance_id":"PacksTest","kind":"resourcepack"}"#,
+        ));
+        assert_eq!(rp_list["ok"], true);
+        assert_eq!(rp_list["data"][0]["file_name"], "pack.zip");
+
+        let sh_list = parse(&core.dispatch(
+            "list_content_packs",
+            r#"{"instance_id":"PacksTest","kind":"shader"}"#,
+        ));
+        assert_eq!(sh_list["ok"], true);
+        assert_eq!(sh_list["data"][0]["file_name"], "shader.zip");
+
+        let traversal = parse(&core.dispatch(
+            "delete_content_pack",
+            r#"{"instance_id":"PacksTest","kind":"resourcepack","file_name":"../evil.zip"}"#,
+        ));
+        assert_eq!(traversal["ok"], false);
+
+        let del_rp = parse(&core.dispatch(
+            "delete_content_pack",
+            r#"{"instance_id":"PacksTest","kind":"resourcepack","file_name":"pack.zip"}"#,
+        ));
+        assert_eq!(del_rp["ok"], true);
+        assert!(!mc.join("resourcepacks/pack.zip").exists());
+
+        let del_sh = parse(&core.dispatch(
+            "delete_content_pack",
+            r#"{"instance_id":"PacksTest","kind":"shader","file_name":"shader.zip"}"#,
+        ));
+        assert_eq!(del_sh["ok"], true);
+        assert!(!mc.join("shaderpacks/shader.zip").exists());
     }
 }
