@@ -6,10 +6,12 @@ import com.mcw.launcher.game.DebugOverlayConfig
 import com.mcw.launcher.game.HudControlPos
 import com.mcw.launcher.game.HudLayoutConfig
 import com.mcw.launcher.game.MCW_RUNTIME_ACCESS_TOKEN_PLACEHOLDER
+import com.mcw.launcher.game.TouchGameplayConfig
 import com.mcw.launcher.game.applyLiveAuthToken
 import com.mcw.launcher.game.buildJvmArgv
 import com.mcw.launcher.game.extractEnvArrays
 import com.mcw.launcher.game.mapSurfaceToFramebuffer
+import com.mcw.launcher.game.scaledFramebufferDim
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
@@ -168,5 +170,32 @@ class McwJsonTest {
         )
         val parsedDbg = DebugOverlayConfig.fromJson(dbg.toJson())
         assertEquals(dbg, parsedDbg)
+    }
+
+    @Test
+    fun clampsGameplayConfigAndMapsTouchAtScaledResolution() {
+        val clamped = TouchGameplayConfig.fromJson(
+            JSONObject("""{"render_scale":0.1,"look_sensitivity":9.0}"""),
+        )
+        assertEquals(0.5f, clamped.renderScale, 0.001f)
+        assertEquals(3.0f, clamped.lookSensitivity, 0.001f)
+
+        val valid = TouchGameplayConfig(renderScale = 0.65f, lookSensitivity = 1.8f)
+        val roundtrip = TouchGameplayConfig.fromJson(valid.toJson())
+        assertEquals(0.65f, roundtrip.renderScale, 0.001f)
+        assertEquals(1.8f, roundtrip.lookSensitivity, 0.001f)
+
+        val fbW = scaledFramebufferDim(2400, 0.5f)
+        val fbH = scaledFramebufferDim(1080, 0.5f)
+        assertEquals(1200, fbW)
+        assertEquals(540, fbH)
+
+        val (cx, cy) = mapSurfaceToFramebuffer(1200f, 540f, 2400, 1080, fbW, fbH)
+        assertEquals(600.0, cx, 0.01)
+        assertEquals(270.0, cy, 0.01)
+
+        val (ex, ey) = mapSurfaceToFramebuffer(2400f, 1080f, 2400, 1080, fbW, fbH)
+        assertEquals(1200.0, ex, 0.01)
+        assertEquals(540.0, ey, 0.01)
     }
 }

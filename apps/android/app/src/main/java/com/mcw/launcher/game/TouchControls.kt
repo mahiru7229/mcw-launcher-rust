@@ -211,6 +211,7 @@ fun BedrockTouchHud(
 
     var hudLayout by remember(dataRoot) { mutableStateOf(loadHudLayout(dataRoot)) }
     var debugConfig by remember(dataRoot) { mutableStateOf(loadDebugConfig(dataRoot)) }
+    val gameplayConfig = remember(dataRoot) { loadTouchGameplayConfig(dataRoot) }
 
     var viewSize by remember { mutableStateOf(IntSize(1280, 720)) }
     var cursorX by remember { mutableDoubleStateOf(640.0) }
@@ -289,8 +290,9 @@ fun BedrockTouchHud(
                                     lastPos = change.position
                                     if (hypot(dx, dy) > 2f) {
                                         moved = true
-                                        cursorX += dx * 1.4
-                                        cursorY += dy * 1.4
+                                        val sens = gameplayConfig.lookSensitivity.toDouble()
+                                        cursorX += dx * sens
+                                        cursorY += dy * sens
                                         McwGameHost.nativePushCursorPos(cursorX, cursorY)
                                     }
                                 }

@@ -15,6 +15,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -30,8 +31,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.mcw.launcher.core.McwNative
 import com.mcw.launcher.game.DebugOverlayConfig
+import com.mcw.launcher.game.TouchGameplayConfig
 import com.mcw.launcher.game.loadDebugConfig
+import com.mcw.launcher.game.loadTouchGameplayConfig
 import com.mcw.launcher.game.saveDebugConfig
+import com.mcw.launcher.game.saveTouchGameplayConfig
 import com.mcw.launcher.ui.theme.McwCard
 import com.mcw.launcher.ui.theme.McwJetBrainsMono
 import com.mcw.launcher.ui.theme.McwTextMuted
@@ -356,6 +360,45 @@ internal fun RuntimeScreen(
                         modifier = Modifier.height(44.dp),
                     ) { Text("Clear") }
                 }
+            }
+        }
+        item {
+            var gp by remember(dataRoot) { mutableStateOf(loadTouchGameplayConfig(dataRoot)) }
+            fun updateGp(next: TouchGameplayConfig) {
+                val c = next.clamped()
+                gp = c
+                saveTouchGameplayConfig(dataRoot, c)
+            }
+            McwCard {
+                Text("Gameplay & Display", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Render Scale (${(gp.renderScale * 100).toInt()}%)",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = McwTextMuted,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf(0.5f to "50%", 0.65f to "65%", 0.75f to "75%", 0.85f to "85%", 1.0f to "100%").forEach { (scale, label) ->
+                        FilterChip(
+                            selected = kotlin.math.abs(gp.renderScale - scale) < 0.02f,
+                            onClick = { updateGp(gp.copy(renderScale = scale)) },
+                            label = { Text(label) },
+                        )
+                    }
+                }
+                Text(
+                    "Look Sensitivity (${"%.1f".format(gp.lookSensitivity)}×)",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = McwTextMuted,
+                )
+                Slider(
+                    value = gp.lookSensitivity,
+                    onValueChange = { updateGp(gp.copy(lookSensitivity = it)) },
+                    valueRange = 0.3f..3.0f,
+                )
             }
         }
         item {

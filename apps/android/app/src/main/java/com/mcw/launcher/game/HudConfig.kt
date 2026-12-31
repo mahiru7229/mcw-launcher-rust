@@ -94,8 +94,39 @@ data class DebugOverlayConfig(
     }
 }
 
+data class TouchGameplayConfig(
+    val renderScale: Float = 1.0f,
+    val lookSensitivity: Float = 1.4f,
+) {
+    fun clamped(): TouchGameplayConfig = TouchGameplayConfig(
+        renderScale = renderScale.coerceIn(0.5f, 1.0f),
+        lookSensitivity = lookSensitivity.coerceIn(0.3f, 3.0f),
+    )
+
+    fun toJson(): JSONObject = JSONObject()
+        .put("render_scale", renderScale.toDouble())
+        .put("look_sensitivity", lookSensitivity.toDouble())
+
+    companion object {
+        fun fromJson(obj: JSONObject?): TouchGameplayConfig {
+            if (obj == null) return TouchGameplayConfig()
+            return TouchGameplayConfig(
+                renderScale = obj.optDouble("render_scale", 1.0).toFloat(),
+                lookSensitivity = obj.optDouble("look_sensitivity", 1.4).toFloat(),
+            ).clamped()
+        }
+    }
+}
+
+fun scaledFramebufferDim(raw: Int, scale: Float): Int {
+    val clampedScale = scale.coerceIn(0.5f, 1.0f)
+    val scaled = (raw * clampedScale).toInt().coerceAtLeast(320.coerceAtMost(raw.coerceAtLeast(1)))
+    return if (scaled > 2 && scaled % 2 == 1) scaled - 1 else scaled
+}
+
 private fun hudLayoutFile(dataRoot: String) = File(dataRoot, "config/android-hud-layout.json")
 private fun debugConfigFile(dataRoot: String) = File(dataRoot, "config/android-debug-settings.json")
+private fun gameplayConfigFile(dataRoot: String) = File(dataRoot, "config/android-gameplay-settings.json")
 
 fun loadHudLayout(dataRoot: String): HudLayoutConfig = runCatching {
     val f = hudLayoutFile(dataRoot)
@@ -120,5 +151,18 @@ fun saveDebugConfig(dataRoot: String, cfg: DebugOverlayConfig) {
         val f = debugConfigFile(dataRoot)
         f.parentFile?.mkdirs()
         f.writeText(cfg.toJson().toString(2))
+    }
+}
+
+fun loadTouchGameplayConfig(dataRoot: String): TouchGameplayConfig = runCatching {
+    val f = gameplayConfigFile(dataRoot)
+    if (f.isFile) TouchGameplayConfig.fromJson(JSONObject(f.readText())) else TouchGameplayConfig()
+}.getOrDefault(TouchGameplayConfig())
+
+fun saveTouchGameplayConfig(dataRoot: String, cfg: TouchGameplayConfig) {
+    runCatching {
+        val f = gameplayConfigFile(dataRoot)
+        f.parentFile?.mkdirs()
+        f.writeText(cfg.clamped().toJson().toString(2))
     }
 }

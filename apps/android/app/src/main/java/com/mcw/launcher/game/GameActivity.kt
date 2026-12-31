@@ -111,6 +111,7 @@ class GameActivity : ComponentActivity() {
         val plan = applyLiveAuthToken(rawPlan, liveAuth)
         val dataRoot = intent.getStringExtra(EXTRA_DATA_ROOT)
             ?: File(filesDir, "mcw").absolutePath
+        val gameplayCfg = loadTouchGameplayConfig(dataRoot)
         val logPath = intent.getStringExtra(EXTRA_LOG_PATH)
             ?: File(filesDir, "android-latest.log").absolutePath
         logFile = File(logPath).also { it.parentFile?.mkdirs() }
@@ -155,10 +156,23 @@ class GameActivity : ComponentActivity() {
                         factory = { ctx ->
                             SurfaceView(ctx).apply {
                                 holder.addCallback(object : SurfaceHolder.Callback {
+                                    private var fixedSizeApplied = false
+
                                     override fun surfaceCreated(holder: SurfaceHolder) {
                                         val sf = holder.surfaceFrame
-                                        fbW = (if (sf.width() > 0) sf.width() else width).coerceAtLeast(1)
-                                        fbH = (if (sf.height() > 0) sf.height() else height).coerceAtLeast(1)
+                                        val rawW = (if (sf.width() > 0) sf.width() else width).coerceAtLeast(1)
+                                        val rawH = (if (sf.height() > 0) sf.height() else height).coerceAtLeast(1)
+                                        if (!fixedSizeApplied && gameplayCfg.renderScale < 0.99f) {
+                                            fixedSizeApplied = true
+                                            val sw = scaledFramebufferDim(rawW, gameplayCfg.renderScale)
+                                            val sh = scaledFramebufferDim(rawH, gameplayCfg.renderScale)
+                                            holder.setFixedSize(sw, sh)
+                                            fbW = sw
+                                            fbH = sh
+                                        } else {
+                                            fbW = rawW
+                                            fbH = rawH
+                                        }
                                         McwGameHost.nativeSetSurface(holder.surface, fbW, fbH)
                                         startJvmOnce(plan, logPath)
                                     }
