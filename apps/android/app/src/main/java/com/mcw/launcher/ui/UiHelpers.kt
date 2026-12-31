@@ -1,8 +1,10 @@
 package com.mcw.launcher.ui
 
 import android.content.Context
+import android.content.res.Resources
 import android.net.Uri
 import android.provider.OpenableColumns
+import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -12,6 +14,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -25,6 +28,27 @@ import com.mcw.launcher.ui.theme.McwTextMuted
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+
+internal val LocalMcwResources = staticCompositionLocalOf<Resources> {
+    error("LocalMcwResources not provided")
+}
+
+@Composable
+internal fun tr(@StringRes id: Int): String = LocalMcwResources.current.getString(id)
+
+internal fun loadLanguagePref(dataRoot: String): String = runCatching {
+    val raw = File(dataRoot, "config/android-language.txt").readText().trim().lowercase()
+    if (raw == "en" || raw == "vi") raw else "system"
+}.getOrDefault("system")
+
+internal fun saveLanguagePref(dataRoot: String, lang: String) {
+    runCatching {
+        val clean = if (lang == "en" || lang == "vi") lang else "system"
+        val f = File(dataRoot, "config/android-language.txt")
+        f.parentFile?.mkdirs()
+        f.writeText(clean)
+    }
+}
 
 internal fun JSONArray.toObjectList(): List<JSONObject> =
     (0 until length()).map { getJSONObject(it) }

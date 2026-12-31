@@ -40,6 +40,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.mcw.launcher.R
 import com.mcw.launcher.core.McwNative
 import com.mcw.launcher.ui.theme.McwAccent
 import com.mcw.launcher.ui.theme.McwCard
@@ -109,7 +110,7 @@ internal fun InstancesScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                "Instances (${instances.size})",
+                "${tr(R.string.nav_instances)} (${instances.size})",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
             )
@@ -119,14 +120,14 @@ internal fun InstancesScreen(
                     onClick = { packPicker.launch(arrayOf("*/*")) },
                     modifier = Modifier.height(44.dp),
                 ) {
-                    Text(if (importingPack) "Importing..." else "+ Import")
+                    Text(if (importingPack) "Importing..." else "+ ${tr(R.string.action_import)}")
                 }
                 Button(
                     onClick = { showCreate = true },
                     modifier = Modifier.height(44.dp),
                 ) {
                     Icon(Icons.Default.Add, contentDescription = null)
-                    Text(" New")
+                    Text(" ${tr(R.string.action_new)}")
                 }
             }
         }
@@ -198,7 +199,7 @@ internal fun InstancesScreen(
                                 modifier = Modifier.height(48.dp),
                             ) {
                                 Icon(Icons.Default.PlayArrow, contentDescription = null)
-                                Text("Play")
+                                Text(tr(R.string.action_play))
                             }
                         }
                     }

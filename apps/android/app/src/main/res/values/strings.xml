@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MCW Launcher</string>
+    <string name="nav_instances">Instances</string>
+    <string name="nav_modpacks">Modpacks</string>
+    <string name="nav_logs">Logs</string>
+    <string name="nav_runtime">Runtime</string>
+    <string name="action_new">New</string>
+    <string name="action_import">Import</string>
+    <string name="action_play">Play</string>
+    <string name="action_download">Download</string>
+    <string name="action_search">Search</string>
+    <string name="action_refresh">Refresh</string>
+    <string name="action_copy">Copy</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_close">Close</string>
+    <string name="action_save_settings">Save Settings</string>
+    <string name="action_rename">Rename</string>
+    <string name="action_clone">Clone</string>
+    <string name="action_delete_instance">Delete Instance</string>
+    <string name="action_backup">Backup (.mcwpack w/ worlds)</string>
+    <string name="action_check_updates">Check for Updates</string>
+    <string name="action_download_install">Download &amp; Install</string>
+    <string name="tab_mods">Mods</string>
+    <string name="tab_packs">Packs</string>
+    <string name="tab_settings">Settings</string>
+    <string name="tab_logs">Logs</string>
+    <string name="label_app_log">App Log</string>
+    <string name="label_instance_log">Instance Log</string>
+    <string name="label_search_modpacks">Search modpacks...</string>
+    <string name="label_updates">Updates</string>
+    <string name="label_language">Language</string>
+    <string name="lang_system">System</string>
+    <string name="lang_en">English</string>
+    <string name="lang_vi">Tiếng Việt</string>
+    <string name="label_gameplay_display">Gameplay &amp; Display</string>
+    <string name="label_debug_overlay">Debug Overlay (In-Game)</string>
+    <string name="label_device_core">Device &amp; Core</string>
+    <string name="status_starting">Starting MCW Core...</string>
+    <string name="status_checking">Checking...</string>
+</resources>

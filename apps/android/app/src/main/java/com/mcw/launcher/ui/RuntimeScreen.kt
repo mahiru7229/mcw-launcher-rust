@@ -34,6 +34,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.mcw.launcher.R
 import com.mcw.launcher.core.McwNative
 import com.mcw.launcher.game.DebugOverlayConfig
 import com.mcw.launcher.game.TouchGameplayConfig
@@ -54,6 +55,8 @@ import java.io.File
 internal fun RuntimeScreen(
     dataRoot: String,
     systemInfo: JSONObject?,
+    langPref: String,
+    onLanguageChange: (String) -> Unit,
     onStatus: (String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -103,7 +106,7 @@ internal fun RuntimeScreen(
     LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
             McwCard {
-                Text("Device & Core", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text(tr(R.string.label_device_core), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(4.dp))
                 if (systemInfo == null) {
                     Text("Loading...", color = McwTextMuted)
@@ -376,7 +379,7 @@ internal fun RuntimeScreen(
                 saveTouchGameplayConfig(dataRoot, c)
             }
             McwCard {
-                Text("Gameplay & Display", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text(tr(R.string.label_gameplay_display), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(4.dp))
                 Text(
                     "Render Scale (${(gp.renderScale * 100).toInt()}%)",
@@ -414,7 +417,7 @@ internal fun RuntimeScreen(
                 saveDebugConfig(dataRoot, next)
             }
             McwCard {
-                Text("Debug Overlay (In-Game)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text(tr(R.string.label_debug_overlay), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 DebugSettingRow("Enable Debug HUD", dbg.enabled) { updateDbg(dbg.copy(enabled = it)) }
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -444,7 +447,7 @@ internal fun RuntimeScreen(
             var installing by remember { mutableStateOf(false) }
             var updateInfo by remember { mutableStateOf<JSONObject?>(null) }
             McwCard {
-                Text("Updates", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text(tr(R.string.label_updates), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(4.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf("stable" to "Stable", "beta" to "Beta", "alpha" to "Alpha").forEach { (ch, label) ->
@@ -476,7 +479,7 @@ internal fun RuntimeScreen(
                         }
                     },
                     modifier = Modifier.fillMaxWidth().height(44.dp),
-                ) { Text(if (checking) "Checking..." else "Check for Updates") }
+                ) { Text(if (checking) tr(R.string.status_checking) else tr(R.string.action_check_updates)) }
                 updateInfo?.let { info ->
                     val hasUpdate = info.optBoolean("has_update", false)
                     val latest = info.optString("latest_version", "")
@@ -541,7 +544,29 @@ internal fun RuntimeScreen(
                                 }
                             },
                             modifier = Modifier.fillMaxWidth().height(44.dp),
-                        ) { Text(if (installing) "Downloading APK..." else "Download & Install") }
+                        ) { Text(if (installing) "Downloading APK..." else tr(R.string.action_download_install)) }
+                    }
+                }
+            }
+        }
+        item {
+            McwCard {
+                Text(tr(R.string.label_language), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf(
+                        "system" to tr(R.string.lang_system),
+                        "en" to tr(R.string.lang_en),
+                        "vi" to tr(R.string.lang_vi),
+                    ).forEach { (code, label) ->
+                        FilterChip(
+                            selected = langPref == code,
+                            onClick = { onLanguageChange(code) },
+                            label = { Text(label) },
+                        )
                     }
                 }
             }

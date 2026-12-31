@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MCW Launcher</string>
+    <string name="nav_instances">Cấu hình</string>
+    <string name="nav_modpacks">Gói mod</string>
+    <string name="nav_logs">Nhật ký</string>
+    <string name="nav_runtime">Môi trường</string>
+    <string name="action_new">Mới</string>
+    <string name="action_import">Nhập</string>
+    <string name="action_play">Chơi</string>
+    <string name="action_download">Tải xuống</string>
+    <string name="action_search">Tìm kiếm</string>
+    <string name="action_refresh">Làm mới</string>
+    <string name="action_copy">Sao chép</string>
+    <string name="action_cancel">Hủy</string>
+    <string name="action_close">Đóng</string>
+    <string name="action_save_settings">Lưu cài đặt</string>
+    <string name="action_rename">Đổi tên</string>
+    <string name="action_clone">Nhân bản</string>
+    <string name="action_delete_instance">Xóa cấu hình</string>
+    <string name="action_backup">Sao lưu (.mcwpack kèm thế giới)</string>
+    <string name="action_check_updates">Kiểm tra cập nhật</string>
+    <string name="action_download_install">Tải &amp; Cài đặt</string>
+    <string name="tab_mods">Mod</string>
+    <string name="tab_packs">Gói tài nguyên</string>
+    <string name="tab_settings">Cài đặt</string>
+    <string name="tab_logs">Nhật ký</string>
+    <string name="label_app_log">Nhật ký ứng dụng</string>
+    <string name="label_instance_log">Nhật ký trò chơi</string>
+    <string name="label_search_modpacks">Tìm gói mod...</string>
+    <string name="label_updates">Cập nhật</string>
+    <string name="label_language">Ngôn ngữ</string>
+    <string name="lang_system">Hệ thống</string>
+    <string name="lang_en">English</string>
+    <string name="lang_vi">Tiếng Việt</string>
+    <string name="label_gameplay_display">Điều khiển &amp; Hiển thị</string>
+    <string name="label_debug_overlay">Lớp phủ Debug (Trong game)</string>
+    <string name="label_device_core">Thiết bị &amp; Lõi</string>
+    <string name="status_starting">Đang khởi động MCW Core...</string>
+    <string name="status_checking">Đang kiểm tra...</string>
+</resources>

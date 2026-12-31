@@ -1,6 +1,7 @@
 package com.mcw.launcher
 
 import android.content.Intent
+import android.content.res.Configuration
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -39,6 +40,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -62,9 +64,13 @@ import com.mcw.launcher.game.GameActivity
 import com.mcw.launcher.ui.AccountSheet
 import com.mcw.launcher.ui.InstanceDetailScreen
 import com.mcw.launcher.ui.InstancesScreen
+import com.mcw.launcher.ui.LocalMcwResources
 import com.mcw.launcher.ui.LogsScreen
 import com.mcw.launcher.ui.ModpacksScreen
 import com.mcw.launcher.ui.RuntimeScreen
+import com.mcw.launcher.ui.loadLanguagePref
+import com.mcw.launcher.ui.saveLanguagePref
+import com.mcw.launcher.ui.tr
 import com.mcw.launcher.ui.theme.McwAccent
 import com.mcw.launcher.ui.theme.McwCanvas
 import com.mcw.launcher.ui.theme.McwElevated
@@ -78,6 +84,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
 
 class MainActivity : ComponentActivity() {
     private val resumeTick = mutableIntStateOf(0)
@@ -104,11 +111,11 @@ private data class CrashSummary(
     val badJava: Boolean,
 )
 
-private enum class AppTab(val label: String) {
-    Instances("Instances"),
-    Modpacks("Modpacks"),
-    Logs("Logs"),
-    Runtime("Runtime"),
+private enum class AppTab(val labelRes: Int) {
+    Instances(R.string.nav_instances),
+    Modpacks(R.string.nav_modpacks),
+    Logs(R.string.nav_logs),
+    Runtime(R.string.nav_runtime),
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -116,6 +123,17 @@ private enum class AppTab(val label: String) {
 private fun McwAndroidApp(dataRoot: String, resumeTick: Int) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    var langPref by remember(dataRoot) { mutableStateOf(loadLanguagePref(dataRoot)) }
+    val localizedResources = remember(langPref, context) {
+        if (langPref == "en" || langPref == "vi") {
+            val cfg = Configuration(context.resources.configuration).apply {
+                setLocale(Locale.forLanguageTag(langPref))
+            }
+            context.createConfigurationContext(cfg).resources
+        } else {
+            context.resources
+        }
+    }
     var ready by remember { mutableStateOf(false) }
     var tab by remember { mutableStateOf(AppTab.Instances) }
     var detailInstanceId by remember { mutableStateOf<String?>(null) }
@@ -285,21 +303,22 @@ private fun McwAndroidApp(dataRoot: String, resumeTick: Int) {
         }
     }
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val useRail = maxWidth >= 600.dp
-        Scaffold(
-            containerColor = McwCanvas,
-            topBar = {
-                TopAppBar(
-                    colors = TopAppBarDefaults.topAppBarColors(containerColor = McwSurface),
-                    title = {
-                        Text(
-                            "MCW Launcher",
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    },
+    CompositionLocalProvider(LocalMcwResources provides localizedResources) {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val useRail = maxWidth >= 600.dp
+            Scaffold(
+                containerColor = McwCanvas,
+                topBar = {
+                    TopAppBar(
+                        colors = TopAppBarDefaults.topAppBarColors(containerColor = McwSurface),
+                        title = {
+                            Text(
+                                tr(R.string.app_name),
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
                     actions = {
                         IconButton(
                             onClick = {
@@ -346,14 +365,15 @@ private fun McwAndroidApp(dataRoot: String, resumeTick: Int) {
                 if (!useRail) {
                     NavigationBar(containerColor = McwSurface) {
                         AppTab.entries.forEach { entry ->
+                            val tabLabel = tr(entry.labelRes)
                             NavigationBarItem(
                                 selected = tab == entry,
                                 onClick = {
                                     tab = entry
                                     if (entry != AppTab.Instances) detailInstanceId = null
                                 },
-                                icon = { Icon(navIcon(entry), contentDescription = entry.label) },
-                                label = { Text(entry.label) },
+                                icon = { Icon(navIcon(entry), contentDescription = tabLabel) },
+                                label = { Text(tabLabel) },
                             )
                         }
                     }
@@ -371,14 +391,15 @@ private fun McwAndroidApp(dataRoot: String, resumeTick: Int) {
                         modifier = Modifier.fillMaxHeight(),
                     ) {
                         AppTab.entries.forEach { entry ->
+                            val tabLabel = tr(entry.labelRes)
                             NavigationRailItem(
                                 selected = tab == entry,
                                 onClick = {
                                     tab = entry
                                     if (entry != AppTab.Instances) detailInstanceId = null
                                 },
-                                icon = { Icon(navIcon(entry), contentDescription = entry.label) },
-                                label = { Text(entry.label) },
+                                icon = { Icon(navIcon(entry), contentDescription = tabLabel) },
+                                label = { Text(tabLabel) },
                             )
                         }
                     }
@@ -407,7 +428,7 @@ private fun McwAndroidApp(dataRoot: String, resumeTick: Int) {
                     }
                     if (!ready) {
                         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Text("Starting MCW Core...", color = McwTextMuted)
+                            Text(tr(R.string.status_starting), color = McwTextMuted)
                         }
                     } else {
                         when (tab) {
@@ -472,6 +493,11 @@ private fun McwAndroidApp(dataRoot: String, resumeTick: Int) {
                             AppTab.Runtime -> RuntimeScreen(
                                 dataRoot = dataRoot,
                                 systemInfo = systemInfo,
+                                langPref = langPref,
+                                onLanguageChange = { next ->
+                                    langPref = next
+                                    saveLanguagePref(dataRoot, next)
+                                },
                                 onStatus = pushStatus,
                             )
                         }
@@ -479,6 +505,7 @@ private fun McwAndroidApp(dataRoot: String, resumeTick: Int) {
                 }
             }
         }
+    }
     }
 
     if (showAccountSheet) {

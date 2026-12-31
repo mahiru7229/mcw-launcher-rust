@@ -54,6 +54,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.mcw.launcher.R
 import com.mcw.launcher.core.McwNative
 import com.mcw.launcher.core.collectInstanceLog
 import com.mcw.launcher.core.copyToClipboard
@@ -76,11 +77,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
-private enum class DetailSubTab(val label: String) {
-    Mods("Mods"),
-    Packs("Packs"),
-    Settings("Settings"),
-    Logs("Logs"),
+private enum class DetailSubTab(val labelRes: Int) {
+    Mods(R.string.tab_mods),
+    Packs(R.string.tab_packs),
+    Settings(R.string.tab_settings),
+    Logs(R.string.tab_logs),
 }
 
 @Composable
@@ -143,7 +144,7 @@ internal fun InstanceDetailScreen(
                 modifier = Modifier.fillMaxWidth().height(52.dp),
             ) {
                 Icon(Icons.Default.PlayArrow, contentDescription = null)
-                Text("  PLAY", fontWeight = FontWeight.Bold)
+                Text("  ${tr(R.string.action_play).uppercase()}", fontWeight = FontWeight.Bold)
             }
             Spacer(Modifier.height(8.dp))
             Row(
@@ -156,7 +157,7 @@ internal fun InstanceDetailScreen(
                     modifier = Modifier.weight(1f).height(44.dp),
                 ) {
                     Icon(Icons.Default.Download, contentDescription = null)
-                    Text(" Download")
+                    Text(" ${tr(R.string.action_download)}")
                 }
                 OutlinedButton(
                     onClick = {
@@ -189,7 +190,7 @@ internal fun InstanceDetailScreen(
                 FilterChip(
                     selected = subTab == tab,
                     onClick = { subTab = tab },
-                    label = { Text(tab.label) },
+                    label = { Text(tr(tab.labelRes)) },
                 )
             }
         }
@@ -448,7 +449,7 @@ private fun InstanceSettingsPane(
                     }
                 },
                 modifier = Modifier.fillMaxWidth().height(48.dp),
-            ) { Text("Save Settings") }
+            ) { Text(tr(R.string.action_save_settings)) }
         }
 
         McwCard {
@@ -480,7 +481,7 @@ private fun InstanceSettingsPane(
                         }
                     },
                     modifier = Modifier.weight(1f).height(44.dp),
-                ) { Text("Rename") }
+                ) { Text(tr(R.string.action_rename)) }
                 OutlinedButton(
                     onClick = {
                         val copyName = "$instanceName Copy"
@@ -500,7 +501,7 @@ private fun InstanceSettingsPane(
                         }
                     },
                     modifier = Modifier.weight(1f).height(44.dp),
-                ) { Text("Clone") }
+                ) { Text(tr(R.string.action_clone)) }
             }
             Spacer(Modifier.height(8.dp))
             OutlinedButton(
@@ -513,13 +514,13 @@ private fun InstanceSettingsPane(
                 enabled = !exporting && busyId == null,
                 onClick = { backupPicker.launch("$instanceName.mcwpack") },
                 modifier = Modifier.fillMaxWidth().height(44.dp),
-            ) { Text(if (exporting) "Exporting Backup..." else "Backup (.mcwpack w/ worlds)") }
+            ) { Text(if (exporting) "Exporting Backup..." else tr(R.string.action_backup)) }
             Spacer(Modifier.height(8.dp))
             Button(
                 onClick = onRequestDelete,
                 colors = ButtonDefaults.buttonColors(containerColor = McwDanger),
                 modifier = Modifier.fillMaxWidth().height(48.dp),
-            ) { Text("Delete Instance") }
+            ) { Text(tr(R.string.action_delete_instance)) }
         }
     }
 }

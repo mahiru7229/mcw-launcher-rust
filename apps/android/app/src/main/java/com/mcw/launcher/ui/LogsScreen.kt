@@ -30,6 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.mcw.launcher.R
 import com.mcw.launcher.core.collectInstanceLog
 import com.mcw.launcher.core.collectLauncherLog
 import com.mcw.launcher.core.copyToClipboard
@@ -100,12 +101,12 @@ internal fun LogsScreen(
             FilterChip(
                 selected = showAppLog,
                 onClick = { showAppLog = true },
-                label = { Text("App Log") },
+                label = { Text(tr(R.string.label_app_log)) },
             )
             FilterChip(
                 selected = !showAppLog,
                 onClick = { showAppLog = false },
-                label = { Text("Instance Log") },
+                label = { Text(tr(R.string.label_instance_log)) },
             )
             Spacer(modifier = Modifier.padding(horizontal = 4.dp))
             FilterChip(
@@ -140,7 +141,7 @@ internal fun LogsScreen(
             OutlinedButton(
                 onClick = { scope.launch { reload() } },
                 modifier = Modifier.height(44.dp),
-            ) { Text("Refresh") }
+            ) { Text(tr(R.string.action_refresh)) }
             Button(
                 onClick = {
                     val lines = copyToClipboard(
@@ -151,7 +152,7 @@ internal fun LogsScreen(
                     onStatus("Copied $lines lines")
                 },
                 modifier = Modifier.height(44.dp),
-            ) { Text("Copy") }
+            ) { Text(tr(R.string.action_copy)) }
             OutlinedButton(
                 onClick = {
                     scope.launch {

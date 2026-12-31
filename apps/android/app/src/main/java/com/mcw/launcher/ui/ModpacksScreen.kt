@@ -40,6 +40,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.mcw.launcher.R
 import com.mcw.launcher.core.McwNative
 import com.mcw.launcher.ui.theme.McwAccent
 import com.mcw.launcher.ui.theme.McwCard
@@ -174,7 +175,7 @@ internal fun ModpacksScreen(
             OutlinedTextField(
                 value = mpQuery,
                 onValueChange = { mpQuery = it },
-                label = { Text("Search modpacks...") },
+                label = { Text(tr(R.string.label_search_modpacks)) },
                 modifier = Modifier.weight(1f),
                 singleLine = true,
             )
@@ -182,7 +183,7 @@ internal fun ModpacksScreen(
                 enabled = !mpSearching && mpInstallingId == null,
                 onClick = { scope.launch { searchModpacks() } },
                 modifier = Modifier.height(48.dp),
-            ) { Text("Search") }
+            ) { Text(tr(R.string.action_search)) }
         }
 
         if (mpInstallingId != null) {
